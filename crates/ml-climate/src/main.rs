@@ -1,0 +1,786 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::needless_range_loop)]
+//! CLI entry point for `ml-climate`: unified daemon, backup restore watchdog,
+//! zero-hardware virtual house simulator, smoke check, and microbenchmark.
+
+use backend_sim::{default_sim_actor, default_sim_plant, run_simulation, SimBackend};
+use backend_zont::config::ZontConfig;
+use backend_zont::supervisor::{
+    effective_air_band, init_missing_state_files, read_schedule, regulator_sleep_duration,
+    restore_only, supervisor_tick,
+};
+use backend_zont::transport::{ReadOnlyTransport, ZontHttpClient, ZontTransport};
+use climate_core::config::{unix_now, ControllerLock, Result, SiteConfig};
+use climate_core::models::direct_actor::recommend as actor_recommend;
+use climate_core::models::dispatch::project as dispatch_project;
+use climate_core::models::heat::{
+    direct_forecast, matrices_base55, matrices_with_horizon, ThermalGrid,
+};
+use climate_core::models::heat_plan::{compare as heat_compare, state_at};
+use climate_core::models::inertia::project_inertia_plan;
+use climate_core::models::recovery;
+use climate_core::models::ModelBundle;
+use ml_climate::observer::{
+    evaluate_sim_snapshot, load_mapping_or_default, rolling_estimate, stale_frame, update_once,
+};
+use ml_climate::server::{run_server, AppContext};
+use serde_json::{json, Value};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+enum DaemonTransport {
+    Live(ZontHttpClient),
+    ReadOnly(ReadOnlyTransport<ZontHttpClient>),
+}
+
+impl ZontTransport for DaemonTransport {
+    fn ident(&self) -> i64 {
+        match self {
+            Self::Live(c) => c.ident(),
+            Self::ReadOnly(c) => c.ident(),
+        }
+    }
+
+    fn call(&self, url: &str, body: Option<&Value>) -> Result<Value> {
+        match self {
+            Self::Live(c) => c.call(url, body),
+            Self::ReadOnly(c) => c.call(url, body),
+        }
+    }
+
+    fn fetch_history(&self, kinds: &[&str], first: i64, last: i64) -> Result<Value> {
+        match self {
+            Self::Live(c) => c.fetch_history(kinds, first, last),
+            Self::ReadOnly(c) => c.fetch_history(kinds, first, last),
+        }
+    }
+
+    fn sleep_secs(&self, secs: u64) {
+        match self {
+            Self::Live(c) => c.sleep_secs(secs),
+            Self::ReadOnly(c) => c.sleep_secs(secs),
+        }
+    }
+
+    fn now_secs(&self) -> i64 {
+        match self {
+            Self::Live(c) => c.now_secs(),
+            Self::ReadOnly(c) => c.now_secs(),
+        }
+    }
+}
+
+fn load_live_client(device_id: i64) -> ZontHttpClient {
+    if let Ok(cred_dir) = env::var("CREDENTIALS_DIRECTORY") {
+        ZontHttpClient::load_from_credentials(device_id, Path::new(&cred_dir))
+            .expect("load ZONT credentials from CREDENTIALS_DIRECTORY")
+    } else {
+        let c = env::var("ZONT_CLIENT").expect("ZONT_CLIENT or CREDENTIALS_DIRECTORY");
+        let t = env::var("ZONT_TOKEN").expect("ZONT_TOKEN or CREDENTIALS_DIRECTORY");
+        ZontHttpClient::new(device_id, c, t).expect("initialize ZONT HTTPS client")
+    }
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "ml-climate — Predictive Thermal ML/RL Heating Controller\n\
+         Usage:\n\
+         \tml-climate daemon --config <config.json> [--models <dir>] [--state <dir>] [--assets <dir>] [--port <u16>] [--supervised] [--read-only]\n\
+         \tml-climate restore-only --config <config.json> --state <dir>\n\
+         \tml-climate simulate [--days <N>] [--config <config.json>] [--models <dir>] [--json]\n\
+         \tml-climate smoke --config <config.json> [--models <dir>]\n\
+         \tml-climate bench --config <config.json> [--models <dir>]"
+    );
+    std::process::exit(2);
+}
+
+fn flag_val(args: &[String], name: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == name)
+        .map(|w| w[1].clone())
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+fn load_site(args: &[String], required: bool) -> SiteConfig {
+    match flag_val(args, "--config") {
+        Some(p) => SiteConfig::load(Path::new(&p)).unwrap_or_else(|e| {
+            eprintln!("Failed to load config {p}: {e}");
+            std::process::exit(1);
+        }),
+        None if required => usage(),
+        None => SiteConfig::default_sim(),
+    }
+}
+
+fn synthetic_thermal_window(
+    site: &SiteConfig,
+    with_gap: bool,
+) -> (Vec<i64>, ThermalGrid, Vec<[f64; 5]>, Vec<i64>) {
+    let stamp = 1_768_453_200i64; // 2026-01-15T05:00:00Z (aligned to 600s)
+    let n = 217usize;
+    let stamps: Vec<i64> = (0..n).map(|i| stamp - ((n - 1 - i) as i64) * 600).collect();
+    let weather_ts: Vec<i64> = (0..n + 36)
+        .map(|i| stamps[0] + (i as i64) * 600)
+        .collect();
+    let mut z = ThermalGrid {
+        r: vec![23.4; n],
+        air: vec![-16.0; n],
+        u: stamps.iter().map(|&t| site.goal_at(t)).collect(),
+        b: vec![25.0; n],
+        status: vec![1.0; n],
+        duty: vec![1.0; n],
+        dose: vec![16.5; n],
+        water: vec![42.0; n],
+        cs: vec![48.0; n],
+        call: vec![1.0; n],
+        dhw: vec![0.0; n],
+        lit: vec![1.0; n],
+        pza: vec![site.pza_curve.eval(-16.0); n],
+    };
+    for i in 0..n {
+        let phase = (i as f64) * 0.08;
+        z.r[i] = 23.4 + 0.25 * phase.sin();
+        z.b[i] = 25.0 + 1.2 * phase.cos();
+        z.air[i] = -16.0 + 3.0 * (phase * 0.25).sin();
+        z.pza[i] = site.pza_curve.eval(z.air[i]);
+        let on = (i % 12) < 5;
+        z.status[i] = if on { 1.0 } else { 0.0 };
+        z.call[i] = z.status[i];
+        z.lit[i] = z.status[i];
+        z.duty[i] = if on { 0.85 } else { 0.0 };
+        z.water[i] = if on { 46.0 } else { 31.0 };
+        z.cs[i] = if on { 48.0 } else { 42.0 };
+        z.dose[i] = if on { 22.0 } else { 0.0 };
+    }
+    if with_gap {
+        for i in 120..150 {
+            z.r[i] = f64::NAN;
+            z.dose[i] = f64::NAN;
+            z.status[i] = f64::NAN;
+        }
+    }
+    let w: Vec<[f64; 5]> = (0..n + 36)
+        .map(|i| {
+            let phase = (i as f64) * 0.04;
+            [
+                -16.0 + 3.0 * phase.sin(),
+                8.5,
+                65.0,
+                (phase.cos().max(0.0)) * 90.0,
+                15.0,
+            ]
+        })
+        .collect();
+    (stamps, z, w, weather_ts)
+}
+
+fn cmd_simulate(args: &[String]) {
+    let days: usize = flag_val(args, "--days")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(7);
+    let as_json = has_flag(args, "--json");
+    let site = load_site(args, false);
+
+    let (plant, actor, weight_source) = if let Some(mdir) = flag_val(args, "--models") {
+        let bundle = ModelBundle::load(Path::new(&mdir)).unwrap_or_else(|e| {
+            eprintln!("Failed to load models from {mdir}: {e}");
+            std::process::exit(1);
+        });
+        let p = bundle
+            .inertia
+            .map(|i| i.plant)
+            .unwrap_or_else(default_sim_plant);
+        let a = bundle.actor_v2.unwrap_or_else(default_sim_actor);
+        (p, a, format!("models:{mdir}"))
+    } else {
+        (default_sim_plant(), default_sim_actor(), "built-in synthetic defaults".into())
+    };
+
+    let air_band = site.safety.default_air_band_c;
+    let report = run_simulation(&site, &plant, &actor, days, air_band).unwrap_or_else(|e| {
+        eprintln!("Simulation failed: {e}");
+        std::process::exit(1);
+    });
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        return;
+    }
+
+    let b = &report.baseline_thermostat;
+    let r = &report.ml_climate_rl;
+    println!(
+        "ml-climate zero-hardware simulation ({} days, {} steps @ 10 min, band ±{:.1} °C)",
+        report.days, report.steps, report.air_band_c
+    );
+    println!("Site: {} | Weights: {}", site.site_name, weight_source);
+    println!("-----------------------------------------------------------------------");
+    println!(
+        "{:<24} {:>16} {:>16}",
+        "Metric", "Thermostat+PZA", "ml-climate RL"
+    );
+    println!("-----------------------------------------------------------------------");
+    println!("{:<24} {:>14.3} °C {:>14.3} °C", "MAE |room - goal|", b.mae_c, r.mae_c);
+    println!("{:<24} {:>14.3} °C {:>14.3} °C", "p90 |room - goal|", b.p90_c, r.p90_c);
+    println!(
+        "{:<24} {:>15.1} % {:>15.1} %",
+        "Within ±0.3 °C", b.within_0_3c_pct, r.within_0_3c_pct
+    );
+    println!(
+        "{:<24} {:>15.1} % {:>15.1} %",
+        "Within ±0.5 °C", b.within_0_5c_pct, r.within_0_5c_pct
+    );
+    println!(
+        "{:<24} {:>16.2} {:>16.2}",
+        "Boiler starts / day", b.starts_per_day, r.starts_per_day
+    );
+    println!(
+        "{:<24} {:>15.1} % {:>15.1} %",
+        "Heating duty", b.duty_pct, r.duty_pct
+    );
+    println!(
+        "{:<24} {:>6.2}..{:<6.2} °C {:>6.2}..{:<6.2} °C",
+        "Room min..max", b.min_room_c, b.max_room_c, r.min_room_c, r.max_room_c
+    );
+    println!(
+        "{:<24} {:>14.1} °C {:>14.1} °C",
+        "Peak boiler flow", b.peak_flow_c, r.peak_flow_c
+    );
+    println!("-----------------------------------------------------------------------");
+    println!(
+        "RL leases issued: {} | ML safety vetoes: {} | Mean compute: {:.1} us/step",
+        r.rl_commands, r.ml_vetoes, report.mean_inference_us
+    );
+}
+
+fn cmd_smoke(args: &[String]) {
+    let site = load_site(args, true);
+    let t0 = Instant::now();
+    let models = flag_val(args, "--models").map(|dir| {
+        ModelBundle::load(Path::new(&dir)).unwrap_or_else(|e| {
+            eprintln!("Failed to load models from {dir}: {e}");
+            std::process::exit(1);
+        })
+    });
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let default_plant = default_sim_plant();
+    let default_actor = default_sim_actor();
+    let plant = models
+        .as_ref()
+        .and_then(|m| m.inertia.as_ref().map(|i| &i.plant))
+        .unwrap_or(&default_plant);
+    let actor = models
+        .as_ref()
+        .and_then(|m| m.active_actor())
+        .unwrap_or(&default_actor);
+
+    let (stamps, z, w, weather_ts) = synthetic_thermal_window(&site, false);
+    let stamp = *stamps.last().unwrap();
+    let mut times_ms = Vec::with_capacity(25);
+    for _ in 0..25 {
+        let s = Instant::now();
+        let disp = dispatch_project(
+            plant,
+            &z,
+            &w,
+            stamp,
+            site.safety.default_air_band_c,
+            &site.schedule.hourly_target_c,
+            site.timezone_offset_hours,
+            &site.pza_curve,
+        );
+        assert!(matches!(
+            disp,
+            climate_core::models::dispatch::DispatchOutput::Ready { .. }
+        ));
+        let vote = actor_recommend(
+            &z,
+            &w,
+            stamp,
+            actor,
+            &site.schedule.hourly_target_c,
+            site.timezone_offset_hours,
+            Some(&stamps),
+            Some(&weather_ts),
+        );
+        assert!(matches!(
+            vote,
+            climate_core::models::direct_actor::ActorDecision::Vote { .. }
+        ));
+        times_ms.push(s.elapsed().as_secs_f64() * 1000.0);
+    }
+    times_ms.sort_by(f64::total_cmp);
+
+    let (g_stamps, g_z, g_w, _) = synthetic_thermal_window(&site, true);
+    let t_rec = Instant::now();
+    let rec = recovery::calculate(
+        &g_stamps,
+        &g_z,
+        &g_w,
+        plant,
+        actor,
+        site.safety.default_air_band_c,
+        &site.safety,
+        &site.schedule.hourly_target_c,
+        site.timezone_offset_hours,
+        &site.pza_curve,
+    )
+    .expect("recovery");
+    let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "site": site.site_name,
+            "model_load_ms": (load_ms * 100.0).round() / 100.0,
+            "dispatch_rl_median_ms": (times_ms[12] * 1000.0).round() / 1000.0,
+            "dispatch_rl_p95_ms": (times_ms[23] * 1000.0).round() / 1000.0,
+            "recovery_16corner_ms": (rec_ms * 1000.0).round() / 1000.0,
+            "recovery_complete": rec.complete,
+            "recovery_gap_bins": rec.gap_bins,
+        }))
+        .unwrap()
+    );
+}
+
+fn cmd_bench(args: &[String]) {
+    let site = load_site(args, true);
+    let models = flag_val(args, "--models").map(|dir| {
+        ModelBundle::load(Path::new(&dir)).unwrap_or_else(|e| {
+            eprintln!("Failed to load models from {dir}: {e}");
+            std::process::exit(1);
+        })
+    });
+    let default_plant = default_sim_plant();
+    let default_actor = default_sim_actor();
+    let plant = models
+        .as_ref()
+        .and_then(|m| m.inertia.as_ref().map(|i| &i.plant))
+        .unwrap_or(&default_plant);
+    let actor = models
+        .as_ref()
+        .and_then(|m| m.active_actor())
+        .unwrap_or(&default_actor);
+
+    let (stamps, z, w, weather_ts) = synthetic_thermal_window(&site, false);
+    let stamp = *stamps.last().unwrap();
+    let (g_stamps, g_z, g_w, _) = synthetic_thermal_window(&site, true);
+
+    fn bench_fn<F: FnMut()>(name: &str, iters: usize, mut f: F) {
+        for _ in 0..10 {
+            f();
+        }
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let s = Instant::now();
+            f();
+            samples.push(s.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        let p50 = samples[iters / 2];
+        let p99 = samples[(iters * 99) / 100];
+        println!("{name:28} p50 = {p50:8.1} us   p99 = {p99:8.1} us   ({iters} iters)");
+    }
+
+    if let Some(ref m) = models {
+        if m.climate.is_some() && m.phase6.is_some() && m.replay.is_some() {
+            let grid: Vec<i64> = (0..145).map(|i| stamp - ((144 - i) as i64) * 600).collect();
+            let matrix: Vec<[f64; 4]> = (0..145)
+                .map(|i| {
+                    let idx = 72 + i;
+                    [z.r[idx], z.air[idx], z.u[idx], z.b[idx]]
+                })
+                .collect();
+            let meteo: Vec<[f64; 5]> = (0..50)
+                .map(|i| w[72 + (i * 6).min(w.len() - 73)])
+                .collect();
+            bench_fn("rolling_estimate", 300, || {
+                std::hint::black_box(rolling_estimate(
+                    &grid,
+                    &matrix,
+                    &meteo,
+                    Some(site.schedule.hourly_target_c),
+                    m,
+                    site.timezone_offset_hours,
+                ));
+            });
+        }
+        if let Some(direct) = &m.direct {
+            bench_fn("direct_ensemble_1_3_6h", 300, || {
+                let base55 = matrices_base55(&z, &w, 216);
+                for h in [1, 3, 6] {
+                    let x = matrices_with_horizon(&base55, &w, 216, h, &site.pza_curve);
+                    std::hint::black_box(direct_forecast(
+                        direct.try_horizon(h).expect("horizon"),
+                        &x,
+                        23.4,
+                    ));
+                }
+            });
+        }
+        if let Some(coef) = &m.plant_coef {
+            bench_fn("heat_plan_beam_6h", 300, || {
+                let s = state_at(&z, 216);
+                let mut goals = [0.0; 36];
+                for k in 0..36 {
+                    goals[k] = site.goal_at(stamp + 600 * ((k + 1) as i64));
+                }
+                std::hint::black_box(heat_compare(s, &w[217..253], &goals, coef).unwrap());
+            });
+        }
+    }
+
+    bench_fn("inertia_plan_4store", 300, || {
+        std::hint::black_box(project_inertia_plan(
+            plant,
+            &z,
+            &w,
+            stamp,
+            &site.schedule.hourly_target_c,
+            site.timezone_offset_hours,
+        ));
+    });
+    bench_fn("dispatch_64cand_water", 300, || {
+        std::hint::black_box(dispatch_project(
+            plant,
+            &z,
+            &w,
+            stamp,
+            site.safety.default_air_band_c,
+            &site.schedule.hourly_target_c,
+            site.timezone_offset_hours,
+            &site.pza_curve,
+        ));
+    });
+    bench_fn("rl_actor_v2_recommend", 1000, || {
+        std::hint::black_box(actor_recommend(
+            &z,
+            &w,
+            stamp,
+            actor,
+            &site.schedule.hourly_target_c,
+            site.timezone_offset_hours,
+            Some(&stamps),
+            Some(&weather_ts),
+        ));
+    });
+    bench_fn("recovery_16corner_solver", 100, || {
+        std::hint::black_box(recovery::calculate(
+            &g_stamps,
+            &g_z,
+            &g_w,
+            plant,
+            actor,
+            site.safety.default_air_band_c,
+            &site.safety,
+            &site.schedule.hourly_target_c,
+            site.timezone_offset_hours,
+            &site.pza_curve,
+        ));
+    });
+}
+
+fn cmd_daemon(args: &[String]) {
+    let site = load_site(args, true);
+    let state_root = PathBuf::from(flag_val(args, "--state").unwrap_or_else(|| "state".into()));
+    let assets_dir = PathBuf::from(flag_val(args, "--assets").unwrap_or_else(|| "web".into()));
+    let models_dir = flag_val(args, "--models").map(PathBuf::from);
+    let port: u16 = flag_val(args, "--port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(site.http.port);
+    let supervised = has_flag(args, "--supervised")
+        || env::var("ML_CLIMATE_SUPERVISED").ok().as_deref() == Some("1")
+        || env::var("ZONT_SUPERVISED").ok().as_deref() == Some("1");
+    let read_only = has_flag(args, "--read-only");
+
+    if site.backend.kind == "sim" {
+        let models = models_dir
+            .as_ref()
+            .and_then(|d| ModelBundle::load(d).ok())
+            .map(Arc::new);
+        let sim_folder = state_root.join("sim");
+        if !read_only {
+            let _ = std::fs::create_dir_all(&sim_folder);
+        }
+        let sim = Arc::new(Mutex::new(
+            SimBackend::from_site(site.clone(), unix_now()).expect("init virtual simulator"),
+        ));
+        let initial_frame = {
+            let guard = sim.lock().unwrap_or_else(|p| p.into_inner());
+            evaluate_sim_snapshot(&guard, &sim_folder, models.as_deref(), !read_only)
+                .unwrap_or_else(|e| json!({ "mode": "live", "warning": e.to_string() }))
+        };
+
+        let ctx = Arc::new(AppContext {
+            bind_host: site.http.bind_host.clone(),
+            site: site.clone(),
+            state_root: state_root.clone(),
+            live_folder: Some(sim_folder.clone()),
+            assets_dir,
+            models_dir,
+            supervised,
+            read_only,
+            port,
+            latest_state: RwLock::new(initial_frame),
+            controller_lock: ControllerLock::for_state_dir(&state_root),
+            state_write_lock: Mutex::new(()),
+        });
+
+        // Advance virtual simulator every 10 seconds in demo mode so the portal updates live.
+        {
+            let ctx_sim = Arc::clone(&ctx);
+            let sim_bg = Arc::clone(&sim);
+            let models_bg = models.clone();
+            let folder_bg = sim_folder.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(10));
+                let frame = {
+                    let mut guard = sim_bg.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.step_10min(None);
+                    evaluate_sim_snapshot(&guard, &folder_bg, models_bg.as_deref(), !read_only)
+                };
+                if let Ok(fresh) = frame {
+                    *ctx_sim
+                        .latest_state
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner()) = fresh;
+                }
+            });
+        }
+
+        run_server(ctx).expect("http server");
+        return;
+    }
+
+    if site.backend.kind != "zont" {
+        eprintln!("Unsupported backend kind: {}", site.backend.kind);
+        std::process::exit(2);
+    }
+
+    let zont = ZontConfig::from_site_config(&site).unwrap_or_else(|e| {
+        eprintln!("Invalid backend.zont configuration: {e}");
+        std::process::exit(1);
+    });
+    let mdir = models_dir.clone().unwrap_or_else(|| {
+        eprintln!("--models <dir> is required when backend.kind == \"zont\"");
+        std::process::exit(2);
+    });
+    let loaded_models = ModelBundle::load(&mdir).unwrap_or_else(|e| {
+        eprintln!("Failed to load models from {}: {e}", mdir.display());
+        std::process::exit(1);
+    });
+    let missing_forecast = loaded_models.missing_forecast_models();
+    if !missing_forecast.is_empty() {
+        eprintln!(
+            "Incomplete ZONT model directory {}: missing required forecast model(s): {}",
+            mdir.display(),
+            missing_forecast.join(", ")
+        );
+        std::process::exit(1);
+    }
+    let missing_control = loaded_models.missing_control_models();
+    if !missing_control.is_empty() {
+        eprintln!(
+            "Warning: ZONT model directory {} is missing thermal/RL control model(s): {}",
+            mdir.display(),
+            missing_control.join(", ")
+        );
+    }
+    let models = Arc::new(loaded_models);
+    let folder = state_root.join(zont.device_id.to_string());
+    let paths = load_mapping_or_default(&folder, &zont).expect("load channel mapping");
+
+    let controller_lock = ControllerLock::for_state_dir(&state_root);
+    if supervised && !read_only {
+        let _guard = controller_lock.lock_blocking().unwrap_or_else(|e| {
+            eprintln!("Failed to acquire controller lock for startup bootstrap: {e}");
+            std::process::exit(1);
+        });
+        if let Err(e) = init_missing_state_files(&state_root) {
+            eprintln!(
+                "Failed to initialize missing supervised state files in {}: {e}",
+                state_root.display()
+            );
+            std::process::exit(1);
+        }
+    }
+
+    let live_client = load_live_client(zont.device_id);
+    let client = Arc::new(if read_only {
+        DaemonTransport::ReadOnly(ReadOnlyTransport(live_client))
+    } else {
+        DaemonTransport::Live(live_client)
+    });
+
+    let assets_obs = assets_dir.clone();
+    let ctx = Arc::new(AppContext {
+        bind_host: site.http.bind_host.clone(),
+        site: site.clone(),
+        state_root: state_root.clone(),
+        live_folder: Some(folder.clone()),
+        assets_dir,
+        models_dir,
+        supervised,
+        read_only,
+        port,
+        latest_state: RwLock::new(json!({
+            "mode": "live",
+            "warning": "Ожидание первого опроса ZONT.",
+        })),
+        controller_lock,
+        state_write_lock: Mutex::new(()),
+    });
+
+    // Observer thread (5-minute aligned schedule; +10s offset in --read-only shadow mode).
+    {
+        let ctx_obs = Arc::clone(&ctx);
+        let client_obs = Arc::clone(&client);
+        let models_obs = Arc::clone(&models);
+        let site_obs = site.clone();
+        let zont_obs = zont.clone();
+        let folder_obs = folder.clone();
+        let state_obs = state_root.clone();
+        std::thread::spawn(move || loop {
+            let profile = read_schedule(&state_obs, &site_obs);
+            let next_state = match effective_air_band(&state_obs, &site_obs, Some(&assets_obs)) {
+                Ok(air_band) => match update_once(
+                    client_obs.as_ref(),
+                    &paths,
+                    &folder_obs,
+                    profile,
+                    &models_obs,
+                    air_band,
+                    &site_obs,
+                    &zont_obs,
+                    !read_only,
+                ) {
+                    Ok(fresh) => fresh,
+                    Err(e) => {
+                        eprintln!("{} Poll {}", site_obs.format_local_minute(unix_now()), e);
+                        let prev = ctx_obs
+                            .latest_state
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        stale_frame(
+                            &prev,
+                            "Ошибка опроса. Показания устарели. Следующая попытка через пять минут.",
+                        )
+                    }
+                },
+                Err(e) => {
+                    eprintln!(
+                        "{} native.json error {}",
+                        site_obs.format_local_minute(unix_now()),
+                        e
+                    );
+                    let prev = ctx_obs
+                        .latest_state
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    stale_frame(
+                        &prev,
+                        "Ошибка чтения native.json. Расчёт приостановлен.",
+                    )
+                }
+            };
+            *ctx_obs
+                .latest_state
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = next_state;
+            let now = unix_now();
+            let offset = if read_only { 25 } else { 15 };
+            let wait = 300 - (now - offset).rem_euclid(300);
+            std::thread::sleep(Duration::from_secs(wait as u64));
+        });
+    }
+
+    // Regulator thread (adaptive 15s return / 60s start-to-start cadence; disabled in --read-only).
+    if supervised && !read_only {
+        let ctx_reg = Arc::clone(&ctx);
+        let client_reg = Arc::clone(&client);
+        let site_reg = site.clone();
+        let zont_reg = zont.clone();
+        let state_reg = state_root.clone();
+        std::thread::spawn(move || loop {
+            let started = Instant::now();
+            match ctx_reg.controller_lock.lock_blocking() {
+                Ok(_guard) => {
+                    let now = unix_now();
+                    let mut fetch_fn = || Ok(ctx_reg.current_status(unix_now()));
+                    if let Err(e) = supervisor_tick(
+                        &state_reg,
+                        &site_reg,
+                        &zont_reg,
+                        now,
+                        client_reg.as_ref(),
+                        &mut fetch_fn,
+                        false,
+                    ) {
+                        eprintln!(
+                            "{} Regulator tick error: {e}",
+                            site_reg.format_local_minute(unix_now())
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{} Controller lock error: {e}",
+                        site_reg.format_local_minute(unix_now())
+                    );
+                }
+            }
+            let sleep_dur = regulator_sleep_duration(&state_reg, started.elapsed(), unix_now());
+            std::thread::sleep(sleep_dur);
+        });
+    } else if supervised && read_only {
+        println!("ml-climate running in read-only shadow mode: regulator actuation disabled");
+    }
+
+    run_server(ctx).expect("http server");
+}
+
+fn cmd_restore_only(args: &[String]) {
+    let site = load_site(args, true);
+    let state_root = PathBuf::from(flag_val(args, "--state").unwrap_or_else(|| usage()));
+    let zont = ZontConfig::from_site_config(&site).unwrap_or_else(|e| {
+        eprintln!("Invalid backend.zont configuration: {e}");
+        std::process::exit(1);
+    });
+    let client = load_live_client(zont.device_id);
+    let lock = ControllerLock::for_state_dir(&state_root);
+    let _guard = match lock.lock_blocking() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("restore-only lock error: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = restore_only(&state_root, &site, &zont, unix_now(), &client) {
+        eprintln!("restore-only supervisor error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        usage();
+    }
+    match args[1].as_str() {
+        "daemon" => cmd_daemon(&args[2..]),
+        "restore-only" => cmd_restore_only(&args[2..]),
+        "simulate" => cmd_simulate(&args[2..]),
+        "smoke" => cmd_smoke(&args[2..]),
+        "bench" => cmd_bench(&args[2..]),
+        _ => usage(),
+    }
+}

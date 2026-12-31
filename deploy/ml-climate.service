@@ -1,0 +1,49 @@
+[Unit]
+Description=ml-climate Predictive Heating Controller & Web Portal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ml-climate
+Group=ml-climate
+WorkingDirectory=/opt/ml-climate
+RuntimeDirectory=ml-climate
+StateDirectory=ml-climate
+
+# Credentials loaded via systemd LoadCredential (never pass tokens in CLI args).
+# Create /etc/ml-climate/client and /etc/ml-climate/token with chmod 0600.
+LoadCredential=client:/etc/ml-climate/client
+LoadCredential=token:/etc/ml-climate/token
+
+ExecStart=/usr/local/bin/ml-climate daemon \
+  --config /etc/ml-climate/config.json \
+  --models /opt/ml-climate/models \
+  --state /var/lib/ml-climate \
+  --assets /opt/ml-climate/web \
+  --port 8766 \
+  --supervised
+
+# For read-only shadow verification before enabling hardware actuation, keep --supervised
+# and add --read-only so ZONT telemetry and ML/RL diagnostics remain visible without writes.
+
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# For an existing-state cutover (reusing a populated state directory), update
+# both --state above and ReadWritePaths below to match that directory.
+ReadWritePaths=/var/lib/ml-climate
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

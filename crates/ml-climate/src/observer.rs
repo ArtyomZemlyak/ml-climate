@@ -1,0 +1,1204 @@
+//! Live observer pipeline: ZONT or virtual-simulator polling, Open-Meteo weather with cached fallback,
+//! active production ML/RL models (`rolling_estimate` + `heat_shadow` + `recovery`),
+//! atomic `predictions.jsonl` logging, chart series, and prospective accuracy scoring.
+use backend_sim::{default_sim_actor, SimBackend};
+use backend_zont::config::ZontConfig;
+use backend_zont::native::{setpoint_mask_for_folder, NativeState};
+use backend_zont::transport::ZontTransport;
+use climate_core::backend::TelemetrySource;
+use climate_core::config::{
+    format_local_minute, local_hour, parse_iso_timestamp, read_json_opt, round_digits,
+    save_json_atomic, serialize_json_finite, unix_now, write_bytes_atomic, ClimateError, Result,
+    SiteConfig,
+};
+use climate_core::models::climate::{estimate, short_forecast, EstimateOutput};
+use climate_core::models::direct_actor::recommend as actor_recommend;
+use climate_core::models::dispatch::{project as dispatch_project, DispatchOutput};
+use climate_core::models::heat::{coverage, load_measurements};
+use climate_core::models::inertia::project_inertia_plan;
+use climate_core::models::recovery;
+use climate_core::models::transfer::{
+    planner_shadow, transfer_shadow, transition_scenarios, TransitionRow,
+};
+use climate_core::models::{heat_shadow_snapshot, ModelBundle};
+use climate_core::telemetry::{boiler_state, save_points, snapshot, write_snapshot_csv};
+use climate_core::weather::{fetch_or_load_weather_docs, weather_grid_from_docs};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+pub const POLL_DATA_TYPES: [&str; 4] = [
+    "z3k_temperature",
+    "z3k_radio_sensor",
+    "z3k_heating_circuit",
+    "z3k_boiler_adapter",
+];
+
+/// Evaluate climate, phase6, transition, short, and transfer models on a 10-minute snapshot.
+pub fn rolling_estimate(
+    grid: &[i64],
+    matrix: &[[f64; 4]],
+    meteo: &[[f64; 5]],
+    profile: Option<[f64; 24]>,
+    models: &ModelBundle,
+    tz_offset_hours: i32,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    if grid.len() != matrix.len() || grid.len() < 145 || meteo.len() < 50 {
+        out.insert(
+            "warning".into(),
+            json!(climate_core::config::HISTORY_GAP_WARNING),
+        );
+        return out;
+    }
+
+    let (Some(climate_m), Some(phase6_m), Some(replay_m)) =
+        (&models.climate, &models.phase6, &models.replay)
+    else {
+        let missing = models.missing_forecast_models();
+        eprintln!(
+            "Warning: skipping rolling_estimate due to missing forecast model(s): {}",
+            missing.join(", ")
+        );
+        return out;
+    };
+
+    let last_ts = *grid.last().unwrap();
+    let offset = (last_ts.rem_euclid(3600) as f64) / 3600.0;
+    let base_hour = (last_ts.div_euclid(3600) - 24) as f64;
+    let hours: [f64; 25] = std::array::from_fn(|i| (i as f64) + base_hour + offset);
+
+    let mut w = [[0.0; 5]; 49];
+    if offset == 0.0 {
+        w.copy_from_slice(&meteo[..49]);
+    } else {
+        let one_minus = 1.0 - offset;
+        for i in 0..49 {
+            for c in 0..5 {
+                w[i][c] = meteo[i][c] * one_minus + meteo[i + 1][c] * offset;
+            }
+        }
+    }
+
+    let start_idx = matrix.len() - 145;
+    let hourly: [[f64; 4]; 25] = std::array::from_fn(|i| matrix[start_idx + i * 6]);
+
+    let est: EstimateOutput = match estimate(&hours, &hourly, &w, climate_m, phase6_m, replay_m) {
+        Ok(e) => e,
+        Err(warn) => {
+            out.insert("warning".into(), json!(warn));
+            return out;
+        }
+    };
+
+    out.insert(
+        "forecast".into(),
+        serde_json::to_value(&est.forecast).unwrap(),
+    );
+    out.insert("phase6".into(), json!(est.phase6));
+    out.insert("prev".into(), json!(est.prev));
+    out.insert("current".into(), json!(est.current));
+    out.insert(
+        "outlook".into(),
+        serde_json::to_value(&est.outlook).unwrap(),
+    );
+    out.insert("weights".into(), json!(est.weights));
+    out.insert("thresholds".into(), json!(est.thresholds));
+
+    if let (Some(prof), Some(trans_std)) = (profile, models.transition.as_ref()) {
+        let stepped = models.transition_stepped.is_some()
+            && (hourly.iter().any(|r| r[2] < 22.5) || prof.iter().any(|&v| v < 22.5));
+        let fit = if stepped {
+            models.transition_stepped.as_ref().unwrap()
+        } else {
+            trans_std
+        };
+        let hour = local_hour(tz_offset_hours, last_ts);
+        match transition_scenarios(fit, &hourly, &w, hour, &prof, stepped) {
+            Ok(sc) => {
+                out.insert("transition_v1".into(), serde_json::to_value(&sc).unwrap());
+                out.insert(
+                    "transition_model".into(),
+                    json!(if stepped { "stepped" } else { "standard" }),
+                );
+                out.insert("profile".into(), json!(prof));
+            }
+            Err(_) => {
+                out.insert(
+                    "transition_warning".into(),
+                    json!("Сценарии расписания недоступны."),
+                );
+            }
+        }
+    }
+
+    if let Some(short_bundle) = &models.short {
+        let short_map = short_forecast(&matrix[start_idx..], meteo, short_bundle);
+        out.insert("short".into(), serde_json::to_value(&short_map).unwrap());
+        if let Some(nets) = &models.short_nets {
+            match transfer_shadow(nets, &hourly, &w, &short_map) {
+                Ok(tv) => {
+                    out.insert("transfer_v1".into(), serde_json::to_value(&tv).unwrap());
+                }
+                Err(_) => {
+                    out.insert(
+                        "transfer_warning".into(),
+                        json!("Не удалось рассчитать дополнительный прогноз."),
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Complete live 5-minute ZONT observer poll.
+/// In read-only shadow mode (`persist_state == false`), performs ZERO ZONT polls and ZERO file writes.
+pub fn poll<T: ZontTransport>(
+    api: &T,
+    paths: &[String; 4],
+    folder: &Path,
+    profile: Option<[f64; 24]>,
+    models: &ModelBundle,
+    air_band: f64,
+    site: &SiteConfig,
+    zont: &ZontConfig,
+    persist_state: bool,
+) -> Result<Value> {
+    let end = api.now_secs();
+    if persist_state {
+        let cursor_path = folder.join("last-poll.txt");
+        let last: i64 = fs::read_to_string(&cursor_path)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let start = (end - 3 * 86400).max((end - 3 * 3600).min(last - 3600));
+        let data = api.fetch_history(&POLL_DATA_TYPES, start, end)?;
+        save_points(folder, &data, start, end)?;
+        if data.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+            write_bytes_atomic(&cursor_path, end.to_string().as_bytes())?;
+        }
+    }
+    evaluate_local_snapshot(
+        folder,
+        paths,
+        end,
+        profile,
+        models,
+        air_band,
+        site,
+        zont,
+        persist_state,
+    )
+}
+
+/// Run the full prediction pipeline on already-saved `points.sqlite` at timestamp `end`.
+pub fn evaluate_local_snapshot(
+    folder: &Path,
+    paths: &[String; 4],
+    end: i64,
+    profile: Option<[f64; 24]>,
+    models: &ModelBundle,
+    air_band: f64,
+    site: &SiteConfig,
+    zont: &ZontConfig,
+    persist_state: bool,
+) -> Result<Value> {
+    let mask = setpoint_mask_for_folder(folder, site, zont);
+    let snap = snapshot(
+        folder,
+        paths,
+        end,
+        1,
+        site.timezone_offset_hours,
+        mask.as_ref(),
+        persist_state,
+    )?;
+    let last_ts = *snap
+        .grid
+        .last()
+        .ok_or_else(|| ClimateError::Validation("Empty snapshot grid".into()))?;
+    let origin_hour = end.div_euclid(3600);
+
+    let last_row = *snap.matrix.last().unwrap();
+    let values_json: Vec<Value> = last_row
+        .iter()
+        .map(|&x| if x.is_finite() { json!(x) } else { Value::Null })
+        .collect();
+
+    let mut result = Map::new();
+    result.insert("mode".into(), json!("live"));
+    result.insert("checked".into(), json!(end));
+    result.insert("origin".into(), json!(site.format_local_minute(last_ts)));
+    result.insert("last".into(), json!(site.format_local_minute(last_ts)));
+    result.insert(
+        "adapters".into(),
+        serde_json::to_value(boiler_state(folder, last_ts)?)?,
+    );
+    result.insert("values".into(), Value::Array(values_json));
+    result.insert("cadence".into(), serde_json::to_value(&snap.cadence)?);
+
+    let parts: Vec<&str> = paths[2].split('/').collect();
+    let air_circuit = if parts.len() == 3
+        && parts[0] == "z3k_heating_circuit"
+        && parts[2] == "target_temp"
+    {
+        parts[1].parse::<i64>().ok()
+    } else {
+        None
+    };
+    if let Some(ac) = air_circuit {
+        result.insert("air_circuit".into(), json!(ac));
+    }
+
+    if !last_row.iter().all(|v| v.is_finite()) {
+        result.insert(
+            "warning".into(),
+            json!("Нет свежих данных по всем четырём каналам."),
+        );
+        return Ok(Value::Object(result));
+    }
+
+    let (meteo, weather_docs) = match fetch_or_load_weather_docs(
+        folder,
+        &site.weather,
+        origin_hour,
+        None,
+        persist_state,
+    ) {
+        Ok(w) => {
+            result.insert("weather_lag_hours".into(), json!(0));
+            w
+        }
+        Err(_) => {
+            let mut found = None;
+            for age in 1..=3 {
+                if let Ok(w) = fetch_or_load_weather_docs(
+                    folder,
+                    &site.weather,
+                    origin_hour,
+                    Some(origin_hour - age),
+                    persist_state,
+                ) {
+                    result.insert("weather_lag_hours".into(), json!(age));
+                    result.insert(
+                        "warning".into(),
+                        json!(format!(
+                            "Использован предыдущий прогноз погоды, отставание {age} ч."
+                        )),
+                    );
+                    found = Some(w);
+                    break;
+                }
+            }
+            match found {
+                Some(w) => w,
+                None => {
+                    result.insert(
+                        "warning".into(),
+                        json!("Проверьте погоду и файлы модели. Расчёт приостановлен."),
+                    );
+                    return Ok(Value::Object(result));
+                }
+            }
+        }
+    };
+
+    let est_map = rolling_estimate(
+        &snap.grid,
+        &snap.matrix,
+        &meteo,
+        profile,
+        models,
+        site.timezone_offset_hours,
+    );
+    for (k, v) in est_map {
+        result.insert(k, v);
+    }
+
+    let weather_lag = result
+        .get("weather_lag_hours")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(99);
+    let sched = profile.unwrap_or(site.schedule.hourly_target_c);
+    if air_circuit == Some(zont.air_circuit_id)
+        && (models.direct.is_some()
+            || (models.inertia.is_some() && models.actor_v2.is_some()))
+    {
+        let water_path = folder
+            .parent()
+            .and_then(|p| NativeState::read(p).ok())
+            .and_then(|s| s.layout.map(|l| ZontConfig::water_status_path(l.wid)));
+        match load_measurements(
+            folder,
+            last_ts,
+            &zont.thermal_channel_paths(),
+            water_path.as_deref(),
+            &site.pza_curve,
+            mask.as_ref(),
+        ) {
+            Ok((stamps, z)) => {
+                let hist = coverage(&z, last_ts);
+                let complete = hist.complete;
+                result.insert("thermal_history".into(), serde_json::to_value(&hist)?);
+                let has_transition = result.get("transition_v1").and_then(|v| {
+                    serde_json::from_value::<BTreeMap<String, TransitionRow>>(v.clone()).ok()
+                });
+                if let Some(trans) = has_transition
+                    && complete == 216
+                    && models.direct.is_some()
+                    && models.plant_coef.is_some()
+                {
+                    match weather_grid_from_docs(&weather_docs, last_ts, &stamps) {
+                        Ok((w_grid, w_ts)) => {
+                            match heat_shadow_snapshot(
+                                folder,
+                                last_ts,
+                                &stamps,
+                                &z,
+                                &w_grid,
+                                &w_ts,
+                                &trans,
+                                models,
+                                air_band,
+                                &sched,
+                                site.timezone_offset_hours,
+                                &site.pza_curve,
+                                persist_state,
+                            ) {
+                                Ok(hs) => {
+                                    result.insert("heat_shadow".into(), serde_json::to_value(&hs)?);
+                                }
+                                Err(e) => {
+                                    eprintln!("{} Heat shadow {}", site.format_local_minute(end), e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "{} Heat shadow weather_grid {}",
+                                site.format_local_minute(end),
+                                e
+                            );
+                        }
+                    }
+                }
+                if !result.contains_key("heat_shadow")
+                    && (3..216).contains(&complete)
+                    && weather_lag == 0
+                    && let (Some(im), Some(actor)) = (&models.inertia, models.actor_v2.as_ref())
+                {
+                    match weather_grid_from_docs(&weather_docs, last_ts, &stamps) {
+                        Ok((w_grid, _)) => {
+                            if let Some(rec) = recovery::calculate(
+                                &stamps,
+                                &z,
+                                &w_grid,
+                                &im.plant,
+                                actor,
+                                air_band,
+                                &site.safety,
+                                &sched,
+                                site.timezone_offset_hours,
+                                &site.pza_curve,
+                            ) {
+                                result.insert("recovery".into(), serde_json::to_value(&rec)?);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "{} Recovery weather_grid {}",
+                                site.format_local_minute(end),
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "{} Heat shadow measurements {}",
+                    site.format_local_minute(end),
+                    e
+                );
+            }
+        }
+    }
+
+    Ok(Value::Object(result))
+}
+
+/// Produce a live portal-compatible frame directly from `SimBackend` (zero hardware, zero network).
+pub fn evaluate_sim_snapshot(
+    sim: &SimBackend,
+    folder: &Path,
+    models: Option<&ModelBundle>,
+    persist_csv: bool,
+) -> Result<Value> {
+    let site = sim.site();
+    let now = unix_now();
+    let stamp = sim.current_timestamp();
+    let snap = sim.read_snapshot(now)?;
+    let (stamps, z) = sim.read_thermal_grid(stamp)?;
+    let (w_grid, w_ts) = sim.weather_window();
+    let plant = models
+        .and_then(|m| m.inertia.as_ref().map(|i| &i.plant))
+        .unwrap_or_else(|| sim.plant());
+    let default_actor = default_sim_actor();
+    let actor = models
+        .and_then(|m| m.active_actor())
+        .unwrap_or(&default_actor);
+    let band = sim.sim_config().air_band_c;
+    let sched = &site.schedule.hourly_target_c;
+
+    let mut disp = dispatch_project(
+        plant,
+        &z,
+        &w_grid,
+        stamp,
+        band,
+        sched,
+        site.timezone_offset_hours,
+        &site.pza_curve,
+    );
+    if let DispatchOutput::Ready {
+        actor: ref mut slot,
+        ..
+    } = disp
+    {
+        let vote = actor_recommend(
+            &z,
+            &w_grid,
+            stamp,
+            actor,
+            sched,
+            site.timezone_offset_hours,
+            Some(&stamps),
+            Some(&w_ts),
+        );
+        *slot = serde_json::to_value(vote).ok();
+    }
+
+    let plan = project_inertia_plan(
+        plant,
+        &z,
+        &w_grid,
+        stamp,
+        sched,
+        site.timezone_offset_hours,
+    );
+    let rollout = climate_core::models::inertia::rollout(
+        plant,
+        &z,
+        &w_grid,
+        z.len() - 1,
+        &site.pza_curve,
+    );
+    let h1 = round_digits(rollout[5][0], 3);
+    let h3 = round_digits(rollout[17][0], 3);
+    let h6 = round_digits(rollout[35][0], 3);
+
+    if persist_csv {
+        let start = stamps.len().saturating_sub(145);
+        let grid = &stamps[start..];
+        let cols_v = [
+            z.r[start..].to_vec(),
+            z.air[start..].to_vec(),
+            z.u[start..].to_vec(),
+            z.b[start..].to_vec(),
+        ];
+        let zeros = vec![0.0; grid.len()];
+        let cols_age = [zeros.clone(), zeros.clone(), zeros.clone(), zeros];
+        write_snapshot_csv(
+            folder,
+            "10min.csv",
+            grid,
+            &cols_v,
+            &cols_age,
+            site.timezone_offset_hours,
+        )?;
+    }
+
+    let end_idx = z.len() - 1;
+    let origin = site.format_local_minute(stamp);
+    Ok(json!({
+        "mode": "live",
+        "backend": "sim",
+        "site_name": site.site_name,
+        "checked": now,
+        "origin": origin,
+        "last": origin,
+        "weather_lag_hours": 0,
+        "values": [
+            snap.room_temp_c,
+            snap.outside_temp_c,
+            snap.target_temp_c,
+            snap.boiler_room_temp_c.unwrap_or(snap.room_temp_c + 1.4),
+        ],
+        "cadence": [
+            { "n": 144, "median": 600.0 },
+            { "n": 144, "median": 600.0 },
+            { "n": 144, "median": 600.0 },
+            { "n": 144, "median": 600.0 }
+        ],
+        "adapters": {
+            "sim": {
+                "ch": { "value": if snap.boiler.central_heating { 1.0 } else { 0.0 }, "age": 0 },
+                "flame": { "value": if snap.boiler.flame { 1.0 } else { 0.0 }, "age": 0 },
+                "dhw": { "value": 0.0, "age": 0 },
+                "fault": { "value": 0.0, "age": 0 },
+                "flow": { "value": snap.boiler.flow_temp_c, "age": 0 },
+                "return": { "value": snap.boiler.return_temp_c, "age": 0 },
+                "requested": { "value": snap.boiler.setpoint_temp_c, "age": 0 },
+                "modulation": { "value": snap.boiler.modulation_pct, "age": 0 },
+                "heating": snap.boiler.central_heating && snap.boiler.flame
+            }
+        },
+        "forecast": [
+            { "h": 3, "value": h3, "error": 0.18 },
+            { "h": 6, "value": h6, "error": 0.27 }
+        ],
+        "transition_v1": {
+            "1": { "hold": h1, "profile": h1 },
+            "3": { "hold": h3, "profile": h3 },
+            "6": { "hold": h6, "profile": h6 }
+        },
+        "profile": sched,
+        "thermal_history": {
+            "complete": 216,
+            "required": 216,
+            "earliest": stamp
+        },
+        "heat_shadow": {
+            "prediction": {
+                "1": { "hold": h1, "flame_minutes": if snap.boiler.flame { 35.0 } else { 10.0 } },
+                "3": { "hold": h3, "flame_minutes": 95.0 },
+                "6": { "hold": h6, "flame_minutes": 185.0 }
+            },
+            "pza": round_digits(z.pza[end_idx], 1),
+            "flow": round_digits(z.water[end_idx], 1),
+            "mode": "sim",
+            "inertia": {
+                "mode": "sim",
+                "hold": { "1": h1, "3": h3, "6": h6 },
+                "updates": 0,
+                "skipped": 0,
+                "water_10min": round_digits(rollout[0][1], 2),
+                "plan": plan,
+                "scores": {}
+            },
+            "dispatch": disp
+        }
+    }))
+}
+
+/// Produce `control` preview record for portal compatibility.
+pub fn planner_preview(frame: &Value) -> Value {
+    let mut reasons: Vec<&str> = Vec::new();
+    let proposal = frame.get("simulated_setting").and_then(|v| v.as_f64());
+    let current_sp = frame
+        .pointer("/current/2")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(f64::NAN);
+    match proposal {
+        None => reasons.push("Неизвестна фаза нагрева"),
+        Some(p) if (p - current_sp).abs() > 0.5 => reasons.push("Изменение больше 0,5 °C"),
+        Some(p) if p == current_sp => reasons.push("Уставка уже совпадает"),
+        _ => {}
+    }
+    if frame.get("mode").and_then(|v| v.as_str()) != Some("live")
+        || frame.get("warning").map(|v| !v.is_null()).unwrap_or(false)
+    {
+        reasons.push("Нет подтверждённых свежих показаний");
+    }
+    let adapters = frame.get("adapters").and_then(|v| v.as_object());
+    let one_heating = adapters
+        .map(|m| {
+            m.len() == 1
+                && m.values()
+                    .next()
+                    .and_then(|a| a.get("heating"))
+                    .map(|h| !h.is_null())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !one_heating {
+        reasons.push("Нет однозначного состояния отопления по шине");
+    }
+    let trans_ok = frame
+        .get("transition_v1")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            !m.is_empty()
+                && m.values()
+                    .all(|row| row.get("profile").map(|p| !p.is_null()).unwrap_or(false))
+        })
+        .unwrap_or(false);
+    if !trans_ok {
+        reasons.push("Расписание вне диапазона модели");
+    }
+    let circuit = frame.get("air_circuit").and_then(|v| v.as_i64());
+    if circuit.is_none() {
+        reasons.push("Не определён воздушный контур");
+    }
+    let origin = frame
+        .get("origin")
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_iso_timestamp(s).ok())
+        .unwrap_or(0);
+    let checked = frame.get("checked").and_then(|v| v.as_i64()).unwrap_or(0);
+    if !(origin <= checked && checked < origin + 600) {
+        reasons.push("Срез устарел");
+    }
+    reasons.push("Режим наблюдения");
+    json!({
+        "enabled": false,
+        "sent": false,
+        "proposed_air_c": proposal,
+        "reasons": reasons,
+        "air_circuit": circuit,
+        "valid_until": origin + 600,
+        "observed_air_c": current_sp,
+    })
+}
+
+/// Attach `planner_shadow` + `control` preview and append once per 10-min slot to `predictions.jsonl`.
+pub fn record_once(
+    folder: &Path,
+    frame: &mut Value,
+    profile: [f64; 24],
+    persist: bool,
+) -> Result<bool> {
+    if frame.get("forecast").is_none_or(|v| v.is_null())
+        || frame.get("weights").is_none_or(|v| v.is_null())
+    {
+        return Ok(false);
+    }
+    let est: EstimateOutput = serde_json::from_value(json!({
+        "forecast": frame["forecast"],
+        "phase6": frame["phase6"],
+        "prev": frame["prev"],
+        "current": frame["current"],
+        "outlook": frame["outlook"],
+        "weights": frame["weights"],
+        "thresholds": frame["thresholds"],
+    }))?;
+    let origin_str = frame
+        .get("origin")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ClimateError::Validation("Missing origin".into()))?
+        .to_string();
+    let hour = origin_str
+        .get(11..13)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let used_profile = frame
+        .get("profile")
+        .and_then(|v| serde_json::from_value::<[f64; 24]>(v.clone()).ok())
+        .unwrap_or(profile);
+    let shadow = planner_shadow(&est, hour, &used_profile);
+    if let Some(obj) = frame.as_object_mut() {
+        obj.insert("profile".into(), json!(shadow.profile));
+        obj.insert("simulated_setting".into(), json!(shadow.simulated_setting));
+        obj.insert("by_initial_heat".into(), json!(shadow.by_initial_heat));
+    }
+    let preview = planner_preview(frame);
+    if let Some(obj) = frame.as_object_mut() {
+        obj.insert("control".into(), preview);
+    }
+
+    if !persist {
+        return Ok(false);
+    }
+
+    let dest = folder.join("predictions.jsonl");
+    let mut payload = serialize_json_finite(frame)?;
+    payload.push(b'\n');
+
+    let mut fp = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&dest)?;
+    let len = fp.seek(SeekFrom::End(0))?;
+    let start = len.saturating_sub(131_072);
+    fp.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    fp.read_to_end(&mut tail)?;
+    if !tail.is_empty() && !tail.ends_with(b"\n") {
+        let cut = tail
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        if cut == 0 && start > 0 {
+            return Err(ClimateError::Validation("Journal line exceeds tail window".into()));
+        }
+        let mut bad = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(folder.join("partial.log"))?;
+        bad.write_all(&tail[cut..])?;
+        bad.write_all(b"\n")?;
+        fp.set_len(start + cut as u64)?;
+        tail.truncate(cut);
+    }
+    if !tail.is_empty()
+        && let Some(last_line) = tail.split(|&b| b == b'\n').rfind(|l| !l.is_empty())
+    {
+        let last_val: Value = serde_json::from_slice(last_line)?;
+        if last_val
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            >= origin_str.as_str()
+        {
+            return Ok(false);
+        }
+    }
+    fp.seek(SeekFrom::End(0))?;
+    fp.write_all(&payload)?;
+    fp.flush()?;
+    fp.sync_all()?;
+    Ok(true)
+}
+
+/// Complete ZONT observer cycle: poll + log + hourly accuracy update (clean, zero obsolete SARSA).
+pub fn update_once<T: ZontTransport>(
+    api: &T,
+    paths: &[String; 4],
+    folder: &Path,
+    profile: [f64; 24],
+    models: &ModelBundle,
+    air_band: f64,
+    site: &SiteConfig,
+    zont: &ZontConfig,
+    persist: bool,
+) -> Result<Value> {
+    let mut fresh = poll(
+        api,
+        paths,
+        folder,
+        Some(profile),
+        models,
+        air_band,
+        site,
+        zont,
+        persist,
+    )?;
+    match record_once(folder, &mut fresh, profile, persist) {
+        Ok(written) => {
+            if persist && written && fresh.get("transition_v1").is_some() {
+                let acc_path = folder.join("accuracy.json");
+                let stale_acc = fs::metadata(&acc_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| d.as_secs() > 3600)
+                    .unwrap_or(true);
+                if stale_acc {
+                    let since = unix_now() - 30 * 86400;
+                    match score_transfer(&folder.join("predictions.jsonl"), Some(since)) {
+                        Ok(scores) => {
+                            if let Err(e) = save_json_atomic(&acc_path, &scores) {
+                                eprintln!(
+                                    "{} Accuracy save {}",
+                                    format_local_minute(site.timezone_offset_hours, unix_now()),
+                                    e
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "{} Accuracy score {}",
+                                format_local_minute(site.timezone_offset_hours, unix_now()),
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "{} Journal {}",
+                format_local_minute(site.timezone_offset_hours, unix_now()),
+                e
+            );
+            if let Some(obj) = fresh.as_object_mut() {
+                obj.insert(
+                    "warning".into(),
+                    json!("Не удалось сохранить расчёт. Проверьте журнал и свободное место."),
+                );
+                obj.remove("simulated_setting");
+            }
+        }
+    }
+    Ok(fresh)
+}
+
+/// Produce stale dashboard frame.
+pub fn stale_frame(previous: &Value, warning: &str) -> Value {
+    let mut out = Map::new();
+    for k in ["checked", "last", "origin", "values", "cadence"] {
+        if let Some(v) = previous.get(k) {
+            out.insert(k.into(), v.clone());
+        }
+    }
+    out.insert("mode".into(), json!("live"));
+    out.insert("stale".into(), json!(true));
+    out.insert("warning".into(), json!(warning));
+    out.insert("control".into(), json!({ "enabled": false, "sent": false }));
+    Value::Object(out)
+}
+
+/// Extract recent chart forecast series from tail of `predictions.jsonl`.
+pub fn chart_forecasts(folder: &Path, now: i64) -> Result<Vec<Value>> {
+    let path = folder.join("predictions.jsonl");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let mut f = fs::File::open(&path)?;
+    let len = f.seek(SeekFrom::End(0))?;
+    let start = len.saturating_sub(4 * 1024 * 1024);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    let slice = if start > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => return Ok(Vec::new()),
+        }
+    } else {
+        &buf[..]
+    };
+
+    let degree = |v: Option<&Value>| -> Value {
+        match v.and_then(|x| x.as_f64()) {
+            Some(x) if x.is_finite() && (10.0..=45.0).contains(&x) => json!(x),
+            _ => Value::Null,
+        }
+    };
+
+    let mut rows: BTreeMap<i64, Value> = BTreeMap::new();
+    for line in slice.split_inclusive(|&b| b == b'\n') {
+        if !line.ends_with(b"\n") {
+            continue;
+        }
+        let Ok(r) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if r.get("mode").and_then(|v| v.as_str()) != Some("live")
+            || r.get("stale").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(origin) = r.get("origin").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(t) = parse_iso_timestamp(origin) else {
+            continue;
+        };
+        let Some(checked) = r.get("checked").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        if t.rem_euclid(600) != 0
+            || rows.contains_key(&t)
+            || !(now - 31 * 3600 <= t && t <= checked && checked <= now && checked < t + 600)
+        {
+            continue;
+        }
+        let mut fc = Map::new();
+        for h in ["1", "3", "6"] {
+            fc.insert(
+                h.into(),
+                json!([
+                    degree(r.pointer(&format!("/transition_v1/{h}/profile"))),
+                    degree(r.pointer(&format!("/transition_v1/{h}/hold"))),
+                    degree(r.pointer(&format!("/heat_shadow/prediction/{h}/hold"))),
+                    degree(r.pointer(&format!("/heat_shadow/inertia/hold/{h}"))),
+                ]),
+            );
+        }
+        rows.insert(
+            t,
+            json!({
+                "t": t,
+                "checked": checked,
+                "forecast": fc,
+            }),
+        );
+    }
+    Ok(rows.into_values().collect())
+}
+
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos = q * ((n - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - (lo as f64);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+fn error_metrics(err: &[f64]) -> Value {
+    let n = err.len();
+    let mut abs_e: Vec<f64> = err.iter().map(|v| v.abs()).collect();
+    abs_e.sort_by(f64::total_cmp);
+    let mae = abs_e.iter().sum::<f64>() / (n as f64);
+    let bias = err.iter().sum::<f64>() / (n as f64);
+    let hits = abs_e.iter().filter(|&&e| e <= 0.5).count();
+    json!({
+        "n": n,
+        "mae": mae,
+        "p90": quantile(&abs_e, 0.9),
+        "p95": quantile(&abs_e, 0.95),
+        "max": *abs_e.last().unwrap(),
+        "hits": hits,
+        "hit": (hits as f64) / (n as f64),
+        "bias": bias,
+    })
+}
+
+/// Score prospective transfer & transition accuracy from `predictions.jsonl` (streaming).
+pub fn score_transfer(journal_path: &Path, since: Option<i64>) -> Result<Value> {
+    let mut frames: BTreeMap<i64, Value> = BTreeMap::new();
+    let file = fs::File::open(journal_path)?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if frame.get("mode").and_then(|v| v.as_str()) != Some("live") {
+            continue;
+        }
+        let Some(origin) = frame.get("origin").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(ts) = parse_iso_timestamp(origin) else {
+            continue;
+        };
+        if since.is_none_or(|s| ts >= s) {
+            frames.entry(ts).or_insert(frame);
+        }
+    }
+
+    let mut result = Map::new();
+    for key in ["1", "3", "6"] {
+        let h: i64 = key.parse().unwrap();
+        let mut e_short = Vec::new();
+        let mut e_blend = Vec::new();
+        let mut e_guarded = Vec::new();
+        let mut flagged = 0usize;
+        let mut candidates = 0usize;
+
+        for (&ts, f) in &frames {
+            let Some(stored) = f.pointer(&format!("/transfer_v1/{key}")) else {
+                continue;
+            };
+            let Some(short_v) = f.pointer(&format!("/short/{key}")).and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            candidates += 1;
+            let due = ts + 3600 * h;
+            let Some(target) = frames.get(&due) else {
+                continue;
+            };
+            let fc = f.get("checked").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let tc = target.get("checked").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if !(ts <= fc && fc < (ts + 600).min(due) && due <= tc && tc < due + 600) {
+                continue;
+            }
+            let Some(actual) = target.pointer("/values/0").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let Some(blend_v) = stored.get("blend").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let Some(guard_v) = stored.get("guarded").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let r0 = short_v - actual;
+            let r1 = blend_v - actual;
+            let r2 = guard_v - actual;
+            if r0.is_finite() && r1.is_finite() && r2.is_finite() {
+                e_short.push(r0);
+                e_blend.push(r1);
+                e_guarded.push(r2);
+                if stored
+                    .get("extreme")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    flagged += 1;
+                }
+            }
+        }
+
+        let mut entry = Map::new();
+        entry.insert("issued".into(), json!(candidates));
+        entry.insert("matched".into(), json!(e_short.len()));
+        entry.insert("extreme".into(), json!(flagged));
+        if !e_short.is_empty() {
+            entry.insert("short".into(), error_metrics(&e_short));
+            entry.insert("blend".into(), error_metrics(&e_blend));
+            entry.insert("guarded".into(), error_metrics(&e_guarded));
+        }
+        entry.insert("transition".into(), compare_plan(&frames, key));
+        result.insert(key.into(), Value::Object(entry));
+    }
+    Ok(Value::Object(result))
+}
+
+fn compare_plan(frames: &BTreeMap<i64, Value>, key: &str) -> Value {
+    let h: i64 = key.parse().unwrap();
+    let steps = (h * 6) as usize;
+    let mut hold_s = Vec::new();
+    let mut hold_m = Vec::new();
+    let mut prof_s = Vec::new();
+    let mut prof_m = Vec::new();
+    let mut sw_s = Vec::new();
+    let mut sw_m = Vec::new();
+
+    for (&ts, f) in frames {
+        let Some(fc) = f.pointer(&format!("/transition_v1/{key}")) else {
+            continue;
+        };
+        let Some(short_v) = f.pointer(&format!("/short/{key}")).and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let mut all_ok = true;
+        let mut observed = Vec::with_capacity(steps);
+        for j in 0..=steps {
+            let slot = ts + (j as i64) * 600;
+            let Some(sf) = frames.get(&slot) else {
+                all_ok = false;
+                break;
+            };
+            let sc = sf.get("checked").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if !(slot <= sc && sc < slot + 600) {
+                all_ok = false;
+                break;
+            }
+            if j < steps {
+                match sf.pointer("/values/2").and_then(|v| v.as_f64()) {
+                    Some(v) => observed.push(v),
+                    None => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !all_ok {
+            continue;
+        }
+        let Some(actual) = frames[&(ts + h * 3600)]
+            .pointer("/values/0")
+            .and_then(|v| v.as_f64())
+        else {
+            continue;
+        };
+        let Some(hold_v) = fc.get("hold").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let base = short_v - actual;
+        if observed.iter().all(|&v| (v - observed[0]).abs() <= 0.05) {
+            hold_s.push(base);
+            hold_m.push(hold_v - actual);
+        }
+        if let Some(prof_v) = fc.get("profile").and_then(|v| v.as_f64()) {
+            let hour = f
+                .get("origin")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.get(11..13))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            if let Some(profile) = f.get("profile").and_then(|v| v.as_array())
+                && profile.len() == 24
+            {
+                let planned: Vec<f64> = (0..steps)
+                    .filter_map(|j| profile[(hour + j / 6) % 24].as_f64())
+                    .collect();
+                if planned.len() == steps
+                    && observed
+                        .iter()
+                        .zip(planned.iter())
+                        .all(|(&o, &p)| (o - p).abs() <= 0.05)
+                {
+                    prof_s.push(base);
+                    prof_m.push(prof_v - actual);
+                    let pmin = planned.iter().copied().fold(f64::INFINITY, f64::min);
+                    let pmax = planned.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    if pmax - pmin > 0.05 {
+                        sw_s.push(base);
+                        sw_m.push(prof_v - actual);
+                    }
+                }
+            }
+        }
+    }
+
+    let fmt = |s: &[f64], m: &[f64]| -> Value {
+        if s.is_empty() {
+            json!({ "n": 0 })
+        } else {
+            json!({
+                "n": s.len(),
+                "short": error_metrics(s),
+                "model": error_metrics(m),
+            })
+        }
+    };
+    json!({
+        "hold": fmt(&hold_s, &hold_m),
+        "profile": fmt(&prof_s, &prof_m),
+        "switch": fmt(&sw_s, &sw_m),
+    })
+}
+
+/// Load channel mapping from `mapping.json` or derive defaults from `ZontConfig`.
+pub fn load_mapping_or_default(folder: &Path, zont: &ZontConfig) -> Result<[String; 4]> {
+    if !folder.join("mapping.json").is_file() {
+        return Ok(zont.monitor_channel_paths());
+    }
+    let raw: Value = read_json_opt(&folder.join("mapping.json"))?
+        .ok_or_else(|| ClimateError::Validation("Missing mapping.json".into()))?;
+    let source = raw
+        .get("channels")
+        .filter(|v| v.is_object())
+        .unwrap_or(&raw);
+    let keys = ["room", "outside", "setpoint", "boiler_room"];
+    let mut out = Vec::with_capacity(4);
+    for k in keys {
+        let p = source
+            .get(k)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ClimateError::Validation(format!("Missing channel {k}")))?;
+        out.push(p.to_string());
+    }
+    let unique: std::collections::HashSet<&String> = out.iter().collect();
+    if unique.len() != 4 || !out[2].ends_with("/target_temp") {
+        return Err(ClimateError::Validation("Invalid mapping.json".into()));
+    }
+    Ok(out.try_into().unwrap())
+}

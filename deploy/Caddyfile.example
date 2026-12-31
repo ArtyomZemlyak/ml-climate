@@ -1,0 +1,33 @@
+# Example Caddy reverse proxy with automatic HTTPS and HTTP Basic Auth.
+# Replace climate.example.com with your domain and generate a bcrypt hash with:
+#   caddy hash-password --plaintext 'your-strong-password'
+
+climate.example.com {
+	encode zstd gzip
+
+	basic_auth {
+		operator $2a$14$REPLACE_WITH_CADDY_HASH_PASSWORD_OUTPUT_000000000000000000
+	}
+
+	@bad_post_origin {
+		method POST
+		not header Origin https://climate.example.com
+	}
+	respond @bad_post_origin 403
+
+	reverse_proxy 127.0.0.1:8766 {
+		header_up Host 127.0.0.1:8766
+		header_up Origin http://127.0.0.1:8766
+		header_up X-Forwarded-Proto {scheme}
+	}
+
+	# Optional subpath deployment (e.g. https://climate.example.com/zont/):
+	# redir /zont /zont/ 308
+	# handle_path /zont/* {
+	# 	reverse_proxy 127.0.0.1:8766 {
+	# 		header_up Host 127.0.0.1:8766
+	# 		header_up Origin http://127.0.0.1:8766
+	# 		header_up X-Forwarded-Proto {scheme}
+	# 	}
+	# }
+}

@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ml-climate · Schedule Explorer</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f2;color:#192f30;font:15px/1.48 system-ui,-apple-system,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1100px;padding:24px 18px 52px;margin:auto}
+section,details{background:#fff;border:1px solid #dbe3dd;border-radius:18px;padding:22px;margin:16px 0}
+header,.row,.actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+header{font-size:13px;font-weight:700;letter-spacing:.06em;color:#12594d}
+.navRight{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.langToggle{display:inline-flex;background:#e4ece7;padding:2px;border-radius:9px}
+.langToggle button{border:0;background:none;color:#2e4f46;font-size:12px;font-weight:700;padding:4px 9px;border-radius:7px;cursor:pointer}
+.langToggle button[aria-pressed=true]{background:#143f38;color:#fff}
+h1{font-size:clamp(26px,3.8vw,38px);line-height:1.12;letter-spacing:-.03em;margin:18px 0 8px}
+h2{font-size:19px;margin:0}
+p{margin:8px 0 12px}
+small,.muted{color:#526764;font-size:13px}
+a{color:#0b6855;text-decoration:none}a:hover{text-decoration:underline}
+button,select{border:1px solid #c8d7d3;border-radius:10px;background:#fff;color:inherit;font:inherit;padding:8px 12px;cursor:pointer}
+button:hover,select:hover{border-color:#15705e}
+button[aria-pressed=true],#csv{background:#106854;color:#fff;border-color:#106854}
+#hours{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:6px;margin:16px 0 8px}
+label{font-size:12px;color:#46635e}#hours label{text-align:center}
+#hours select{font-weight:600;width:100%;font-size:14px;margin-top:4px;padding:8px 2px;text-align:center;background:#eef7f2;color:#055949}
+#hours select.night{background:#eaf0fa;color:#355183}
+.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0}
+.kpis div{padding:14px;background:#eef5f0;border-radius:12px}
+.kpis strong{font-size:clamp(20px,2.8vw,30px);display:block;font-weight:650;color:#075c50}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:13px;font-weight:600;margin-top:14px}
+svg{width:100%;display:block;overflow:visible;touch-action:pan-y}
+#cursorInfo{min-height:40px;font-size:13px;padding:10px;background:#f5f7f6;border-radius:8px;margin-top:6px}
+table{border-collapse:collapse;width:100%;font-size:13px;text-align:right;white-space:nowrap}
+th,td{padding:8px;border-bottom:1px solid #e2e8e3}th{color:#46615e;font-weight:600}
+td:first-child,th:first-child{text-align:left}.scroll{overflow:auto}td b{color:#096557}
+summary{cursor:pointer;font-size:16px;font-weight:650}
+@media(max-width:900px){#hours{grid-template-columns:repeat(6,minmax(0,1fr))}}
+@media(max-width:660px){main{padding:14px 10px}section,details{padding:14px}.kpis{grid-template-columns:1fr;gap:8px}#hours{grid-template-columns:repeat(4,minmax(0,1fr))}}
+</style>
+<main>
+<header>
+ <span id="brandTitle">ML-CLIMATE · SCHEDULE SIMULATOR</span>
+ <div class="navRight">
+  <a href="./" id="backLink">← Live Dashboard</a>
+  <div class="langToggle" role="group" aria-label="Language">
+   <button id="langEn" aria-pressed="true">EN</button>
+   <button id="langRu" aria-pressed="false">RU</button>
+  </div>
+ </div>
+</header>
+
+<h1 id="pageTitle">Explore a 24-hour heating schedule</h1>
+<p id="pageLead">Local what-if thermal simulation on a synthetic 7-day winter profile. Nothing in this window is sent to your boiler.</p>
+
+<section>
+ <div class="row">
+  <h2 id="hoursHeading">Hourly room target</h2>
+  <div class="actions">
+   <button id="constant">Constant 24 °C</button>
+   <button id="sleep">Night 23 °C · Day 24 °C</button>
+  </div>
+ </div>
+ <div id="hours"></div>
+ <small id="hoursNote">Adjust any hour from 22.0 to 25.0 °C in 0.5 °C steps. The schedule repeats every day.</small>
+</section>
+
+<section>
+ <div class="row">
+  <h2 id="compHeading">7-day simulation comparison</h2>
+  <button id="csv">Download CSV</button>
+ </div>
+ <div class="kpis" id="numbers" aria-live="polite"></div>
+ <p id="message"></p>
+ <p id="spread" class="muted"></p>
+ <div class="row">
+  <h2 id="chartHeading">Simulated room temperature and setpoint</h2>
+  <div class="actions">
+   <button id="prev" aria-label="Previous day">←</button>
+   <select id="day" aria-label="Day"></select>
+   <button id="next" aria-label="Next day">→</button>
+  </div>
+ </div>
+ <div class="legend" id="legend"></div>
+ <svg id="chart" aria-label="Simulated room temperature and setpoint chart" role="img"></svg>
+ <div id="cursorInfo"></div>
+ <details style="margin:14px 0 0;padding:14px">
+  <summary id="tableSummary">Hourly values for the selected day</summary>
+  <div class="scroll">
+   <table>
+    <thead><tr id="tableHead"></tr></thead>
+    <tbody id="hourly"></tbody>
+   </table>
+  </div>
+ </details>
+</section>
+</main>
+<script src="replay.js"></script>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const T = {
+  en: {
+    brand: "ML-CLIMATE · SCHEDULE SIMULATOR",
+    back: "← Live Dashboard",
+    title: "Explore a 24-hour heating schedule",
+    lead: "Local what-if thermal simulation on a synthetic 7-day winter profile. Nothing in this window is sent to your boiler.",
+    hoursHeading: "Hourly room target",
+    constant: "Constant 24 °C",
+    sleep: "Night 23 °C · Day 24 °C",
+    hoursNote: "Adjust any hour from 22.0 to 25.0 °C in 0.5 °C steps. The schedule repeats every day.",
+    compHeading: "7-day simulation comparison",
+    csv: "Download CSV",
+    chartHeading: "Simulated room temperature and setpoint",
+    tableSummary: "Hourly values for the selected day",
+    dayLabel: i => `Day ${i + 1}`,
+    legend: `<span style="color:#00836d">━ Predictive model</span><span style="color:#6d72a5">━ Standard schedule</span><span style="color:#b35719">┗ Model setpoint</span><span>┄ Room target</span>`,
+    cols: ["Hour", "Target", "Model setpoint", "Standard sim", "Predictive sim"],
+    kpiMae: "Mean absolute error",
+    kpiMaeNote: "Standard → Predictive",
+    kpiHit: "Time within ±0.5 °C",
+    kpiHitNote: d => `${d >= 0 ? "+" : ""}${d} h difference`,
+    kpiWrites: "Setpoint changes",
+    kpiWritesNote: v => `${v} per day with model`,
+    msg: (chg, pct, set) => `In this simulation, mean tracking error ${chg > 0 ? "dropped" : "rose"} by ${pct}. Model setpoints used: ${set} °C.`,
+    spread: (lo, hi) => `Sensitivity check across ±40% actuator gain and ±0.15 °C deadband shift: error reduction ranges from ${lo} to ${hi}.`,
+    cursor: (h, g, cmd, base, pred) => `${h} · Target ${g} °C · Model setpoint ${cmd} °C · Standard ${base} °C · Predictive ${pred} °C`,
+  },
+  ru: {
+    brand: "ML-CLIMATE · СИМУЛЯТОР РАСПИСАНИЯ",
+    back: "← Панель управления",
+    title: "Проверка 24-часового расписания",
+    lead: "Локальная симуляция на синтетическом 7-дневном зимнем профиле. Значения из этого окна не отправляются в котёл.",
+    hoursHeading: "Цель в комнате по часам",
+    constant: "Всегда 24 °C",
+    sleep: "Ночью 23 °C · днём 24 °C",
+    hoursNote: "Измените любой час от 22,0 до 25,0 °C с шагом 0,5 °C. Профиль повторяется каждые сутки.",
+    compHeading: "Сравнение за 7 суток",
+    csv: "Скачать CSV",
+    chartHeading: "Расчётная температура и уставка",
+    tableSummary: "Почасовые значения выбранного дня",
+    dayLabel: i => `День ${i + 1}`,
+    legend: `<span style="color:#00836d">━ С моделью</span><span style="color:#6d72a5">━ По расписанию</span><span style="color:#b35719">┗ Уставка модели</span><span>┄ Цель в комнате</span>`,
+    cols: ["Час", "Цель", "Уставка модели", "По расписанию", "С моделью"],
+    kpiMae: "Среднее отклонение",
+    kpiMaeNote: "Расписание → модель",
+    kpiHit: "В пределах ±0,5 °C",
+    kpiHitNote: d => `${d >= 0 ? "+" : ""}${d} ч разницы`,
+    kpiWrites: "Изменений уставки",
+    kpiWritesNote: v => `${v} в сутки с моделью`,
+    msg: (chg, pct, set) => `В симуляции отклонение ${chg > 0 ? "снизилось" : "выросло"} на ${pct}. Уставки модели: ${set} °C.`,
+    spread: (lo, hi) => `Проверка чувствительности (±40% усиление, ±0,15 °C сдвиг порогов): снижение ошибки от ${lo} до ${hi}.`,
+    cursor: (h, g, cmd, base, pred) => `${h} · Цель ${g} °C · Уставка ${cmd} °C · По расписанию ${base} °C · С моделью ${pred} °C`,
+  },
+};
+
+function detectLang() {
+  try {
+    const q = new URLSearchParams(location.search).get("lang");
+    if (q === "en" || q === "ru") return q;
+    const saved = localStorage.getItem("ml_climate_lang");
+    if (saved === "en" || saved === "ru") return saved;
+  } catch {}
+  return "en";
+}
+
+let lang = detectLang();
+const tr = () => T[lang];
+const fmt = (v, n = 2) => (lang === "ru" ? v.toFixed(n).replace(".", ",") : v.toFixed(n));
+const pct = v => fmt(100 * v, 1) + "%";
+const clock = h => String(h).padStart(2, "0") + ":00";
+
+const DAYS = 7;
+const archive = syntheticArchive(DAYS);
+let profile = night();
+let result = null;
+let selected = 12;
+const temperatures = [22, 22.5, 23, 23.5, 24, 24.5, 25];
+
+function applyLang() {
+  const s = tr();
+  document.documentElement.lang = lang;
+  get("langEn").setAttribute("aria-pressed", String(lang === "en"));
+  get("langRu").setAttribute("aria-pressed", String(lang === "ru"));
+  get("brandTitle").textContent = s.brand;
+  get("backLink").textContent = s.back;
+  get("pageTitle").textContent = s.title;
+  get("pageLead").textContent = s.lead;
+  get("hoursHeading").textContent = s.hoursHeading;
+  get("constant").textContent = s.constant;
+  get("sleep").textContent = s.sleep;
+  get("hoursNote").textContent = s.hoursNote;
+  get("compHeading").textContent = s.compHeading;
+  get("csv").textContent = s.csv;
+  get("chartHeading").textContent = s.chartHeading;
+  get("tableSummary").textContent = s.tableSummary;
+  get("legend").innerHTML = s.legend;
+  get("tableHead").innerHTML = s.cols.map(c => `<th>${c}</th>`).join("");
+  const curDay = get("day").value || String(DAYS - 1);
+  get("day").innerHTML = Array.from({ length: DAYS }, (_, i) => `<option value="${i}">${s.dayLabel(i)}</option>`).join("");
+  get("day").value = curDay;
+  get("hours").innerHTML = profile
+    .map(
+      (_, h) =>
+        `<label>${clock(h)}<select id="h${h}">${temperatures
+          .map(v => `<option value="${v}">${fmt(v, 1)}</option>`)
+          .join("")}</select></label>`
+    )
+    .join("");
+  for (let i = 0; i < 24; i++) {
+    get("h" + i).onchange = e => {
+      profile[i] = Number(e.target.value);
+      refresh();
+    };
+  }
+  refresh();
+}
+
+function refresh() {
+  const s = tr();
+  for (let i = 0; i < 24; i++) {
+    get("h" + i).value = String(profile[i]);
+    get("h" + i).className = profile[i] < 24 ? "night" : "";
+  }
+  get("constant").setAttribute("aria-pressed", String(profile.join() === flat().join()));
+  get("sleep").setAttribute("aria-pressed", String(profile.join() === night().join()));
+  result = compare(archive, profile);
+  const a = result.baseline;
+  const b = result.controlled;
+  const chg = result.improvement;
+  const kpi = (label, value, note) => `<div><small>${label}</small><strong>${value}</strong><small>${note}</small></div>`;
+  get("numbers").innerHTML =
+    kpi(s.kpiMae, `${fmt(a.mae)} → ${fmt(b.mae)} °C`, s.kpiMaeNote) +
+    kpi(s.kpiHit, `${pct(a.hit)} → ${pct(b.hit)}`, s.kpiHitNote(Math.round((b.hit - a.hit) * b.n))) +
+    kpi(s.kpiWrites, `${a.writes} → ${b.writes}`, s.kpiWritesNote(fmt(b.writes / DAYS, 1)));
+  const settings = [...new Set(result.plan.map(r => r.command))].sort((u, v) => u - v).map(v => fmt(v, 1)).join(" / ");
+  get("message").textContent = s.msg(chg, pct(Math.abs(chg)), settings);
+  const variants = [{ gain: 0.6 }, { gain: 1.4 }, { offset: -0.15 }, { offset: 0.15 }].map(o => compare(archive, profile, o).improvement);
+  get("spread").textContent = s.spread(pct(Math.min(...variants, chg)), pct(Math.max(...variants, chg)));
+  plot();
+}
+
+function plot() {
+  if (!result) return;
+  const day = Number(get("day").value);
+  const from = day * 24;
+  const a = result.base.slice(from, from + 24);
+  const b = result.plan.slice(from, from + 24);
+  get("prev").disabled = day === 0;
+  get("next").disabled = day === DAYS - 1;
+  const svg = get("chart");
+  const W = Math.max(290, svg.clientWidth || 860);
+  const H = 280;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const vals = b.flatMap((r, i) => [r.goal - 0.5, r.goal + 0.5, r.command, r.room, a[i].room]);
+  const lo = Math.floor(Math.min(...vals));
+  const hi = Math.ceil(Math.max(...vals));
+  const x = i => 40 + (i * (W - 52)) / 24;
+  const y = v => 16 + (226 * (hi - v)) / Math.max(1, hi - lo);
+  const label = (X, Y, v) => `<text x="${X}" y="${Y}" fill="#617473" font-size="12">${v}</text>`;
+  let markup = b
+    .map((r, i) => `<rect fill="#edf6ee" x="${x(i)}" y="${y(r.goal + 0.5)}" width="${x(1) - x(0) + 0.25}" height="${y(0) - y(1)}"/>`)
+    .join("");
+  for (let i = lo; i <= hi; i++) markup += label(5, y(i) + 4, i + "°") + `<path stroke="#dce5df" d="M40 ${y(i)} H${x(24)}"/>`;
+  for (let h = 0; h < 24; h += W < 600 ? 6 : 3) markup += label(x(h) - 6, 265, clock(h));
+  for (const [rows, key, color, step] of [
+    [a, "room", "#777eb4", false],
+    [b, "room", "#00836d", false],
+    [b, "command", "#c66321", true],
+    [b, "goal", "#284043", true],
+  ]) {
+    const d = rows.map((r, i) => (i ? "L" : "M") + x(i) + " " + y(r[key]) + (step ? "H" + x(i + 1) : "")).join(" ");
+    markup += `<path d="${d}" stroke="${color}" fill="none" stroke-width="${key === "room" ? 2.7 : 1.9}" ${key === "goal" ? 'stroke-dasharray="5 4"' : ""}/>`;
+  }
+  svg.innerHTML = markup + '<path id="marker" stroke="#586b68" stroke-dasharray="2 3"/>';
+  function point(i) {
+    const r = b[i];
+    get("marker").setAttribute("d", `M${x(i)} 12V244`);
+    get("cursorInfo").textContent = tr().cursor(clock(i), fmt(r.goal, 1), fmt(r.command, 1), fmt(a[i].room), fmt(r.room));
+  }
+  point(selected);
+  svg.onpointermove = e => {
+    selected = clamp(Math.floor(((e.clientX - svg.getBoundingClientRect().left - 40) * 24) / (W - 52)), 0, 23);
+    point(selected);
+  };
+  get("hourly").innerHTML = b
+    .map(
+      (r, i) =>
+        `<tr><td>${clock(i)}</td><td>${fmt(r.goal, 1)}</td><td>${r.change ? "<b>" : ""}${fmt(r.command, 1)}${
+          r.change ? "</b>" : ""
+        }</td><td>${fmt(a[i].room)}</td><td>${fmt(r.room)}</td></tr>`
+    )
+    .join("");
+}
+
+function setLang(next) {
+  lang = next;
+  try { localStorage.setItem("ml_climate_lang", lang); } catch {}
+  applyLang();
+}
+get("langEn").onclick = () => setLang("en");
+get("langRu").onclick = () => setLang("ru");
+get("sleep").onclick = () => { profile = night(); refresh(); };
+get("constant").onclick = () => { profile = flat(); refresh(); };
+get("day").onchange = plot;
+get("prev").onclick = () => { get("day").value = String(Number(get("day").value) - 1); plot(); };
+get("next").onclick = () => { get("day").value = String(Number(get("day").value) + 1); plot(); };
+get("csv").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csvText(result)], { type: "text/csv;charset=utf-8" }));
+  a.download = "ml-climate-simulation.csv";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+window.onresize = plot;
+applyLang();
+</script></html>

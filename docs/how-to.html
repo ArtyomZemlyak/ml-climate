@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>How-To Guides — ml-climate Documentation</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="index.html">ml-climate</a>
+  <nav aria-label="Primary documentation">
+    <a href="index.html">Overview</a>
+    <a href="tutorials.html">Tutorials</a>
+    <a class="active" href="how-to.html">How-To Guides</a>
+    <a href="explanation.html">Explanation</a>
+    <a href="reference.html">Reference</a>
+    <a href="troubleshooting.html">Field Guide</a>
+  </nav>
+</header>
+
+<div class="shell">
+<aside class="sidebar" aria-label="How-to guides">
+  <h2>How-To Guides</h2>
+  <ul>
+    <li><a class="current" href="#deploy-vps">1. Deploy on a Linux VPS</a></li>
+    <li><a href="#connect-zont">2. Connect ZONT SMART 2.0 PRO</a></li>
+    <li><a href="#write-backend">3. Write a HeatingBackend adapter</a></li>
+    <li><a href="#train-policy">4. Train a custom house policy</a></li>
+    <li><a href="#rollback">5. Roll back or emergency-stop</a></li>
+  </ul>
+  <h2>Related</h2>
+  <ul>
+    <li><a href="reference.html#config">config.json Schema →</a></li>
+    <li><a href="troubleshooting.html">12 Field Lessons →</a></li>
+  </ul>
+</aside>
+
+<main class="content">
+  <span class="eyebrow">How-To Guides · Goal-oriented</span>
+  <h1>Operational Guides</h1>
+  <p class="lead">
+    Concrete, step-by-step instructions for deploying <code>ml-climate</code>, connecting physical hardware safely,
+    adding a custom controller backend, training a house-specific reinforcement learning (RL) policy, and stopping
+    automation immediately.
+  </p>
+
+  <!-- Guide 1 -->
+  <h2 id="deploy-vps">1. Deploy on a Linux VPS with systemd and Caddy</h2>
+  <p>
+    Before you deploy to a virtual private server (VPS, for example at <code>192.0.2.10</code> serving
+    <code>climate.example.com</code>), confirm that you have SSH access, Rust installed on your build host (or the
+    VPS), and Caddy installed for automatic HTTPS.
+  </p>
+  <ol>
+    <li>
+      <strong>Build the release binary.</strong>
+      <pre><code>cargo build --release --bin ml-climate</code></pre>
+      The stripped binary lives at <code>target/release/ml-climate</code> and uses ~5.4 MiB RAM at runtime.
+    </li>
+    <li>
+      <strong>Create a dedicated unprivileged user and directories on the VPS.</strong>
+      <pre><code>sudo useradd --system --home /var/lib/ml-climate --shell /usr/sbin/nologin ml-climate
+sudo install -d -o ml-climate -g ml-climate -m 0750 /etc/ml-climate /var/lib/ml-climate /opt/ml-climate/web /opt/ml-climate/models
+sudo install -m 0755 target/release/ml-climate /usr/local/bin/ml-climate
+sudo cp -r web/* /opt/ml-climate/web/</code></pre>
+    </li>
+    <li>
+      <strong>Create site configuration and credentials with restricted permissions.</strong>
+      Copy <code>config.example.json</code> to <code>/etc/ml-climate/config.json</code> and edit your site coordinates,
+      schedule, weather curve (PZA), and backend IDs. Store controller credentials in separate <code>0600</code> files
+      loaded via systemd <code>LoadCredential</code> (<code>client</code> and <code>token</code>):
+      <pre><code>sudo install -o ml-climate -g ml-climate -m 0600 /dev/null /etc/ml-climate/client
+sudo install -o ml-climate -g ml-climate -m 0600 /dev/null /etc/ml-climate/token
+# Write your ZONT contact email into /etc/ml-climate/client (for example: climate-bot@example.com)
+# and your ZONT API token into /etc/ml-climate/token (single line).</code></pre>
+    </li>
+    <li>
+      <strong>Verify first in <code>--read-only</code> shadow mode.</strong>
+      Before starting live control, run one manual shadow check to verify sensor reads and model evaluation without
+      mutating any files or sending hardware writes:
+      <pre><code>sudo -u ml-climate CREDENTIALS_DIRECTORY=/etc/ml-climate /usr/local/bin/ml-climate daemon \
+  --config /etc/ml-climate/config.json \
+  --models /opt/ml-climate/models \
+  --state /var/lib/ml-climate \
+  --assets /opt/ml-climate/web \
+  --port 8766 \
+  --supervised --read-only</code></pre>
+    </li>
+    <li>
+      <strong>Install the systemd service and backup restore timer.</strong>
+      Copy the unit templates from <code>deploy/</code> (<code>ml-climate.service</code>,
+      <code>ml-climate-restore.service</code>, and <code>ml-climate-restore.timer</code>) into
+      <code>/etc/systemd/system/</code>. Both units run <code>/usr/local/bin/ml-climate</code>, pass
+      <code>LoadCredential=client:/etc/ml-climate/client</code> and <code>LoadCredential=token:/etc/ml-climate/token</code>,
+      and bind the daemon to port <code>8766</code>. If you are cutting over an existing state directory, update
+      <code>--state</code> and <code>ReadWritePaths</code> in both units to match before enabling them:
+      <pre><code>sudo cp deploy/ml-climate.service deploy/ml-climate-restore.service deploy/ml-climate-restore.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ml-climate.service ml-climate-restore.timer
+sudo systemctl status ml-climate.service ml-climate-restore.timer</code></pre>
+      The backup timer invokes <code>ml-climate restore-only</code> every 2 minutes so an expired or stranded lease is
+      restored even if the main daemon restarts.
+    </li>
+    <li>
+      <strong>Put Caddy in front of the loopback port with authentication.</strong>
+      <code>ml-climate</code> binds strictly to <code>127.0.0.1:8766</code> and checks the <code>Host</code> and
+      <code>Origin</code> headers. Use <code>deploy/Caddyfile.example</code> as your template, setting
+      <code>basic_auth</code> (or restrict access to a private WireGuard/Tailscale interface) and rewriting
+      <code>Host</code>/<code>Origin</code> cleanly to <code>127.0.0.1:8766</code>.
+    </li>
+  </ol>
+
+  <div class="callout danger">
+    <strong class="label">Never expose port 8766 directly to the internet</strong>
+    The embedded HTTP server assumes an authenticating reverse proxy or private tunnel sits in front of it. Keep
+    <code>http.bind_host</code> set to <code>"127.0.0.1"</code>.
+  </div>
+
+  <!-- Guide 2 -->
+  <h2 id="connect-zont">2. Connect a ZONT SMART 2.0 PRO controller safely</h2>
+  <p>
+    Before you enable live actuation on a ZONT SMART 2.0 PRO controller with an OpenTherm boiler adapter, complete
+    these safety checks in order:
+  </p>
+  <ol>
+    <li>
+      <strong>Back up the controller configuration.</strong>
+      In the ZONT web cabinet (<em>Service → Device Configuration</em>), download both the server backup and device
+      backup to your local computer. Record your current mode list and memory usage percentage.
+    </li>
+    <li>
+      <strong>Check flash memory and mode count headroom.</strong>
+      Preparing the virtual <code>ML Supply</code> circuit and 7 timed presets (pause + 6 supply presets) adds 8 objects.
+      Confirm current flash memory usage is below <code>85%</code> and you have at least <code>7</code> free mode slots
+      below the verified 13-mode cap (see <a href="troubleshooting.html#l1">Field Guide Lesson 1</a>).
+    </li>
+    <li>
+      <strong>Fill in <code>backend.zont</code> in <code>/etc/ml-climate/config.json</code>.</strong>
+      Set <code>backend.kind</code> to <code>"zont"</code> and replace the placeholder IDs from
+      <code>config.example.json</code> (<code>device_id: 100001</code>, <code>air_circuit_id: 20001</code>,
+      <code>boiler_circuit_id: 20002</code>, <code>dhw_circuit_id: 20003</code>, <code>adapter_id: 4001</code>,
+      <code>room_sensor_id: 4002</code>, <code>outside_sensor_id: 8001</code>,
+      <code>boiler_room_sensor_id: 8002</code>, <code>normal_mode_id: 20100</code>,
+      <code>schedule_timetable_id: 20101</code>, <code>pza_curve_id: 8010</code>) with your controller's actual IDs,
+      exact hardware labels (<code>air_circuit_name</code>, <code>normal_mode_name</code>,
+      <code>water_consumer_name</code>), and exact PZA curve points.
+    </li>
+    <li>
+      <strong>Run in <code>--read-only</code> shadow mode for 24–36 hours.</strong>
+      Confirm in the dashboard that live room, outdoor, boiler-room, and OpenTherm supply readings match the ZONT
+      cabinet, and that the 1h/3h/6h forecasts settle cleanly once 216 ten-minute bins accumulate.
+    </li>
+    <li>
+      <strong>Prepare the virtual circuit and presets.</strong>
+      Restart without <code>--read-only</code> (keeping the master automation switch <strong>Off</strong>). Click
+      <strong>Prepare virtual circuit</strong> on the <strong>Overview</strong> tab. This creates the virtual water circuit
+      and 7 paired modes while leaving active control disabled.
+    </li>
+    <li>
+      <strong>Enable master automation and direct supply control.</strong>
+      Verify permissions on the <strong>Control</strong> tab (you can start with <strong>Allow heating pulses</strong> only or <strong>Allow heating pauses</strong>
+      only) before enabling both, then click <strong>Enable direct control</strong>. Watch the first two
+      10-minute lease cycles on the dashboard to confirm OpenTherm bus confirmation and clean return to your native
+      schedule.
+    </li>
+  </ol>
+
+  <!-- Guide 3 -->
+  <h2 id="write-backend">3. Write a new <code>HeatingBackend</code> adapter (OpenTherm / Home Assistant / MQTT / Modbus)</h2>
+  <p>
+    All thermal physics, RL v2 policy inference, weather fetching, and safety checks live in
+    <code>crates/climate-core</code>. To support an OpenTherm Gateway (OTGW), Home Assistant climate entity, MQTT
+    thermostat, or Modbus PLC, create a new workspace crate (for example <code>crates/backend-mqtt</code>) that
+    implements two traits from <code>climate_core::backend</code>: <code>TelemetrySource</code> and
+    <code>HeatingBackend</code>.
+  </p>
+
+  <pre><code>#![forbid(unsafe_code)]
+
+use climate_core::backend::{
+    ActuatorCommand, BackendCapabilities, BoilerState, HeatingBackend,
+    LeaseStatus, RoomSnapshot, TelemetrySource,
+};
+use climate_core::config::Result;
+use climate_core::models::heat::ThermalGrid;
+
+pub struct MqttBackend {
+    // Store broker connection config, SQLite handle, and last lease state.
+    presets: Vec&lt;i64&gt;,
+    lease: LeaseStatus,
+}
+
+impl TelemetrySource for MqttBackend {
+    fn read_snapshot(&amp;self, now: i64) -&gt; Result&lt;RoomSnapshot&gt; {
+        // Read current room, outdoor, target, and OpenTherm/boiler telemetry.
+        // Reject NaN/Inf and stale timestamps by returning Err(ClimateError::Validation(..)).
+        todo!("poll sensors from MQTT / Home Assistant / OTGW")
+    }
+
+    fn read_thermal_grid(&amp;self, stamp: i64) -&gt; Result&lt;(Vec&lt;i64&gt;, ThermalGrid)&gt; {
+        // Align 217 ten-minute bins ending at `stamp` from points.sqlite via climate_core::telemetry.
+        todo!("align 10-minute history from SQLite")
+    }
+}
+
+impl HeatingBackend for MqttBackend {
+    fn capabilities(&amp;self) -&gt; BackendCapabilities {
+        BackendCapabilities {
+            name: "mqtt-opentherm".into(),
+            supports_supply_modulation: true,
+            supports_pause_override: true,
+            supports_hardware_lease_timer: true, // Enforce a device-side 600s watchdog timer!
+            lease_duration_secs: 600,
+            supply_presets_c: self.presets.clone(),
+            min_supply_c: 30.0,
+            max_supply_c: 70.0,
+        }
+    }
+
+    fn apply_command(&amp;mut self, cmd: ActuatorCommand, duration_secs: i64, now: i64) -&gt; Result&lt;LeaseStatus&gt; {
+        // Always include a hardware-side expiry timer (`duration_secs`), and fail closed
+        // if domestic hot water (DHW) is active or the owner changed mode manually.
+        match cmd {
+            ActuatorCommand::Heat { target_c } =&gt; { /* send bounded supply setpoint */ }
+            ActuatorCommand::Pause =&gt; { /* temporarily suppress central heating call */ }
+            ActuatorCommand::Hold =&gt; return self.restore_schedule(now),
+        }
+        Ok(self.lease.clone())
+    }
+
+    fn restore_schedule(&amp;mut self, _now: i64) -&gt; Result&lt;LeaseStatus&gt; {
+        // Clear any override and verify readback from hardware before marking confirmed.
+        self.lease = LeaseStatus::default();
+        Ok(self.lease.clone())
+    }
+
+    fn lease_status(&amp;self) -&gt; LeaseStatus {
+        self.lease.clone()
+    }
+}</code></pre>
+
+  <div class="callout warn">
+    <strong class="label">Critical adapter rule: implement a device-side watchdog timer</strong>
+    If your target controller (such as an ESPHome OpenTherm bridge or Home Assistant automation) does not have a
+    built-in timed mode, add a 10-minute fallback script directly on the microcontroller or gateway so it returns to
+    its local thermostat schedule automatically whenever heartbeats from <code>ml-climate</code> stop.
+  </div>
+
+  <!-- Guide 4 -->
+  <h2 id="train-policy">4. Collect telemetry and train a house-specific RL policy offline</h2>
+  <p>
+    Every house has different radiator sizing, wall insulation, and boiler response. After collecting at least
+    <strong>29 days</strong> of 10-minute winter history in <code>points.sqlite</code>, train a tailored
+    <code>supply-v2.json</code> policy on your local computer (no GPU required):
+  </p>
+  <ol>
+    <li>
+      <strong>Install Python dependencies</strong> (only <code>numpy&gt;=1.26</code>):
+      <pre><code>pip install -r tools/requirements.txt</code></pre>
+    </li>
+    <li>
+      <strong>Run multi-seed Cross-Entropy Method (CEM) training</strong> against your exported 10-minute
+      <code>.npz</code> archive and site <code>config.json</code>:
+      <pre><code>python tools/train_policy.py \
+  --dataset ./house-winter.npz \
+  --config ./config.json \
+  --out ./out-policy</code></pre>
+      This trains exclusively on the chronological training split (<code>[:cut]</code>) using randomized plant gains,
+      pipe delays, deep frost shifts, and your exact PZA + preset actuator.
+    </li>
+    <li>
+      <strong>Run chronological validation selection and the 18-scenario stress suite:</strong>
+      <pre><code>python tools/evaluate_policy.py \
+  --dataset ./house-winter.npz \
+  --config ./config.json \
+  --bank ./out-policy/supply-bank-v2.npy \
+  --out ./out-policy</code></pre>
+    </li>
+    <li>
+      <strong>Verify the acceptance criteria in <code>./out-policy/supply-results.json</code>:</strong>
+      <ul>
+        <li><code>physical_valid</code> is <code>true</code> (all negative-feedback signs hold).</li>
+        <li><code>over25_pct</code> is <code>0.0%</code> on <code>frost-delay</code> and <code>stores4-1.0</code>.</li>
+        <li><code>starts_day</code> stays at or below <code>6.5</code> starts/day across all 18 scenarios.</li>
+      </ul>
+    </li>
+    <li>
+      <strong>Deploy and shadow-verify:</strong>
+      Copy <code>./out-policy/supply-v2.json</code> into <code>/opt/ml-climate/models/supply-v2.json</code>, run
+      <code>ml-climate smoke --config /etc/ml-climate/config.json --models /opt/ml-climate/models</code>, and watch the
+      dashboard in shadow mode before enabling live actuation.
+    </li>
+  </ol>
+
+  <!-- Guide 5 -->
+  <h2 id="rollback">5. Roll back, pause, or emergency-stop immediately</h2>
+  <p>
+    You have three independent ways to stop <code>ml-climate</code> immediately and return heating control to your
+    thermostat's built-in schedule:
+  </p>
+  <ol>
+    <li>
+      <strong>From the web dashboard (fastest):</strong>
+      Click <strong>Stop direct control</strong> (red button) or <strong>Disable automation</strong> on the <strong>Overview</strong> tab. The
+      supervisor immediately restores the native schedule and verifies hardware readback.
+    </li>
+    <li>
+      <strong>From the server CLI (even if the web UI is unreachable):</strong>
+      <pre><code>sudo systemctl stop ml-climate.service
+sudo -u ml-climate CREDENTIALS_DIRECTORY=/etc/ml-climate /usr/local/bin/ml-climate restore-only \
+  --config /etc/ml-climate/config.json \
+  --state /var/lib/ml-climate</code></pre>
+      This acquires <code>controller.lock</code>, clears any active ML water lease, confirms the native schedule is
+      active on hardware, and exits 0.
+    </li>
+    <li>
+      <strong>Directly on the thermostat or mobile app (works with zero server access):</strong>
+      Switch the controller manually to your normal schedule mode (or any manual temperature). Even if you do nothing,
+      any active 10-minute hardware lease expires autonomously within 10 minutes.
+    </li>
+  </ol>
+</main>
+</div>
+
+<footer class="siteFooter">
+  <span>ml-climate · How-To Guides</span>
+  <span><a href="tutorials.html">← Tutorials</a> · <a href="explanation.html">Explanation →</a></span>
+</footer>
+</body>
+</html>

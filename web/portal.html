@@ -1,0 +1,1759 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ml-climate · Heating Dashboard</title>
+<style>
+*{box-sizing:border-box}
+:root{
+ --bg:#f3f5f0;--card:#ffffff;--soft:#f7faf8;--line:#dce5df;--line-strong:#c6d5cd;
+ --ink:#172e29;--muted:#587067;--hero:#123c35;--hero2:#194e45;--accent:#0e7258;
+ --blue:#2e58b8;--warn:#a1560b;--danger:#a92e22;
+ --shadow:0 1px 2px rgba(18,60,53,.05),0 6px 18px rgba(18,60,53,.04);
+ --radius:18px;
+}
+html,body{overflow-x:hidden}
+body{margin:0;background:var(--bg);color:var(--ink);font:14.5px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1080px;margin:0 auto;padding:18px 18px 34px}
+h1,h2,h3,p{margin:0}
+h1{font-size:17px;font-weight:650}
+h2{font-size:16px;font-weight:650;letter-spacing:-.01em}
+h3{font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+small,.muted{font-size:12.5px;color:var(--muted)}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+
+/* Top bar */
+header{display:flex;align-items:center;justify-content:space-between;gap:10px 14px;flex-wrap:wrap;padding:0 2px 14px}
+.brandWrap{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.brand{letter-spacing:.08em;font-size:13px;font-weight:800;color:var(--hero);text-transform:uppercase}
+.timeChip{font-size:12px;color:var(--muted);background:#e7eee9;padding:3px 9px;border-radius:99px;font-weight:550}
+.headerRight{display:flex;flex-wrap:wrap;gap:8px;align-items:center;max-width:100%}
+.pills{display:flex;flex-wrap:wrap;gap:7px;align-items:center;max-width:100%}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:99px;font-size:12.5px;font-weight:650;background:#e6eee9;color:#314d44;max-width:100%;white-space:nowrap}
+.pill:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.pill.good{background:#d7f3e4;color:#0a6148}
+.pill.info{background:#e1eefc;color:#1c4f8f}
+.pill.warn{background:#fdf0d8;color:#8e4f09}
+.pill.bad{background:#fbe3e0;color:#9b2b20}
+.langToggle{display:inline-flex;background:#e2eae5;padding:2px;border-radius:9px}
+.langToggle button{border:0;background:none;color:#2e4d44;font-size:11.5px;font-weight:750;padding:5px 9px;border-radius:7px;cursor:pointer}
+.langToggle button[aria-pressed=true]{background:var(--hero);color:#fff}
+
+/* Alert banner */
+.alert{margin:0 0 14px;padding:11px 15px;border-radius:14px;background:#fff6ed;border:1px solid #f0c9a8;border-left:4px solid var(--warn);color:#7c3a0f;font-size:13.5px;overflow-wrap:anywhere}
+.alert.bad{background:#fff1ef;border-color:#efb8b2;border-left-color:var(--danger);color:#8a2319}
+.alert:empty{display:none}
+
+/* Always-visible KPI Hero Strip */
+.kpiStrip{display:grid;grid-template-columns:1.25fr 1fr 1.15fr 1fr;gap:12px;margin-bottom:14px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:15px 17px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:6px;min-width:0}
+.kpi.primary{background:linear-gradient(145deg,var(--hero),var(--hero2));border-color:#0f332d;color:#fff}
+.kpi.primary small,.kpi.primary .kpiLbl{color:#b7d6cb}
+.kpiTop{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.kpiLbl{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);display:inline-flex;align-items:center;gap:5px}
+.kpiValRow{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#room{font-size:clamp(34px,4vw,44px);letter-spacing:-.04em;font-weight:620;line-height:1.05}
+.kpiNum{font-size:clamp(24px,2.8vw,30px);letter-spacing:-.03em;font-weight:650;line-height:1.1}
+.kpiSub{font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;margin-top:auto}
+.kpi.primary .kpiSub{color:#cce5dc}
+.chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:8px;font-size:12px;font-weight:650;background:#eef4f0;color:#274a3f;white-space:nowrap}
+.kpi.primary .chip{background:rgba(255,255,255,.15);color:#eef9f5}
+.chip.fire{background:#fff0d4;color:#934f06}
+.chip.err{background:#fbe3e0;color:#9b2b20}
+.chip.good{background:#d7f3e4;color:#0a6148}
+.chip.info{background:#e1eefc;color:#1c4f8f}
+.otMini{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.otSlash{font-size:15px;color:var(--muted);font-weight:500}
+#otFlame.fire,#boilerOtFlame.fire{color:#a85506}
+#otMode.err,#boilerOtMode.err{color:var(--danger)}
+
+/* 4-Tab Bar */
+.tabBar{display:flex;gap:4px;background:#e4ece7;padding:4px;border-radius:14px;margin-bottom:16px;overflow-x:auto}
+.tabBtn{flex:1;min-width:110px;border:0;background:none;color:#325147;font:inherit;font-size:13.5px;font-weight:650;padding:9px 14px;border-radius:10px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;transition:background .15s,color .15s;white-space:nowrap}
+.tabBtn:hover:not([aria-selected=true]){background:rgba(255,255,255,.55);color:var(--ink)}
+.tabBtn[aria-selected=true]{background:var(--card);color:var(--hero);box-shadow:0 1px 3px rgba(18,60,53,.12)}
+.tabPanel[hidden]{display:none}
+
+/* Cards & Grids */
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
+.gridSplit{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:14px;margin-bottom:14px}
+.stack{display:flex;flex-direction:column;gap:14px}
+article{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px;box-shadow:var(--shadow);min-width:0}
+.cardHead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.titleWithTip{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.flex{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+
+/* Info (i) Tooltip Badge & Popover */
+.tipBtn{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border-radius:50%;border:1px solid var(--line-strong);background:#f1f6f3;color:#3d6055;font:700 11px/1 system-ui,sans-serif;cursor:pointer;flex:none;vertical-align:middle;transition:background .15s,border-color .15s,color .15s}
+.tipBtn:hover,.tipBtn:focus-visible,.tipBtn[aria-expanded=true]{background:var(--hero);border-color:var(--hero);color:#fff;outline:none}
+.kpi.primary .tipBtn{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.32);color:#e4f5ee}
+.kpi.primary .tipBtn:hover,.kpi.primary .tipBtn:focus-visible,.kpi.primary .tipBtn[aria-expanded=true]{background:#fff;border-color:#fff;color:var(--hero)}
+.tipPop{position:fixed;z-index:1000;max-width:300px;padding:10px 13px;border-radius:12px;background:#132b26;color:#f0f7f4;font-size:12.5px;line-height:1.45;box-shadow:0 12px 28px rgba(10,30,26,.28);border:1px solid rgba(255,255,255,.12);pointer-events:auto}
+.tipPop[hidden]{display:none}
+
+/* Buttons */
+button{border:0;border-radius:11px;background:var(--accent);color:#fff;font:inherit;font-size:13.5px;font-weight:650;cursor:pointer;padding:9px 15px}
+button:hover:not(:disabled){filter:brightness(1.06)}
+button:disabled{opacity:.46;cursor:default}
+button.stop{background:#b43326;color:#fff}
+button.secondary{background:#ebf2ee;color:#1b4d40}
+button.ghostStop{background:#f8ece9;color:#932e22}
+
+/* Authority & Quick Actions Bar */
+.authCard{display:flex;align-items:center;justify-content:space-between;gap:14px 18px;flex-wrap:wrap;margin-bottom:14px}
+.authMain{display:flex;flex-direction:column;gap:4px;min-width:220px;flex:1}
+.authTitleRow{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+#mode{font-size:18px;font-weight:700;line-height:1.2}
+.authMeta{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap}
+.authActions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.helpLine{width:100%;font-size:12.5px;color:var(--muted);border-top:1px solid #edf2ef;padding-top:8px;margin-top:2px}
+.helpLine:empty{display:none}
+
+/* Decision Pipeline */
+.progressWrap{background:#f2f7fc;border:1px solid #d5e3f2;border-radius:12px;padding:9px 13px;margin-bottom:12px}
+.progressWrap[hidden]{display:none}
+.barTrack{height:6px;background:#dce7f2;border-radius:99px;overflow:hidden;margin:6px 0 4px}
+.barFill{height:100%;background:linear-gradient(90deg,#157a62,#2e58b8);border-radius:99px;transition:width .3s}
+.pipe{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.step{background:var(--soft);border:1px solid var(--line);border-radius:13px;padding:12px 14px;display:flex;flex-direction:column;gap:4px;min-width:0}
+.step.result{background:#f1f5fc;border-color:#d2dff0}
+.stepHead{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.stepTitle{font-size:11.5px;font-weight:750;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+.stepVal{font-size:16px;font-weight:680;color:var(--ink)}
+.stepSub{font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.forecastStrip{display:grid;grid-template-columns:auto repeat(3,minmax(0,1fr));gap:9px;align-items:center;border-top:1px solid var(--line);padding-top:11px}
+.fTile{background:var(--soft);border-radius:11px;padding:8px 11px;min-width:0}
+.fTile small{display:block;font-size:11.5px}
+.fTile b{display:block;font-size:18px;font-weight:650}
+.fTile .band{display:block;font-size:11px;color:#3c5b8c}
+.lastLine{font-size:12.5px;color:#355249;background:#f3f7f4;border-radius:10px;padding:7px 11px;margin-bottom:10px}
+.lastLine:empty{display:none}
+
+/* Chart */
+.chartHead,.options,.legend,.scores{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;justify-content:space-between}
+.options{margin:8px 0 10px}
+select{font:inherit;font-size:13.5px;color:var(--ink);background:#fff;padding:7px 10px;border-radius:10px;border:1px solid #cbd9d3;max-width:100%}
+.segTabs{display:inline-flex;background:#edf2ef;padding:3px;border-radius:10px}
+.segTabs button{padding:5px 11px;border-radius:7px;color:#36554b;background:none;font-size:13px;font-weight:650}
+.segTabs button[aria-pressed=true]{background:var(--hero);color:#fff}
+.legend{justify-content:flex-start;font-size:12.5px;color:#344c46}
+.legend span:before{content:"";display:inline-block;vertical-align:middle;width:16px;border-top:3px solid #096e5c;margin-right:5px}
+.legend .set:before{border-color:#cf7926}
+.legend .past:before{border-color:#455cc2;border-top-style:dashed}
+.legend .future:before{border-color:#455cc2}
+#graph{position:relative;touch-action:pan-y;cursor:crosshair}
+#graph svg{display:block;width:100%;margin:8px 0 4px;overflow:visible}
+#readout{font-size:13.5px;min-height:20px;margin:4px 0 8px}
+.scores{background:#f2f6fc;border-radius:11px;padding:9px 13px;color:#2b417d;font-size:13.5px}
+#caveat{display:block;margin-top:7px}
+
+/* Control & Settings */
+.choice{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #edf2ef;cursor:pointer}
+.choice:last-of-type{border-bottom:0}
+.choiceLabel{display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:600}
+.choice input{appearance:none;flex:none;width:44px;height:25px;border-radius:20px;margin:0;background:#8a9993;cursor:pointer;position:relative;transition:background .15s}
+.choice input:before{content:"";display:block;width:19px;height:19px;border-radius:50%;background:#fff;margin:3px;transition:transform .15s}
+.choice input:checked{background:var(--accent)}
+.choice input:checked:before{transform:translateX(19px)}
+.choice input:disabled{opacity:.48;cursor:default}
+.field{display:block;margin-top:12px}
+.fieldTop{display:flex;align-items:center;gap:6px;font-size:13.5px;font-weight:650;margin-bottom:5px}
+.field select{width:100%}
+.saveRow{margin-top:12px;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.saveRow button{padding:8px 14px;font-size:13.5px}
+#settingsMsg{flex:1;min-width:140px;font-size:12.5px;color:#3d5b50;overflow-wrap:anywhere}
+.timeline{display:flex;overflow:hidden;gap:2px;height:12px;border-radius:6px;margin:10px 0 6px}
+.timeline span{display:block;background:#6c89aa}.timeline .day{background:#dd9545}
+.facts{display:grid;gap:7px;margin:12px 0;padding:11px 13px;background:var(--soft);border:1px solid var(--line);border-radius:12px;font-size:13px}
+.kvCompact{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;font-size:13.5px;margin:8px 0}
+.kvCompact dt{color:var(--muted)}
+.kvCompact dd{margin:0;font-weight:600;overflow-wrap:anywhere}
+
+/* Boiler Tab */
+.boilerGrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.bTile{background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:11px 13px}
+.bTile small{display:block;font-size:11.5px;text-transform:uppercase;letter-spacing:.04em}
+.bTile b{display:block;font-size:20px;font-weight:650;margin-top:3px}
+.memWrap{margin:10px 0 0;padding:10px 13px;background:var(--soft);border:1px solid var(--line);border-radius:12px}
+.memWrap[hidden]{display:none}
+.memTrack{height:7px;background:#dfe8e3;border-radius:99px;overflow:hidden;margin-top:6px}
+.memFill{height:100%;background:var(--accent);border-radius:99px;transition:width .3s}
+.memFill.warn{background:#c97810}
+.memFill.bad{background:var(--danger)}
+.subHead{position:relative;margin-top:12px}
+.subDetails{border:1px solid var(--line);border-radius:13px;padding:11px 14px;background:#fafcfb}
+.subDetails summary{cursor:pointer;font-size:14px;font-weight:650;color:#27463e;display:flex;align-items:center;justify-content:space-between;gap:8px;padding-right:30px;list-style:none}
+.subTip{position:absolute;top:13px;right:36px;z-index:2}
+.choice label,.fieldTop label{cursor:pointer}
+.nativeForm{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0 8px}
+.nativeForm label{display:block;font-size:13px;font-weight:650}
+.nativeForm select{display:block;width:100%;margin-top:4px}
+#nativeNotice,#directNotice{font-size:12.5px;color:var(--warn);margin-top:6px;width:100%}#nativeNotice:empty,#directNotice:empty{display:none}
+
+/* Diagnostics Tab */
+.diagCard{display:flex;flex-direction:column;gap:8px}
+.diagVals{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.diagVals>div{background:var(--soft);border:1px solid var(--line);border-radius:11px;padding:9px 10px}
+.diagVals b{display:block;font-size:18px;font-weight:650}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:4px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted)}
+tbody tr:last-child td{font-weight:650;background:#f3f9f6}
+footer{font-size:12px;color:var(--muted);padding:10px 2px 4px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+
+@media(max-width:860px){
+ .kpiStrip{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .boilerGrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:720px){
+ main{padding:12px 12px 24px}
+ .grid2,.gridSplit,.pipe{grid-template-columns:minmax(0,1fr)}
+ .forecastStrip{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+ .forecastStrip>h3{grid-column:1/-1}
+ article{padding:15px}
+ .nativeForm{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:460px){
+ .kpiStrip{grid-template-columns:minmax(0,1fr)}
+ .tabBtn{min-width:84px;padding:8px 10px;font-size:12.5px}
+}
+@media(forced-colors:active){.choice input{appearance:auto}}
+</style>
+<main>
+<header>
+ <div class="brandWrap">
+  <span class="brand" id="brandName">ML-CLIMATE</span>
+  <span class="timeChip" id="time">UTC</span>
+ </div>
+ <div class="headerRight">
+  <div class="pills">
+   <span class="pill" id="zontPill">Controller: connecting…</span>
+   <span class="pill" id="pill">Control: loading…</span>
+  </div>
+  <div class="langToggle" role="group" aria-label="Language">
+   <button type="button" id="langEn" aria-pressed="true">EN</button>
+   <button type="button" id="langRu" aria-pressed="false">RU</button>
+  </div>
+ </div>
+</header>
+
+<p class="alert" id="problem" role="alert"></p>
+
+<section class="kpiStrip" aria-label="Key telemetry">
+ <div class="kpi primary">
+  <div class="kpiTop">
+   <span class="kpiLbl"><span id="heroTitle">Room</span> <button type="button" class="tipBtn" data-tip="room" aria-label="Info" aria-expanded="false">i</button></span>
+   <span class="chip" id="deltaBadge">—</span>
+  </div>
+  <div class="kpiValRow">
+   <div id="room">—</div>
+  </div>
+  <div class="kpiSub">
+   <span class="chip" id="goalBadge">Target —</span>
+  </div>
+ </div>
+
+ <div class="kpi">
+  <div class="kpiTop">
+   <span class="kpiLbl"><span id="lblTarget">Setpoint</span> <button type="button" class="tipBtn" data-tip="target" aria-label="Info" aria-expanded="false">i</button></span>
+  </div>
+  <div class="kpiValRow"><span class="kpiNum" id="target">—</span></div>
+  <div class="kpiSub"><span id="schedNext">—</span></div>
+ </div>
+
+ <div class="kpi">
+  <div class="kpiTop">
+   <span class="kpiLbl"><span id="lblFlow">Supply</span> <button type="button" class="tipBtn" data-tip="boiler" aria-label="Info" aria-expanded="false">i</button></span>
+   <span class="chip" id="otMode">—</span>
+  </div>
+  <div class="kpiValRow">
+   <span class="otMini"><span class="kpiNum" id="otFlow">—</span><span class="otSlash">/ <span id="otReq">—</span></span></span>
+  </div>
+  <div class="kpiSub">
+   <span><span id="lblFlame">Flame</span>: <strong id="otFlame">—</strong></span>
+   <span id="otDhw"></span>
+  </div>
+ </div>
+
+ <div class="kpi">
+  <div class="kpiTop">
+   <span class="kpiLbl"><span id="lblOutside">Outside</span> <button type="button" class="tipBtn" data-tip="outside" aria-label="Info" aria-expanded="false">i</button></span>
+   <span class="chip" id="pzaChip">PZA —</span>
+  </div>
+  <div class="kpiValRow"><span class="kpiNum" id="outside">—</span></div>
+  <div class="kpiSub"><span><span id="lblBoilerRoom">Boiler room</span>: <strong id="boiler">—</strong></span></div>
+ </div>
+</section>
+
+<nav class="tabBar" role="tablist" aria-label="Dashboard sections">
+ <button type="button" class="tabBtn" role="tab" id="tabOverview" aria-controls="panelOverview" aria-selected="true">Overview</button>
+ <button type="button" class="tabBtn" role="tab" id="tabControl" aria-controls="panelControl" aria-selected="false">Control</button>
+ <button type="button" class="tabBtn" role="tab" id="tabBoiler" aria-controls="panelBoiler" aria-selected="false">Boiler</button>
+ <button type="button" class="tabBtn" role="tab" id="tabDiag" aria-controls="panelDiag" aria-selected="false">Diagnostics</button>
+</nav>
+
+<!-- TAB 1: OVERVIEW -->
+<div class="tabPanel" id="panelOverview" role="tabpanel" aria-labelledby="tabOverview">
+ <article class="authCard">
+  <div class="authMain">
+   <div class="authTitleRow">
+    <span class="titleWithTip"><span id="mode">Loading status…</span> <button type="button" class="tipBtn" data-tip="authority" aria-label="Info" aria-expanded="false">i</button></span>
+    <span class="pill" id="nativeStatus">Checking…</span>
+   </div>
+   <div class="authMeta">
+    <span id="ctrlLayer">—</span>
+    <span>·</span>
+    <span id="reason">Waiting for server…</span>
+   </div>
+  </div>
+  <div class="authActions">
+   <button type="button" disabled id="directBtn">Checking controller…</button>
+   <button type="button" disabled class="secondary" id="switch">Loading…</button>
+  </div>
+  <div class="helpLine" id="nativeHelp"></div>
+  <p role="alert" id="directNotice"></p>
+ </article>
+
+ <article id="heating" style="margin-bottom:14px">
+  <div class="cardHead">
+   <span class="titleWithTip"><h2 id="modelTitle">Decision Pipeline · RL v2 + ML Safety</h2> <button type="button" class="tipBtn" data-tip="pipeline" aria-label="Info" aria-expanded="false">i</button></span>
+   <span class="pill" id="modelBadge">Computing…</span>
+  </div>
+
+  <div class="progressWrap" id="historyBox" hidden>
+   <div class="flex"><strong id="historyTitle">Rebuilding continuous history</strong><small id="historyEta"></small></div>
+   <div class="barTrack"><div class="barFill" id="historyFill" style="width:0%"></div></div>
+   <small id="historyText"></small>
+  </div>
+
+  <div class="pipe">
+   <div class="step">
+    <div class="stepHead"><span class="stepTitle" id="lblStep1">1 · ML Safety</span><button type="button" class="tipBtn" data-tip="stepMl" aria-label="Info" aria-expanded="false">i</button></div>
+    <div class="stepVal" id="dispatch">Waiting for data</div>
+    <span class="stepSub" id="mlMeta"></span>
+   </div>
+   <div class="step">
+    <div class="stepHead"><span class="stepTitle" id="lblStep2">2 · RL v2 Policy</span><button type="button" class="tipBtn" data-tip="stepRl" aria-label="Info" aria-expanded="false">i</button></div>
+    <div class="stepVal" id="waterVote">Waiting for data</div>
+    <span class="stepSub" id="rlMeta"></span>
+   </div>
+   <div class="step result">
+    <div class="stepHead"><span class="stepTitle" id="lblStep3">3 · Boiler Outcome</span><button type="button" class="tipBtn" data-tip="stepOut" aria-label="Info" aria-expanded="false">i</button></div>
+    <div class="stepVal" id="decisionOutcome">Controller schedule</div>
+    <span class="stepSub" id="decisionMeta"></span>
+   </div>
+  </div>
+
+  <div class="lastLine" id="nativeValues"></div>
+
+  <div class="forecastStrip">
+   <h3 id="lblForecast">Room<br>Forecast</h3>
+   <div class="fTile"><small id="lblFc1">In 1 h</small><b id="fc1">—</b><span class="band" id="fc1b"></span></div>
+   <div class="fTile"><small id="lblFc3">In 3 h</small><b id="fc3">—</b><span class="band" id="fc3b"></span></div>
+   <div class="fTile"><small id="lblFc6">In 6 h</small><b id="fc6">—</b><span class="band" id="fc6b"></span></div>
+  </div>
+ </article>
+
+ <article>
+  <div class="chartHead">
+   <span class="titleWithTip"><h2 id="chartTitle">Temperature &amp; Forecast</h2> <button type="button" class="tipBtn" data-tip="chart" aria-label="Info" aria-expanded="false">i</button></span>
+   <a href="10min.csv" download id="csvLink">Download 10-min CSV</a>
+  </div>
+  <div class="options">
+   <select id="model" aria-label="Forecast model">
+    <option value="0" id="optM0">Following schedule</option>
+    <option value="1" id="optM1">Constant current setpoint</option>
+    <option value="2" id="optM2">Thermal physics model</option>
+    <option value="3" id="optM3">4-store inertia model</option>
+   </select>
+   <div class="flex"><small id="lblHorizon">Horizon</small>
+    <div class="segTabs" role="group" aria-label="Forecast horizon">
+     <button type="button" id="h1" aria-pressed="true">1 h</button><button type="button" id="h3" aria-pressed="false">3 h</button><button type="button" id="h6" aria-pressed="false">6 h</button>
+    </div>
+   </div>
+  </div>
+  <div class="legend"><span id="legRoom">Room</span><span class="set" id="legSet">Setpoint</span><span class="past" id="legPast">Past forecast</span><span class="future" id="legFuture">New forecast</span></div>
+  <div id="graph" tabindex="0" aria-label="Room temperature and forecast chart"></div>
+  <div id="readout" aria-live="polite"></div>
+  <div class="scores"><span id="summary"></span><strong id="mae"></strong></div>
+  <small id="caveat"></small>
+ </article>
+</div>
+
+<!-- TAB 2: CONTROL & SCHEDULE -->
+<div class="tabPanel" id="panelControl" role="tabpanel" aria-labelledby="tabControl" hidden>
+ <div class="gridSplit">
+  <article>
+   <div class="cardHead">
+    <span class="titleWithTip"><h2 id="permTitle">Automation Permissions</h2> <button type="button" class="tipBtn" data-tip="permissions" aria-label="Info" aria-expanded="false">i</button></span>
+    <span class="pill" id="permissionState">Loading…</span>
+   </div>
+   <div class="choice">
+    <span class="choiceLabel"><label for="allowBoth" id="lblAllowBoth">Allow automation commands</label> <button type="button" class="tipBtn" data-tip="allowBoth" aria-label="Info" aria-expanded="false">i</button></span>
+    <input id="allowBoth" type="checkbox" role="switch" disabled>
+   </div>
+   <div class="choice">
+    <span class="choiceLabel"><label for="allowHeat" id="lblAllowHeat">Allow heating pulses</label> <button type="button" class="tipBtn" data-tip="allowHeat" aria-label="Info" aria-expanded="false">i</button></span>
+    <input id="allowHeat" type="checkbox" role="switch" disabled>
+   </div>
+   <div class="choice">
+    <span class="choiceLabel"><label for="allowPause" id="lblAllowPause">Allow heating pauses</label> <button type="button" class="tipBtn" data-tip="allowPause" aria-label="Info" aria-expanded="false">i</button></span>
+    <input id="allowPause" type="checkbox" role="switch" disabled>
+   </div>
+   <div class="field">
+    <div class="fieldTop"><label for="bandChoice" id="lblBand">Extra 1-hour forecast deadband</label> <button type="button" class="tipBtn" data-tip="deadband" aria-label="Info" aria-expanded="false">i</button></div>
+    <select id="bandChoice" disabled>
+     <option value="0" id="optBand0">No extra deadband</option>
+     <option value="0.1">±0.1 °C</option><option value="0.2">±0.2 °C</option>
+     <option value="0.3">±0.3 °C</option><option value="0.4">±0.4 °C</option><option value="0.5">±0.5 °C</option>
+    </select>
+   </div>
+   <small id="bandHint"></small>
+   <div class="saveRow">
+    <span role="status" aria-live="polite" id="settingsMsg"></span>
+    <button type="button" class="secondary" id="cancelSettings" disabled>Cancel</button>
+    <button type="button" id="saveSettings" disabled>Save</button>
+   </div>
+  </article>
+
+  <article>
+   <div class="cardHead">
+    <span class="titleWithTip"><h2 id="schedTitle">Schedule &amp; Master Status</h2> <button type="button" class="tipBtn" data-tip="schedule" aria-label="Info" aria-expanded="false">i</button></span>
+   </div>
+   <p id="hours">—</p>
+   <div class="timeline" id="timeline"></div>
+   <small id="tzCaption">Local house time · UTC</small>
+   <dl class="kvCompact" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+    <dt id="lblMaster">Master switch</dt><dd id="masterMeta">—</dd>
+    <dt id="lblOwner">Authority</dt><dd id="ctrlOwnerMirror">—</dd>
+    <dt id="lblLayer">Active layer</dt><dd id="ctrlLayerMirror">—</dd>
+   </dl>
+   <div class="facts">
+    <div><a href="schedule.html" id="schedSimLink">Open 24-hour schedule simulator →</a></div>
+   </div>
+  </article>
+ </div>
+</div>
+
+<!-- TAB 3: BOILER & HARDWARE -->
+<div class="tabPanel" id="panelBoiler" role="tabpanel" aria-labelledby="tabBoiler" hidden>
+ <article style="margin-bottom:14px">
+  <div class="cardHead">
+   <span class="titleWithTip"><h2 id="otHead">OpenTherm · Boiler</h2> <button type="button" class="tipBtn" data-tip="opentherm" aria-label="Info" aria-expanded="false">i</button></span>
+   <span class="chip" id="boilerOtDhw">—</span>
+  </div>
+  <div class="boilerGrid">
+   <div class="bTile"><small id="lblBoilerFlow">Supply</small><b id="boilerOtFlow">—</b></div>
+   <div class="bTile"><small id="lblReq">Target</small><b id="boilerOtReq">—</b></div>
+   <div class="bTile"><small id="lblBoilerFlame">Flame</small><b id="boilerOtFlame">—</b></div>
+   <div class="bTile"><small id="lblMode">State</small><b id="boilerOtMode">—</b></div>
+  </div>
+  <div class="facts">
+   <div id="nativeActual">Checking controller parameters…</div>
+   <div id="physicalRange">Checking supply presets…</div>
+   <div id="boilerPzaLine">—</div>
+  </div>
+  <div class="memWrap" id="memWrap" hidden>
+   <div class="flex">
+    <span class="titleWithTip"><strong id="lblFlashMem">Controller Flash Memory</strong> <button type="button" class="tipBtn" data-tip="flash" aria-label="Info" aria-expanded="false">i</button></span>
+    <strong id="memText">—</strong>
+   </div>
+   <div class="memTrack"><div class="memFill" id="memFill" style="width:0%"></div></div>
+  </div>
+ </article>
+
+ <article>
+  <div class="subHead">
+   <button type="button" class="tipBtn subTip" data-tip="hysteresis" aria-label="Info" aria-expanded="false">i</button>
+   <details class="subDetails" id="hystDetails">
+    <summary>
+     <span id="hystSummary">Edit controller hysteresis bands</span>
+     <small id="hystArrow">▾</small>
+    </summary>
+   <div class="nativeForm">
+    <label><span id="lblAirHyst">Room air hysteresis</span>
+     <select disabled id="airNative"><option value="0.1">±0.1 °C</option><option value="0.2">±0.2 °C</option><option value="0.3">±0.3 °C</option><option value="0.4">±0.4 °C</option><option value="0.5">±0.5 °C</option></select>
+    </label>
+    <label><span id="lblBoilerHyst">Boiler water hysteresis, °C</span>
+     <select disabled id="boilerNative"><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option></select>
+    </label>
+   </div>
+   <div class="saveRow">
+    <button type="button" disabled id="nativeSave">Write to controller</button>
+    <button type="button" class="secondary" disabled id="nativeReset">Reset</button>
+   </div>
+   <p role="alert" id="nativeNotice"></p>
+   </details>
+  </div>
+ </article>
+</div>
+
+<!-- TAB 4: DIAGNOSTICS -->
+<div class="tabPanel" id="panelDiag" role="tabpanel" aria-labelledby="tabDiag" hidden>
+ <div class="grid2">
+  <article class="diagCard">
+   <div class="cardHead" style="margin-bottom:4px">
+    <span class="titleWithTip"><h2 id="diagThermalTitle">Thermal Physics (Shadow)</h2> <button type="button" class="tipBtn" data-tip="diagThermal" aria-label="Info" aria-expanded="false">i</button></span>
+   </div>
+   <div class="diagVals" id="thermal"></div>
+   <small id="water"></small>
+   <small id="scenario"></small>
+  </article>
+  <article class="diagCard">
+   <div class="cardHead" style="margin-bottom:4px">
+    <span class="titleWithTip"><h2 id="diagInertiaTitle">4-Store Inertia (Shadow)</h2> <button type="button" class="tipBtn" data-tip="diagInertia" aria-label="Info" aria-expanded="false">i</button></span>
+   </div>
+   <div class="diagVals" id="adaptive"></div>
+   <small id="predictWater"></small>
+   <small id="online"></small>
+   <small id="newPlan"></small>
+   <small id="actualScores"></small>
+  </article>
+ </div>
+
+ <article id="supplyTest">
+  <div class="cardHead" style="margin-bottom:6px">
+   <span class="titleWithTip"><h2 id="benchTitle">Offline Holdout Benchmark</h2> <button type="button" class="tipBtn" data-tip="bench" aria-label="Info" aria-expanded="false">i</button></span>
+  </div>
+  <div style="overflow:auto">
+   <table>
+    <thead><tr><th id="thCtrl">Controller</th><th id="thMae">Mean Error (MAE)</th><th id="thBand">Within ±0.5 °C</th><th id="thHot">Above Target &gt;0.5 °C</th></tr></thead>
+    <tbody id="benchRows"></tbody>
+   </table>
+  </div>
+ </article>
+</div>
+
+<footer>
+ <span id="footerInfo">5-min poll · 10-min model · 15–60s supervisor</span>
+ <span id="footerWeather">Weather: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a></span>
+</footer>
+
+<div id="tipPop" class="tipPop" role="tooltip" hidden></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const GAP_WARNING_RU="За последние 25 часов есть пропуски. Прогноз приостановлен.";
+const GAP_WARNING_EN="Gaps in the last 25 hours. Forecast paused.";
+
+const I18N={
+ en:{
+  title:"ml-climate · Heating Dashboard",
+  tabOverview:"Overview", tabControl:"Control", tabBoiler:"Boiler", tabDiag:"Diagnostics",
+  heroTitle:"Room", lblTarget:"Setpoint", lblOutside:"Outside", lblBoilerRoom:"Boiler room",
+  lblFlow:"Supply", lblBoilerFlow:"Supply", lblReq:"Target", lblFlame:"Flame", lblBoilerFlame:"Flame", lblMode:"State",
+  lblOwner:"Authority", lblLayer:"Active layer", lblMaster:"Master switch", lblFlashMem:"Controller Flash Memory",
+  modelTitle:"Decision Pipeline · RL v2 + ML Safety",
+  lblStep1:"1 · ML Safety", lblStep2:"2 · RL v2 Policy", lblStep3:"3 · Boiler Outcome",
+  lblForecast:"Room<br>Forecast", lblFc1:"In 1 h", lblFc3:"In 3 h", lblFc6:"In 6 h",
+  chartTitle:"Temperature & Forecast", csvLink:"Download CSV",
+  optM0:"Following schedule", optM1:"Constant current setpoint", optM2:"Thermal physics model", optM3:"4-store inertia model",
+  lblHorizon:"Horizon", h:["1 h","3 h","6 h"],
+  legRoom:"Room", legSet:"Setpoint", legPast:"Past forecast", legFuture:"New forecast",
+  permTitle:"Automation Permissions",
+  lblAllowBoth:"Allow automation commands", lblAllowHeat:"Allow heating pulses", lblAllowPause:"Allow heating pauses",
+  lblBand:"Extra 1-hour forecast deadband", optBand0:"No extra deadband",
+  cancel:"Cancel", refreshBtn:"Refresh", save:"Save",
+  schedTitle:"Schedule & Master Status", schedSimLink:"Open 24-hour schedule simulator →",
+  hystSummary:"Edit controller hysteresis bands",
+  lblAirHyst:"Room air hysteresis", lblBoilerHyst:"Boiler water hysteresis, °C",
+  nativeSave:"Write to controller", nativeReset:"Reset",
+  diagThermalTitle:"Thermal Physics (Shadow)", diagInertiaTitle:"4-Store Inertia (Shadow)",
+  benchTitle:"Offline Holdout Benchmark (711 Steps)",
+  thCtrl:"Controller", thMae:"Mean Error (MAE)", thBand:"Within ±0.5 °C", thHot:"Above Target >0.5 °C",
+  benchRows:[
+   ["RL v1 baseline","0.316 °C","79.2%","12.7%"],
+   ["RL v2 · continuous 30–70 °C","0.272 °C","85.0%","9.4%"],
+   ["RL v2 · 6 discrete presets","0.280 °C","84.8%","8.3%"],
+   ["RL v2 · 6 presets + PZA ceiling","0.293 °C","82.4%","7.7%"],
+  ],
+  footerInfo:"5-min poll · 10-min model · 15–60s supervisor",
+  tips:{
+   room:"Primary room sensor reading and live deviation from the active setpoint. Updated directly from controller telemetry.",
+   target:"Current room target from the 24-hour schedule, plus the next scheduled setpoint transition.",
+   boiler:"Live OpenTherm boiler supply temperature vs requested setpoint, burner flame status, and domestic hot water (DHW).",
+   outside:"Outdoor sensor reading, boiler room temperature, and active weather-compensation ceiling (PZA).",
+   authority:"Shows whether the native controller schedule or ml-climate direct supply holds heating authority. Every direct command expires automatically via hardware timer.",
+   pipeline:"Every 10 minutes RL v2 selects supply temperature or pause strictly inside the ML thermal safety envelope, user permissions, and PZA ceiling. DHW and manual overrides always win.",
+   stepMl:"Thermal physics safety envelope: blocks heating on overheat/high-peak risk and blocks pauses on undercool risk.",
+   stepRl:"PZA-aware RL v2 policy trained to minimize room-to-target tracking error while limiting boiler cycling.",
+   stepOut:"Final command quantized to verified discrete controller presets (or pause), capped by the boiler weather curve (PZA).",
+   chart:"Last 24 hours of actual room temperature (green) and setpoint (orange) vs past forecasts (dashed blue) and next 6h outlook (solid blue). Tap or drag to inspect.",
+   permissions:"Granular safety gates enforced by the supervisor before sending any hardware command.",
+   allowBoth:"Master toggle for enabling or disabling both heating pulses and heating pauses at once.",
+   allowHeat:"Allows starting heating pulses and selecting discrete supply presets within the PZA ceiling.",
+   allowPause:"Allows temporarily pausing boiler demand for 10 minutes to prevent room overshoot.",
+   deadband:"Optional extra margin: suppresses commands unless the 1-hour forecast deviates from the setpoint by more than this band.",
+   schedule:"Configured 24-hour room setpoint profile in local house time. Use the simulator to preview changes offline.",
+   opentherm:"Live or archived boiler bus telemetry verified against controller timestamps.",
+   flash:"Controller configuration memory usage. Keeping flash below 90% prevents controller instability; never edit presets unnecessarily when near 90%.",
+   hysteresis:"Writes room air and boiler water hysteresis directly to the controller. Available only while direct supply control is off.",
+   diagThermal:"Shadow single-zone thermal physics forecast and unconstrained 1-hour heating scenario.",
+   diagInertia:"Shadow 4-store building inertia model with online residual adaptation and paired 1-hour MAE tracking.",
+   bench:"Paired winter holdout evaluation (711 ten-minute intervals) comparing legacy RL v1 against PZA-aware RL v2 under real hardware constraints.",
+  },
+  onTarget:"on target", nextAt:(v,t)=>`Next ${v} at ${t}`, flatSched:"Constant 24h",
+  pzaShort:v=>`PZA ${v}`, boilerPzaInfo:(f,p)=>`Boiler room ${f} · PZA ceiling ${p}`,
+  bandHintOn:b=>`Triggers only if 1h forecast deviates by > ±${b}C.`,
+  bandHintOff:"No extra deadband — RL v2 + ML safety + PZA apply.",
+  noData:"No data", blocked:"Locked", returning:"Returning", cmd:"Cmd ", busCheck:"Checking bus",
+  waitHist:"Waiting history", active:"Active", sendingReq:"Sending…", off:"Off",
+  presets:"Presets: ", presetsUnconf:"unverified presets", andPause:" °C + pause", mem:" · flash ",
+  hystLine:(a,b,t)=>`Hysteresis: air ±${a}C · boiler ${b}C${t?" ("+t+")":""}`,
+  hystUnknown:"Controller hysteresis not verified yet",
+  lastCmd:(t,w,c)=>`Last command: ${t} · ${w}${c?" (bus confirmed "+c+")":" (unconfirmed)"}`,
+  reached:(tg,t,fl)=>`target ${tg} reached at ${t} (flow ${fl})`,
+  diag:"diagnostic: ", draftConflict:"Settings changed elsewhere. Reset draft and re-check.",
+  btnCheck:"Verify controller & clear lock", btnCancelReq:"Cancel pending request",
+  btnStop:"Stop direct control", btnArm:"Arm after history rebuilds",
+  btnStartRec:"Enable direct control (gap recovery)", btnStart:"Enable direct control",
+  btnPrepare:"Prepare virtual circuit",
+  helpAlarm:"Read-only check: verifies native schedule is active and virtual ML circuit is off.",
+  helpStage:"Waiting for controller confirmation. Concurrent writes are locked.",
+  helpArmed:"Direct control activates automatically once enough continuous history is collected.",
+  helpDirect:"Stopping returns control to the native schedule. Master switch disables all automation.",
+  helpPrep:"Creates the virtual ML supply circuit and preset modes (control stays off).",
+  helpMaster:"Enable the master switch first before starting direct supply control.",
+  helpRec:"Gap-bounded recovery ready — RL v2 operates inside ML safety bounds.",
+  helpReady:"Ready to enable. Supply never exceeds the configured weather curve (PZA).",
+  draftUnsaved:"Draft not yet written to controller.", sending:"Sending request…",
+  errBusy:"Supervisor is busy. Retry in a few seconds.", errChanged:"State changed. Refreshing.",
+  errUnavail:"Action unavailable right now. Check controller link and master switch.",
+  errRejected:"Request rejected.", errNoResp:"Server did not respond. Check status before retrying.",
+  confirmArm:"Arm direct control to start automatically once history is complete?",
+  confirmBands:(a,b)=>`Write air hysteresis ±${a}C and boiler hysteresis ${b}C to the controller?`,
+  confirmPrepare:"Create the virtual ML supply circuit and preset modes on the controller? Control stays off.",
+  confirmStart:"Enable direct ML + RL supply control? Commands use 10-minute hardware lease timers.",
+  confirmDisableAll:"Disable all automation? Only the native controller schedule will remain active.",
+  permUnavail:"Unavailable", permConflict:"Settings changed in another tab. Click Refresh.",
+  permUpdated:"Settings updated in another tab.", permApplied:"Saved · applied by supervisor.",
+  permUnsaved:"Unsaved changes", permSaving:"Saving…", permSaved:"Saved · supervisor applies within 1 minute.",
+  permSaveFail:"Server did not confirm save.", permBoth:"Heat & pause", permHeat:"Heat only",
+  permPause:"Pause only", permNone:"Observe only", permCheck:"Check required", permOff:"Automation off", permApplying:"Applying…", permReadOnly:"Read-only",
+  otTitle:"OpenTherm · Boiler", otArch:"OpenTherm archive · ", otDhw:"DHW ",
+  flameOn:"burning", flameOff:"off", modeFault:"Fault", modeDhw:"DHW", modeHeat:"Heating", modeIdle:"Standby",
+  noCalc:"No calculation", heat:"Heat · ", pause:"Pause",
+  planOn:(m,p)=>`1h plan: ${m} min, peak ${p}`, planDelay:(d,m)=>`Heat in ${d} min for ${m} min`, planIdle:"No heating planned in next hour",
+  histTitle:(c,r,h)=>`Continuous history: ${c} of ${r} (${h} h of 36 h)`,
+  histEta:t=>`Full model ready at ${t}`,
+  histRec:b=>`Gap (${b?b*10+" min":"in archive"}) bounded: RL v2 runs across all gap corners within ML safety bounds.`,
+  histBuild:"Collecting at least 30 minutes of continuous telemetry to start gap-bounded recovery.",
+  badgeFull:"Full model (216/216)", badgeRec:s=>`Gap recovery (${s})`, badgeWait:"Waiting data",
+  noFresh:"No fresh vote", rlPauseNote:v=>`RL v${v} · 10 min lease`, rlStepNote:(v,p)=>`RL v${v}${p?" · nearest preset "+p:""}`,
+  waitRl:"Waiting RL vote", mlVetoCold:"ML safety: undercool risk → schedule", mlVetoHot:"ML safety: overheat risk → schedule",
+  permVetoHeat:"Heating disabled in permissions → schedule", permVetoPause:"Pause disabled in permissions → schedule",
+  rlPauseIdle:"RL: pause (boiler already idle)", agreePause:"Agree: pause for 10 min", rlPauseOk:"RL: pause for 10 min (ML safety OK)",
+  noPresetPza:"No preset within PZA ceiling", pzaHigher:s=>`Boiler already above preset ${s} (PZA)`,
+  alreadyFlow:(s,f)=>`Preset ${s} (flow already ${f})`, agreeStep:s=>`Agree: preset ${s}`, rlStep:s=>`RL: preset ${s}`,
+  pzaCap:"PZA ceiling: ", noUnan:"No consensus", scenFor:(a,b)=>`Scenarios requesting heat: ${a} of ${b}`,
+  spread:(a,b)=>` (range ${a}–${b}°)`, recWaitLag:"Waiting 1-hour lag sample", recStep:(s,f)=>`Preset ${s} (flow ${f}, PZA higher)`,
+  recStepOn:s=>`RL: preset ${s} for 10 min`, recSpread:"RL corner spread → schedule", recSplit:"RL corners split → schedule",
+  schedRunning:"Controller schedule active", lastEval:"Last check ", fullModelTag:"full model",
+  goalPrefix:"Target ", nightTag:" · night", dayTag:" · day",
+  lastSeen:"Last contact · ", sensorAt:"Sensor · ", sliceAt:"Slice ", noSlice:"No slice",
+  ctrlOff:"Controller: offline", ctrlFault:"Controller: boiler fault", ctrlDhw:"Controller: heating DHW",
+  ctrlHeat:f=>`Controller: heating ${f}`, ctrlCheck:"Controller: verifying…", ctrlOnline:"Controller: online",
+  ownOff:"Controller connection lost", layerOff:"Local controller running autonomously", pillOff:"Control: offline",
+  ownAlarm:"Native controller schedule", layerAlarm:"Direct supply locked until verified", pillAlarm:"Control: verify required",
+  ownHeat:d=>`Direct ML + RL · ${d}`, ownPause:"ML + RL Heating Pause", layerLease:t=>`Timed hardware lease until ${t}`,
+  pillHeat:d=>`Command: supply ${d}`, pillPause:"Command: pause",
+  ownDirect:"Direct ML + RL Supply", layerRec:"Standby (gap-bounded recovery)", layerFull:"Standby (full model)",
+  pillRec:"ML + RL · recovery", pillFull:"ML + RL · active",
+  layerArmed:"ML + RL waiting for continuous history", pillArmed:"ML + RL · armed",
+  layerObs:"Observe-only (commands disabled)", pillObs:"Schedule · observe",
+  layerOffManual:"Automation disabled — native controller only", pillSched:"Control: schedule",
+  ownSim:"Virtual House Simulator", layerSim:"Shadow ML + RL evaluation (no hardware)", pillSim:"Sim · shadow",
+  ownReadOnly:"Read-Only Shadow Mode", layerReadOnly:"Telemetry & ML/RL evaluation only (writes blocked)", pillReadOnly:"Read-only · shadow",
+  masterOn:"Enabled", masterOff:"Disabled", masterStop:s=>`stopped (${s})`, masterExp:"window expired",
+  masterUntil:t=>`active until ${t}`, masterReady:"ready",
+  btnDisable:"Disable automation", btnEnable:"Enable automation",
+  alertOff:t=>`Lost connection to controller${t?" since "+t:""}. All commands blocked.`,
+  alertAlarm:"Direct control is locked after a return or verification error. Click 'Verify controller & clear lock' once checked.",
+  alertUnhealthy:"Check the ml-climate supervisor service and controller status.",
+  alertStale:"Telemetry poll is stale.", alertGapSensors:"Full forecast slice pending; live sensors update independently.",
+  alertConn:"Cannot reach ml-climate server. Check network and service status.",
+  noConn:"Server offline",
+  wait216:"Waiting for full history (216/216)", flowPza:(f,p)=>`Flow ${f} · PZA ${p}`,
+  scenOn:(m,s,r)=>`Unconstrained plan: ${m} min at ${s}, 1h ~${r}`, scenOff:r=>`Unconstrained plan: idle 1h, 1h ~${r}`,
+  boilerOob:"Boiler readings out of range", flow10:w=>`10-min supply forecast: ${w}`,
+  onlineUpd:(u,s)=>`Online updates: ${u} · skipped: ${s}`, planHidden:"Plan hidden (supply out of range).",
+  planNoData:"Insufficient data", planLine:(m,s,r)=>`Plan: ${m?m+" min at "+s:"idle 1h"} · room ~${r}`,
+  maeLine:(n,b,i)=>`1h MAE (${n} slices): baseline ${b} °C, inertia ${i} °C`,
+  inH:h=>`In ${h} h`, flameMin:m=>`≈ ${m} min`,
+  chartNoData:"No measurements", lastMeas:"Latest", sumRange:(a,b)=>`24h range ${a} … ${b}`,
+  maeText:(m,n)=>`Mean error ${m} · ${n} matches`, maeNone:"No matched forecasts yet", maeUnavail:"Forecast archive unavailable",
+  cavRec:"Gap-bounded forecast (uncertainty corridor). ", cavSched:"Forecast along schedule. ", cavHold:"Forecast at constant setpoint. ",
+  cavRight:"Forecast: ", cavNoFresh:"No fresh forecast.",
+  rdFact:"Actual ", rdBand:"Forecast (gap bounds) ", rdFrom:t=>`Forecast from ${t} — `, rdErr:"Error ",
+  rdNoFc:h=>`No ${h}h forecast`, rdSet:"Setpoint ", archUnavail:"Archive unavailable",
+  tzLabel:tz=>`Local house time · ${tz}`,
+  confirmFail:"Change not confirmed. Check status after refresh.",
+ },
+ ru:{
+  title:"ml-climate · Панель отопления",
+  tabOverview:"Обзор", tabControl:"Управление", tabBoiler:"Котёл", tabDiag:"Диагностика",
+  heroTitle:"Комната", lblTarget:"Уставка", lblOutside:"Улица", lblBoilerRoom:"Котельная",
+  lblFlow:"Подача", lblBoilerFlow:"Подача", lblReq:"Задание", lblFlame:"Пламя", lblBoilerFlame:"Пламя", lblMode:"Режим",
+  lblOwner:"Кто управляет", lblLayer:"Активный контур", lblMaster:"Общий рубильник", lblFlashMem:"Память контроллера",
+  modelTitle:"Конвейер решений · RL v2 + защита ML",
+  lblStep1:"1 · Защита ML", lblStep2:"2 · Политика RL v2", lblStep3:"3 · Итог для котла",
+  lblForecast:"Прогноз<br>комнаты", lblFc1:"Через 1 ч", lblFc3:"Через 3 ч", lblFc6:"Через 6 ч",
+  chartTitle:"Температура и прогноз", csvLink:"Скачать CSV",
+  optM0:"По расписанию", optM1:"При текущей уставке", optM2:"Тепловая модель", optM3:"Модель инерции (4 накопителя)",
+  lblHorizon:"Горизонт", h:["1 ч","3 ч","6 ч"],
+  legRoom:"Комната", legSet:"Уставка", legPast:"Прошлый прогноз", legFuture:"Новый прогноз",
+  permTitle:"Разрешения автоматики",
+  lblAllowBoth:"Разрешить команды автоматики", lblAllowHeat:"Разрешить нагрев", lblAllowPause:"Разрешить паузу",
+  lblBand:"Доп. запас по прогнозу через 1 ч", optBand0:"Без дополнительного запаса",
+  cancel:"Отменить", refreshBtn:"Обновить", save:"Сохранить",
+  schedTitle:"Расписание и статус", schedSimLink:"Открыть симулятор расписания на 24 ч →",
+  hystSummary:"Изменить гистерезис в контроллере",
+  lblAirHyst:"Отопление · воздух", lblBoilerHyst:"Котёл · вода, °C",
+  nativeSave:"Записать в контроллер", nativeReset:"Сбросить",
+  diagThermalTitle:"Тепловая модель (фон)", diagInertiaTitle:"Модель инерции (4 накопителя)",
+  benchTitle:"Бенчмарк на отложенной выборке (711 шагов)",
+  thCtrl:"Управление", thMae:"Средняя ошибка (MAE)", thBand:"В пределах ±0,5 °C", thHot:"Выше цели >0,5 °C",
+  benchRows:[
+   ["RL v1 (базовая)","0,316 °C","79,2 %","12,7 %"],
+   ["RL v2 · 30–70 °C","0,272 °C","85,0 %","9,4 %"],
+   ["RL v2 · 6 ступеней","0,280 °C","84,8 %","8,3 %"],
+   ["RL v2 · 6 ступеней + ПЗА","0,293 °C","82,4 %","7,7 %"],
+  ],
+  footerInfo:"Опрос 5 мин · модель 10 мин · регулятор 15–60 с",
+  tips:{
+   room:"Показание основного датчика комнаты и текущее отклонение от целевой уставки. Обновляется напрямую из телеметрии контроллера.",
+   target:"Текущая цель по суточному расписанию и время ближайшей смены уставки.",
+   boiler:"Температура подачи котла OpenTherm / заданная цель, состояние горелки и режим ГВС.",
+   outside:"Уличный датчик, температура в котельной и активный потолок погодной кривой котла (ПЗА).",
+   authority:"Показывает, кто сейчас управляет отоплением: штатное расписание контроллера или прямая подача ml-climate. Каждая команда имеет аппаратный таймер возврата.",
+   pipeline:"Каждые 10 минут RL v2 выбирает ступень подачи или паузу строго в рамках тепловой защиты ML, разрешений пользователя и ПЗА. ГВС и ручные изменения всегда главнее.",
+   stepMl:"Тепловая защита: блокирует нагрев при риске перегрева/высокого пика и блокирует паузу при риске переохлаждения.",
+   stepRl:"Политика RL v2 с учётом ПЗА — минимизирует отклонение температуры комнаты от цели при минимуме лишних включений котла.",
+   stepOut:"Итоговая команда котлу: округлена к подтверждённым ступеням контроллера (или пауза) и ограничена потолком ПЗА.",
+   chart:"Последние 24 часа: факт комнаты (зелёный) и уставка (оранжевый) против прошлых прогнозов (синий пунктир) и прогноза на 6 ч вперёд (сплошная синяя). Наведите или нажмите для детального отсчёта.",
+   permissions:"Ограничения команд, которые регулятор проверяет перед каждой отправкой в контроллер.",
+   allowBoth:"Быстрый переключатель, включающий или отключающий сразу нагрев и паузу.",
+   allowHeat:"Разрешает запускать импульсы нагрева и выбирать ступени температуры подачи в пределах ПЗА.",
+   allowPause:"Разрешает временно снимать запрос на 10 минут, чтобы не допустить перегрева комнаты.",
+   deadband:"Необязательный запас: команды отправляются только если прогноз через 1 час отклоняется от цели сильнее выбранного порога.",
+   schedule:"Суточный профиль целевых температур в местном времени дома. Симулятор позволяет безопасно проверить другое расписание.",
+   opentherm:"Живые или архивные данные шины котла OpenTherm, сверенные по времени связи с контроллером.",
+   flash:"Заполненность памяти конфигурации контроллера. Выше 90% производитель считает критичным — не меняйте режимы без необходимости.",
+   hysteresis:"Прямая запись гистерезиса воздуха и котла в контроллер. Доступна только когда прямое управление подачей выключено.",
+   diagThermal:"Фоновая физическая модель прогрева и сценарий на ближайший час без ограничений ПЗА.",
+   diagInertia:"Фоновая 4-накопительная модель инерции дома с онлайн-адаптацией и парной оценкой MAE на 1 час.",
+   bench:"Парная зимняя проверка на 711 интервалах по 10 мин: сравнение базовой RL v1 с RL v2 под реальными ограничениями котла и ПЗА.",
+  },
+  onTarget:"в цели", nextAt:(v,t)=>`Далее ${v} в ${t}`, flatSched:"Ровно 24 ч",
+  pzaShort:v=>`ПЗА ${v}`, boilerPzaInfo:(f,p)=>`Котельная ${f} · предел ПЗА ${p}`,
+  bandHintOn:b=>`Срабатывает при отклонении прогноза через 1 ч > ±${b}C.`,
+  bandHintOff:"Без доп. порога — действуют RL v2, защита ML и ПЗА.",
+  noData:"Нет данных", blocked:"Блокировка", returning:"Возврат", cmd:"Команда ", busCheck:"Проверка шины",
+  waitHist:"Ждёт историю", active:"Активна", sendingReq:"Запрос…", off:"Выключена",
+  presets:"Ступени: ", presetsUnconf:"ступени не подтверждены", andPause:" °C и пауза", mem:" · память ",
+  hystLine:(a,b,t)=>`Гистерезис: воздух ±${a}C · котёл ${b}C${t?" ("+t+")":""}`,
+  hystUnknown:"Гистерезис контроллера ещё не сверялся",
+  lastCmd:(t,w,c)=>`Последняя команда: ${t} · ${w}${c?" (шина подтвердила в "+c+")":" (без подтверждения шины)"}`,
+  reached:(tg,t,fl)=>`цель ${tg} достигнута в ${t} при подаче ${fl}`,
+  diag:"диагностика: ", draftConflict:"Настройки изменились. Сбросьте черновик и сверьте значения.",
+  btnCheck:"Сверить контроллер и снять блокировку", btnCancelReq:"Отменить заявку",
+  btnStop:"Отключить прямую подачу", btnArm:"Включить после накопления данных",
+  btnStartRec:"Включить прямую подачу (с учётом пропуска)", btnStart:"Включить прямую подачу",
+  btnPrepare:"Подготовить контур",
+  helpAlarm:"Сверка только читает контроллер и проверяет, что расписание активно, а виртуальный контур ML выключен.",
+  helpStage:"Идёт подтверждение записи от контроллера. Повторная запись заблокирована.",
+  helpArmed:"Как только накопится непрерывная история, прямая подача включится автоматически.",
+  helpDirect:"Отключение вернёт штатное расписание. Общий рубильник отключает всю автоматику.",
+  helpPrep:"Создаст виртуальный контур подачи и ступени в контроллере (управление останется выключенным).",
+  helpMaster:"Для включения прямой подачи сначала включите общий рубильник.",
+  helpRec:"Расчёт с проверкой границ пропуска готов — RL v2 работает в пределах тепловой защиты ML.",
+  helpReady:"Готово к включению. Погодная кривая котла (ПЗА) ограничивает максимальную подачу.",
+  draftUnsaved:"Черновик ещё не записан в контроллер.", sending:"Отправляю заявку…",
+  errBusy:"Регулятор занят. Повторите через несколько секунд.", errChanged:"Состояние изменилось. Обновляю данные.",
+  errUnavail:"Операция сейчас недоступна. Проверьте связь с контроллером и общий рубильник.",
+  errRejected:"Заявка отклонена.", errNoResp:"Сервер не ответил. Проверьте статус перед повтором.",
+  confirmArm:"Включить ожидание накопления данных? После набора истории запустится прямая подача.",
+  confirmBands:(a,b)=>`Записать в контроллер гистерезис воздуха ±${a}C и котла ${b}C?`,
+  confirmPrepare:"Создать виртуальный контур подачи и 7 режимов в контроллере? Управление останется выключенным.",
+  confirmStart:"Включить прямое управление подачей ML + RL? Команды работают с аппаратным таймером на 10 мин.",
+  confirmDisableAll:"Отключить всю автоматику? Останется только штатное расписание контроллера.",
+  permUnavail:"Недоступно", permConflict:"Настройки изменены в другой вкладке. Нажмите «Обновить».",
+  permUpdated:"Параметры обновлены в другой вкладке.", permApplied:"Сохранено · регулятор применил настройки.",
+  permUnsaved:"Есть несохранённые изменения", permSaving:"Сохраняю…", permSaved:"Сохранено · регулятор применит в течение минуты.",
+  permSaveFail:"Сервер не подтвердил сохранение.", permBoth:"Нагрев и пауза", permHeat:"Только нагрев",
+  permPause:"Только пауза", permNone:"Только наблюдение", permCheck:"Нужна проверка", permOff:"Автоматика выкл", permApplying:"Применяется…", permReadOnly:"Только чтение",
+  otTitle:"OpenTherm · котёл", otArch:"Архив OpenTherm · ", otDhw:"ГВС ",
+  flameOn:"горит", flameOff:"выкл", modeFault:"Авария", modeDhw:"ГВС", modeHeat:"Отопление", modeIdle:"Ожидание",
+  noCalc:"Нет расчёта", heat:"Греть · ", pause:"Пауза",
+  planOn:(m,p)=>`План на час: ${m} мин, пик ${p}`, planDelay:(d,m)=>`Через ${d} мин нагрев на ${m} мин`, planIdle:"Без нагрева в ближайший час",
+  histTitle:(c,r,h)=>`Непрерывная история: ${c} из ${r} (${h} ч из 36 ч)`,
+  histEta:t=>`Полная модель с ${t}`,
+  histRec:b=>`Пропуск (${b?b*10+" мин":"в архиве"}) учтён границами: RL v2 работает по всем границам пропуска в пределах защиты ML.`,
+  histBuild:"Накапливаем минимум 30 минут непрерывных данных для запуска расчёта с проверкой границ пропуска.",
+  badgeFull:"Полная модель (216/216)", badgeRec:s=>`С учётом пропуска (${s})`, badgeWait:"Ожидание данных",
+  noFresh:"Нет свежего решения", rlPauseNote:v=>`RL v${v} · на 10 мин`, rlStepNote:(v,p)=>`RL v${v}${p?" · ближайшая ступень "+p:""}`,
+  waitRl:"Ожидание решения RL", mlVetoCold:"Защита ML: риск переохлаждения → расписание", mlVetoHot:"Защита ML: риск перегрева → расписание",
+  permVetoHeat:"Нагрев запрещён в разрешениях → расписание", permVetoPause:"Пауза запрещена в разрешениях → расписание",
+  rlPauseIdle:"RL: пауза (котёл уже выкл)", agreePause:"Согласие: пауза на 10 мин", rlPauseOk:"RL: пауза на 10 мин (ML защита OK)",
+  noPresetPza:"Нет ступени в пределах ПЗА", pzaHigher:s=>`Котёл уже греет выше ступени ${s} (ПЗА)`,
+  alreadyFlow:(s,f)=>`Ступень ${s} (подача уже ${f})`, agreeStep:s=>`Согласие: ступень ${s}`, rlStep:s=>`RL: ступень ${s}`,
+  pzaCap:"Предел ПЗА котла: ", noUnan:"Нет единогласия", scenFor:(a,b)=>`Сценариев за нагрев: ${a} из ${b}`,
+  spread:(a,b)=>` (разброс ${a}–${b}°)`, recWaitLag:"Ждём замер 1 ч назад", recStep:(s,f)=>`Ступень ${s} (подача ${f}, ПЗА выше)`,
+  recStepOn:s=>`RL: ступень ${s} на 10 мин`, recSpread:"Разброс сценариев RL → расписание", recSplit:"Нет единогласия RL → расписание",
+  schedRunning:"Работает расписание", lastEval:"Последняя оценка ", fullModelTag:"полная модель",
+  goalPrefix:"Цель ", nightTag:" · ночь", dayTag:" · день",
+  lastSeen:"Последняя связь · ", sensorAt:"Датчик · ", sliceAt:"Срез ", noSlice:"Нет среза",
+  ctrlOff:"Контроллер: вне сети", ctrlFault:"Контроллер: авария котла", ctrlDhw:"Контроллер: нагрев ГВС",
+  ctrlHeat:f=>`Контроллер: нагрев ${f}`, ctrlCheck:"Контроллер: сверка…", ctrlOnline:"Контроллер: на связи",
+  ownOff:"Связь с контроллером потеряна", layerOff:"Контроллер работает автономно", pillOff:"Управление: нет связи",
+  ownAlarm:"Штатное расписание", layerAlarm:"Прямая подача заблокирована до сверки", pillAlarm:"Управление: нужна сверка",
+  ownHeat:d=>`Прямая подача ML + RL · ${d}`, ownPause:"Пауза нагрева ML + RL", layerLease:t=>`Временный режим до ${t}`,
+  pillHeat:d=>`Команда: подача ${d}`, pillPause:"Команда: пауза",
+  ownDirect:"Прямая подача ML + RL", layerRec:"Дежурный режим (с учётом пропуска)", layerFull:"Дежурный режим (полная модель)",
+  pillRec:"ML + RL · с пропуском", pillFull:"ML + RL · активно",
+  layerArmed:"ML + RL ждут накопления истории", pillArmed:"ML + RL · ожидание",
+  layerObs:"Режим наблюдения (команды запрещены)", pillObs:"Расписание · наблюдение",
+  layerOffManual:"Автоматика отключена — управляет только контроллер", pillSched:"Управление: расписание",
+  ownSim:"Виртуальный симулятор дома", layerSim:"Расчёт ML + RL без оборудования", pillSim:"Симулятор · расчёт",
+  ownReadOnly:"Режим наблюдения (только чтение)", layerReadOnly:"Только опрос и расчёт ML/RL (запись заблокирована)", pillReadOnly:"Только чтение",
+  masterOn:"Вкл", masterOff:"Выкл", masterStop:s=>`остановлен (${s})`, masterExp:"срок истёк",
+  masterUntil:t=>`активно до ${t}`, masterReady:"готов",
+  btnDisable:"Отключить автоматику", btnEnable:"Включить автоматику",
+  alertOff:t=>`Нет связи с контроллером${t?" с "+t:""}. Все команды заблокированы.`,
+  alertAlarm:"Прямое управление заблокировано после ошибки возврата или проверки. Нажмите «Сверить контроллер и снять блокировку».",
+  alertUnhealthy:"Проверьте службу регулятора и режим в контроллере.",
+  alertStale:"Данные опроса устарели.", alertGapSensors:"Полный срез прогноза ещё собирается; датчики обновляются отдельно.",
+  alertConn:"Не удалось получить состояние с сервера. Проверьте подключение и службу.",
+  noConn:"Нет связи",
+  wait216:"Ожидает полную историю (216/216)", flowPza:(f,p)=>`Подача ${f} · ПЗА ${p}`,
+  scenOn:(m,s,r)=>`Сценарий без ПЗА: запрос ${m} мин при ${s}, через 1 ч ~${r}`, scenOff:r=>`Сценарий без ПЗА: пауза на час, через 1 ч ~${r}`,
+  boilerOob:"Показания котла вне диапазона", flow10:w=>`Прогноз подачи через 10 мин: ${w}`,
+  onlineUpd:(u,s)=>`Обновлений весов: ${u} · пропусков: ${s}`, planHidden:"Сценарий скрыт (подача вне диапазона).",
+  planNoData:"Нет данных для расчёта", planLine:(m,s,r)=>`План: ${m?m+" мин при "+s:"без запроса на час"} · комната ~${r}`,
+  maeLine:(n,b,i)=>`MAE 1 ч (${n} срезов): базовая ${b} °C, инерция ${i} °C`,
+  inH:h=>`Через ${h} ч`, flameMin:m=>`≈ ${m} мин`,
+  chartNoData:"Нет замеров", lastMeas:"Последний", sumRange:(a,b)=>`За сутки ${a} … ${b}`,
+  maeText:(m,n)=>`Средняя ошибка ${m} · Сравнений ${n}`, maeNone:"Пока нет совпавших по времени замеров", maeUnavail:"Архив прогнозов недоступен",
+  cavRec:"Прогноз с учётом пропуска (коридор границ). ", cavSched:"Прогноз по расписанию. ", cavHold:"Прогноз при неизменной уставке. ",
+  cavRight:"Справа прогноз: ", cavNoFresh:"Свежего прогноза нет.",
+  rdFact:"Факт ", rdBand:"Прогноз (границы пропуска) ", rdFrom:t=>`Прогноз из ${t} — `, rdErr:"Ошибка ",
+  rdNoFc:h=>`Нет прогноза за ${h} ч`, rdSet:"Уставка ", archUnavail:"Архив недоступен",
+  tzLabel:tz=>`Время дома · ${tz}`,
+  confirmFail:"Изменение не подтверждено. Проверьте статус после обновления.",
+ }
+};
+
+function detectLang(){
+ try{
+  if(typeof location!=="undefined"&&location.search){
+   const q=new URLSearchParams(location.search).get("lang");
+   if(q==="en"||q==="ru")return q;
+  }
+  if(typeof localStorage!=="undefined"){
+   const saved=localStorage.getItem("ml_climate_lang");
+   if(saved==="en"||saved==="ru")return saved;
+  }
+ }catch{}
+ return "en";
+}
+
+const TAB_KEYS=["overview","control","boiler","diag"];
+const TAB_MAP={
+ overview:["tabOverview","panelOverview"],
+ control:["tabControl","panelControl"],
+ boiler:["tabBoiler","panelBoiler"],
+ diag:["tabDiag","panelDiag"]
+};
+function detectTab(){
+ try{
+  if(typeof location!=="undefined"&&location.search){
+   const q=new URLSearchParams(location.search).get("tab");
+   if(TAB_KEYS.includes(q))return q;
+  }
+  if(typeof localStorage!=="undefined"){
+   const saved=localStorage.getItem("ml_climate_tab");
+   if(TAB_KEYS.includes(saved))return saved;
+  }
+ }catch{}
+ return "overview";
+}
+
+let lang=detectLang();
+let activeTab=detectTab();
+let tzOffsetHours=0;
+const tr=()=>I18N[lang];
+const numStr=(x,d=1)=>lang==="ru"?x.toFixed(d).replace(".",","):x.toFixed(d);
+const fmt=x=>Number.isFinite(x)?numStr(x,1)+"°":"—";
+const fmt2=x=>Number.isFinite(x)?numStr(x,2)+"°":"—";
+const tzName=off=>off===0?"UTC":`UTC${off>0?"+":""}${off}`;
+const clock=t=>new Date((t+tzOffsetHours*3600)*1000).toISOString().slice(11,16);
+const stampShort=t=>{
+ const iso=new Date((t+tzOffsetHours*3600)*1000).toISOString();
+ return `${iso.slice(8,10)}.${iso.slice(5,7)} ${iso.slice(11,16)}`;
+};
+const setPill=(id,text,tone="")=>{const el=$(id);if(!el)return;el.textContent=text;el.className="pill"+(tone?" "+tone:"")};
+
+const RU_TO_EN={
+ "Ожидание запуска":"Waiting for supervisor start",
+ "Работает штатная схема ZONT":"Native controller schedule active",
+ "Расписание ZONT подтверждено":"Native controller schedule verified",
+ "Расписание ZONT подтверждено. Коррекция выключена":"Native controller schedule verified; control off",
+ "Сверьте текущий режим с расписанием ZONT. Коррекция выключена":"Verify active mode against schedule; control off",
+ "Контур готов. Прямое управление выключено":"Virtual circuit ready; direct control off",
+ "Ожидаю свежий расчёт":"Waiting for fresh calculation",
+ "Нет свежего решения. Работает расписание":"No fresh decision; native schedule active",
+ "Ограничение по температуре спальни. Работает расписание":"Room temperature limit; native schedule active",
+ "Защита ML: риск перегрева. Работает расписание":"ML safety: overheat risk; native schedule active",
+ "Защита ML: риск переохлаждения. Работает расписание":"ML safety: undercool risk; native schedule active",
+ "Изменился запрос или расписание. Оставляю ZONT":"Demand or schedule changed; keeping native controller",
+ "Проверяю таймер ZONT":"Verifying controller hardware timer",
+ "Штатное или ручное управление имеет приоритет":"Native or manual control has priority",
+ "Расписание восстановлено":"Native schedule restored",
+ "Проверяю возврат расписания":"Verifying schedule return",
+ "Нагрев запрещён настройками":"Heating disabled in permissions",
+ "Пауза запрещена настройками":"Pause disabled in permissions",
+ "Ошибка чтения native.json":"Error reading native.json",
+};
+const trBackend=msg=>lang==="en"&&typeof msg==="string"?(RU_TO_EN[msg]||msg):msg;
+
+// Interactive (i) info tooltip popover (hover + focus + mobile click)
+let tipAnchor=null, tipPinned=false, tipKey=null;
+function hideTip(){
+ const pop=$("tipPop");
+ if(pop)pop.hidden=true;
+ if(tipAnchor)tipAnchor.setAttribute("aria-expanded","false");
+ tipAnchor=null;tipPinned=false;tipKey=null;
+}
+function showTip(key,anchor,pinned=false){
+ const pop=$("tipPop"), text=tr().tips?.[key];
+ if(!pop||!text){hideTip();return}
+ if(tipAnchor&&tipAnchor!==anchor)tipAnchor.setAttribute("aria-expanded","false");
+ tipAnchor=anchor||null;tipPinned=pinned;tipKey=key;
+ if(tipAnchor)tipAnchor.setAttribute("aria-expanded","true");
+ pop.textContent=text;
+ pop.style.left="0px";
+ pop.style.top="0px";
+ pop.hidden=false;
+ if(anchor&&typeof anchor.getBoundingClientRect==="function"&&typeof window!=="undefined"){
+  const r=anchor.getBoundingClientRect();
+  const vw=window.innerWidth||1024, vh=window.innerHeight||768;
+  const pw=Math.min(300,vw-24);
+  pop.style.maxWidth=pw+"px";
+  const w=pop.offsetWidth||pw;
+  const ph=pop.offsetHeight||88;
+  let left=r.left+r.width/2-w/2;
+  left=Math.max(12,Math.min(vw-w-12,left));
+  const below=r.bottom+8+ph<=vh-12;
+  const top=below?r.bottom+8:Math.max(12,r.top-ph-8);
+  pop.style.left=Math.round(left)+"px";
+  pop.style.top=Math.round(top)+"px";
+ }
+}
+function wireTooltips(){
+ if(typeof document==="undefined"||typeof document.querySelectorAll!=="function")return;
+ const btns=[...document.querySelectorAll(".tipBtn")];
+ for(const btn of btns){
+  const key=btn.getAttribute("data-tip");
+  btn.addEventListener("mouseenter",()=>{if(!tipPinned)showTip(key,btn,false)});
+  btn.addEventListener("mouseleave",()=>{if(!tipPinned)hideTip()});
+  btn.addEventListener("focus",()=>{if(!tipPinned)showTip(key,btn,false)});
+  btn.addEventListener("blur",()=>{if(!tipPinned)hideTip()});
+  btn.addEventListener("click",e=>{
+   e.preventDefault();e.stopPropagation();
+   if(tipPinned&&tipAnchor===btn)hideTip();
+   else showTip(key,btn,true);
+  });
+ }
+ if(typeof document.addEventListener==="function"){
+  document.addEventListener("click",e=>{
+   const pop=$("tipPop");
+   if(!tipAnchor)return;
+   if(pop&&pop.contains&&pop.contains(e.target))return;
+   if(tipAnchor.contains&&tipAnchor.contains(e.target))return;
+   hideTip();
+  });
+  document.addEventListener("keydown",e=>{if(e.key==="Escape")hideTip()});
+ }
+ if(typeof window!=="undefined"&&typeof window.addEventListener==="function"){
+  window.addEventListener("scroll",()=>{if(tipAnchor)hideTip()},{passive:true});
+  window.addEventListener("resize",()=>{if(tipAnchor)hideTip()});
+ }
+}
+
+// 4-tab controller
+function setTab(next,save=true){
+ const target=TAB_KEYS.includes(next)?next:"overview";
+ activeTab=target;
+ hideTip();
+ for(const key of TAB_KEYS){
+  const [btnId,panelId]=TAB_MAP[key];
+  const btn=$(btnId), panel=$(panelId);
+  if(btn)btn.setAttribute("aria-selected",String(key===target));
+  if(panel)panel.hidden=key!==target;
+ }
+ if(save){try{if(typeof localStorage!=="undefined")localStorage.setItem("ml_climate_tab",target)}catch{}}
+ if(target==="overview")renderGraph();
+}
+for(const key of TAB_KEYS){
+ const btn=$(TAB_MAP[key][0]);
+ if(btn){
+  btn.onclick=()=>setTab(key,true);
+  btn.onkeydown=e=>{
+   if(!["ArrowLeft","ArrowRight"].includes(e.key))return;
+   e.preventDefault();
+   const idx=TAB_KEYS.indexOf(key);
+   const nxt=TAB_KEYS[(idx+(e.key==="ArrowRight"?1:TAB_KEYS.length-1))%TAB_KEYS.length];
+   setTab(nxt,true);
+   const el=$(TAB_MAP[nxt][0]);
+   if(el&&typeof el.focus==="function")el.focus();
+  };
+ }
+}
+
+function parseTzOffset(x){
+ if(Number.isFinite(x?.timezone_offset_hours))return x.timezone_offset_hours;
+ if(Number.isFinite(x?.tz_offset_hours))return x.tz_offset_hours;
+ const m=typeof x?.origin==="string"&&x.origin.match(/([+-])(\d{2}):(\d{2})$/);
+ if(m)return (m[1]==="-"?-1:1)*(Number(m[2])+Number(m[3])/60);
+ return 0;
+}
+
+function applyStaticI18n(){
+ const s=tr();
+ if(typeof document!=="undefined"&&document.documentElement)document.documentElement.lang=lang;
+ if(typeof document!=="undefined")document.title=s.title;
+ $("langEn").setAttribute("aria-pressed",String(lang==="en"));
+ $("langRu").setAttribute("aria-pressed",String(lang==="ru"));
+ const map={
+  tabOverview:s.tabOverview,tabControl:s.tabControl,tabBoiler:s.tabBoiler,tabDiag:s.tabDiag,
+  heroTitle:s.heroTitle,lblTarget:s.lblTarget,lblOutside:s.lblOutside,lblBoilerRoom:s.lblBoilerRoom,
+  lblFlow:s.lblFlow,lblBoilerFlow:s.lblBoilerFlow,lblReq:s.lblReq,lblFlame:s.lblFlame,lblBoilerFlame:s.lblBoilerFlame,lblMode:s.lblMode,
+  lblOwner:s.lblOwner,lblLayer:s.lblLayer,lblMaster:s.lblMaster,lblFlashMem:s.lblFlashMem,
+  modelTitle:s.modelTitle,lblStep1:s.lblStep1,lblStep2:s.lblStep2,lblStep3:s.lblStep3,
+  lblFc1:s.lblFc1,lblFc3:s.lblFc3,lblFc6:s.lblFc6,
+  chartTitle:s.chartTitle,csvLink:s.csvLink,optM0:s.optM0,optM1:s.optM1,optM2:s.optM2,optM3:s.optM3,
+  lblHorizon:s.lblHorizon,legRoom:s.legRoom,legSet:s.legSet,legPast:s.legPast,legFuture:s.legFuture,
+  permTitle:s.permTitle,lblAllowBoth:s.lblAllowBoth,lblAllowHeat:s.lblAllowHeat,lblAllowPause:s.lblAllowPause,
+  lblBand:s.lblBand,optBand0:s.optBand0,saveSettings:s.save,schedTitle:s.schedTitle,schedSimLink:s.schedSimLink,
+  hystSummary:s.hystSummary,lblAirHyst:s.lblAirHyst,lblBoilerHyst:s.lblBoilerHyst,
+  nativeSave:s.nativeSave,nativeReset:s.nativeReset,
+  diagThermalTitle:s.diagThermalTitle,diagInertiaTitle:s.diagInertiaTitle,
+  benchTitle:s.benchTitle,thCtrl:s.thCtrl,thMae:s.thMae,thBand:s.thBand,thHot:s.thHot,
+  footerInfo:s.footerInfo
+ };
+ for(const [id,val] of Object.entries(map)){const el=$(id);if(el)el.textContent=val}
+ if($("lblForecast"))$("lblForecast").innerHTML=s.lblForecast;
+ $("h1").textContent=s.h[0];$("h3").textContent=s.h[1];$("h6").textContent=s.h[2];
+ if($("benchRows"))$("benchRows").innerHTML=s.benchRows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join("")}</tr>`).join("");
+ if(tipKey&&$("tipPop")&&!$("tipPop").hidden)$("tipPop").textContent=s.tips?.[tipKey]||"";
+ bandHint();
+ editButtons();
+}
+
+function setLang(next){
+ lang=next==="ru"?"ru":"en";
+ try{if(typeof localStorage!=="undefined")localStorage.setItem("ml_climate_lang",lang)}catch{}
+ applyStaticI18n();
+ if(latest)renderStatus(latest);
+ renderGraph();
+}
+$("langEn").onclick=()=>setLang("en");
+$("langRu").onclick=()=>setLang("ru");
+if($("hystDetails"))$("hystDetails").ontoggle=()=>{if($("hystArrow"))$("hystArrow").textContent=$("hystDetails").open?"▴":"▾"};
+
+let enabled=false,sending=false,serial=0;
+let nativeState=null,nativeDraft=null,nativeReady=false,directReady=false;
+let savedOptions=null,draftChanged=false,editConflict=false,settingsOnline=false,pendingRevision=null;
+const optionInputs=["bandChoice","allowBoth","allowHeat","allowPause"];
+
+function bandHint(){
+ const b=Number($("bandChoice").value);
+ $("bandHint").textContent=b?tr().bandHintOn(numStr(b,1)+"°"):tr().bandHintOff;
+}
+function drawInputs(o){
+ $("bandChoice").value=String(o.band);$("allowHeat").checked=o.heat;$("allowPause").checked=o.pause;bandHint();
+}
+function editButtons(){
+ $("allowBoth").checked=$("allowHeat").checked||$("allowPause").checked;
+ for(const k of optionInputs)$(k).disabled=!settingsOnline||sending||editConflict;
+ $("saveSettings").disabled=!settingsOnline||!draftChanged||sending||editConflict;
+ $("cancelSettings").disabled=!savedOptions||sending||!draftChanged;
+ $("cancelSettings").textContent=editConflict?tr().refreshBtn:tr().cancel;
+ if(sending)$("switch").disabled=true;
+}
+
+function drawSchedule(sched,nowEpoch){
+ const T=tr();
+ const arr=Array.isArray(sched)&&sched.length===24?sched:Array.from({length:24},(_,h)=>(h<6||h>=21)?23:24);
+ const minV=Math.min(...arr), maxV=Math.max(...arr);
+ const spans=[];
+ for(let h=0;h<24;h++){
+  const prev=spans.at(-1);
+  if(prev&&prev.val===arr[h])prev.end=h+1;
+  else spans.push({start:h,end:h+1,val:arr[h]});
+ }
+ const pad=h=>String(h%24).padStart(2,"0")+":00";
+ $("hours").innerHTML=spans.map(sp=>`${pad(sp.start)}–${pad(sp.end)} · <strong>${fmt(sp.val)}C</strong>`).join(" &nbsp;·&nbsp; ");
+ if($("timeline"))$("timeline").innerHTML=spans.map(sp=>`<span class="${sp.val>minV||minV===maxV?"day":""}" style="flex:${sp.end-sp.start}"></span>`).join("");
+ $("tzCaption").textContent=T.tzLabel(tzName(tzOffsetHours));
+ if($("schedNext")){
+  const ref=Number.isFinite(nowEpoch)?nowEpoch:Date.now()/1000;
+  const curH=((Math.floor(ref/3600+tzOffsetHours)%24)+24)%24;
+  let nextText=T.flatSched;
+  for(let k=1;k<=24;k++){
+   const h=(curH+k)%24;
+   if(arr[h]!==arr[curH]){nextText=T.nextAt(fmt(arr[h]),pad(h));break}
+  }
+  $("schedNext").textContent=nextText;
+ }
+}
+
+function drawNative(a,active,stale,gap,hasRecovery,passive=false,isSim=false){
+ const T=tr(), s=nativeState=a.native;
+ if(!s){
+  setPill("nativeStatus",passive?T.permReadOnly:T.noData,passive?"info":"warn");
+  nativeReady=directReady=false;
+  for(const k of ["directBtn","nativeSave","airNative","boilerNative","nativeReset"])$(k).disabled=true;
+  if($("memWrap"))$("memWrap").hidden=true;
+  if($("nativeHelp"))$("nativeHelp").textContent=isSim?"":passive?T.layerReadOnly:"";
+  return;
+ }
+ const fresh=!!s.checked&&Math.abs(Date.now()/1000-s.checked)<750&&(!s.link||s.link==="verified");
+ const busy=!!(s.pending||s.stage), direct=!!(s.enabled||s.until||s.armed);
+ const conflict=nativeDraft!==null&&nativeDraft!==s.revision;
+ nativeReady=!!(!passive&&fresh&&!stale&&!gap&&!busy&&!direct&&!sending);
+ directReady=!!(!passive&&fresh&&!stale&&(!gap||hasRecovery)&&!busy&&!direct&&!sending);
+
+ if(passive)setPill("nativeStatus",T.permReadOnly,"info");
+ else if(s.alarm)setPill("nativeStatus",T.blocked,"bad");
+ else if(s.until&&(s.returning||!s.enabled))setPill("nativeStatus",T.returning,"warn");
+ else if(s.until&&s.confirmed)setPill("nativeStatus",s.desired?T.cmd+fmt(s.desired):T.pillPause,"good");
+ else if(s.until)setPill("nativeStatus",T.busCheck,"info");
+ else if(s.armed)setPill("nativeStatus",T.waitHist,"info");
+ else if(s.enabled)setPill("nativeStatus",T.active,"good");
+ else if(busy)setPill("nativeStatus",T.sendingReq,"info");
+ else setPill("nativeStatus",T.off,"");
+
+ const temps=s.temperatures?.length?s.temperatures.join(", ")+T.andPause:T.presetsUnconf;
+ $("physicalRange").textContent=T.presets+temps+(Number.isFinite(s.memory)?T.mem+s.memory+"%":"");
+ $("nativeActual").textContent=(fresh?T.hystLine(fmt(s.air),fmt(s.boiler),clock(s.checked))
+  :Number.isFinite(a.device_band)?T.hystLine(fmt(a.device_band),Number.isFinite(s.boiler)?fmt(s.boiler):"—","")
+  :T.hystUnknown);
+ if($("memWrap")){
+  if(Number.isFinite(s.memory)){
+   $("memWrap").hidden=false;
+   const pct=Math.max(0,Math.min(100,s.memory));
+   $("memText").textContent=pct+"%";
+   $("memFill").style.width=pct+"%";
+   $("memFill").className="memFill"+(pct>=90?" bad":pct>=85?" warn":"");
+  }else{
+   $("memWrap").hidden=true;
+  }
+ }
+
+ const parts=[];
+ if(s.sent){
+  parts.push(T.lastCmd(clock(s.sent),s.desired?fmt(s.desired)+"C":T.pause,s.confirmed?clock(s.confirmed):""));
+ }
+ if(s.reached)parts.push(T.reached(fmt(s.reached.target),clock(s.reached.at),fmt(s.reached.flow)));
+ if(s.alarm&&s.diagnostic)parts.push(T.diag+s.diagnostic);
+ $("nativeValues").textContent=parts.join(" · ");
+
+ if(nativeDraft===null){$("airNative").value=String(s.pending?.air??s.air);$("boilerNative").value=String(s.pending?.boiler??s.boiler)}
+ $("airNative").disabled=$("boilerNative").disabled=!nativeReady||conflict;
+ $("nativeReset").disabled=sending||nativeDraft===null;
+ $("nativeSave").disabled=!nativeReady||conflict||nativeDraft===null;
+ if(conflict)$("nativeNotice").textContent=T.draftConflict;
+
+ const action=direct||s.pending?"stop":s.alarm?"check":s.prepared?(gap&&!hasRecovery?"arm":"start"):"prepare";
+ const labels={
+  check:T.btnCheck, stop:s.pending?T.btnCancelReq:T.btnStop,
+  arm:T.btnArm, start:gap&&hasRecovery?T.btnStartRec:T.btnStart, prepare:T.btnPrepare
+ };
+ $("directBtn").textContent=labels[action];
+ $("directBtn").className=action==="stop"?"stop":"";
+ const canRun=!passive&&(action==="stop"||action==="check"
+  ||(action==="prepare"&&nativeReady&&nativeDraft===null)
+  ||(action==="start"&&directReady&&nativeDraft===null&&active)
+  ||(action==="arm"&&fresh&&s.link==="verified"&&!stale&&!busy&&!direct&&nativeDraft===null&&active));
+ $("directBtn").disabled=sending||!canRun;
+ $("directBtn").onclick=()=>nativeCommand(action);
+
+ $("nativeHelp").textContent=
+  isSim?"":passive&&!s.alarm?T.layerReadOnly:
+  s.alarm?T.helpAlarm:s.stage?T.helpStage:s.armed?T.helpArmed:direct?T.helpDirect:
+  !s.prepared?T.helpPrep:!active?T.helpMaster:gap&&hasRecovery?T.helpRec:T.helpReady;
+}
+
+function nativeEdit(){
+ nativeDraft=nativeState.revision;
+ $("nativeNotice").textContent=tr().draftUnsaved;
+ $("nativeReset").disabled=false;
+ $("nativeSave").disabled=!nativeReady;
+ $("directBtn").disabled=true;
+}
+$("airNative").onchange=$("boilerNative").onchange=nativeEdit;
+$("nativeReset").onclick=()=>{nativeDraft=null;$("nativeNotice").textContent="";refresh()};
+$("nativeSave").onclick=()=>nativeCommand("bands");
+
+async function nativeCommand(action){
+ if(sending||!nativeState)return;
+ if(action==="bands"&&(!nativeReady||nativeDraft!==nativeState.revision))return;
+ const T=tr(), native={revision:nativeState.revision,action};
+ if(action==="bands"){native.air=Number($("airNative").value);native.boiler=Number($("boilerNative").value)}
+ const warning={
+  arm:T.confirmArm, bands:T.confirmBands(fmt(native.air),fmt(native.boiler)),
+  prepare:T.confirmPrepare, start:T.confirmStart
+ };
+ if(warning[action]&&!confirm(warning[action]))return;
+ const noticeEl=$(action==="bands"?"nativeNotice":"directNotice")||$("nativeNotice");
+ sending=true;serial++;editButtons();
+ for(const k of ["directBtn","nativeSave","airNative","boilerNative","nativeReset"])$(k).disabled=true;
+ noticeEl.textContent=T.sending;
+ try{
+  const r=await fetch("api/automation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({native}),signal:AbortSignal.timeout(9000)});
+  const body=await r.json();
+  if(!r.ok){
+   noticeEl.textContent=({busy:T.errBusy,changed:T.errChanged,unavailable:T.errUnavail})[body.error]||T.errRejected;
+   return;
+  }
+  nativeDraft=null;noticeEl.textContent="";
+ }catch{noticeEl.textContent=T.errNoResp}
+ finally{sending=false;await refresh()}
+}
+
+function drawSettings(a,active,stale,passive=false){
+ const T=tr(), o=a.settings;
+ settingsOnline=!!o&&!passive;
+ if(!o){setPill("permissionState",passive?T.permReadOnly:T.permUnavail,passive?"info":"warn");editButtons();return}
+ if(draftChanged&&savedOptions&&savedOptions.revision!==o.revision){
+  editConflict=true;$("settingsMsg").textContent=T.permConflict;
+ }
+ savedOptions=o;
+ if(!draftChanged){
+  drawInputs(o);
+  if(pendingRevision!==null){
+   if(pendingRevision!==o.revision){pendingRevision=null;$("settingsMsg").textContent=T.permUpdated}
+   else if(a.settings_seen===o.revision&&a.healthy){pendingRevision=null;$("settingsMsg").textContent=T.permApplied}
+  }
+ }
+ if(passive){setPill("permissionState",T.permReadOnly,"info");editButtons();return}
+ const perms=o.heat?(o.pause?T.permBoth:T.permHeat):(o.pause?T.permPause:T.permNone);
+ const tone=stale?"warn":!active?"":(!o.heat&&!o.pause)?"info":"good";
+ setPill("permissionState",stale?T.permCheck:!active?T.permOff:a.settings_seen!==o.revision?T.permApplying:perms,tone);
+ editButtons();
+}
+
+for(const k of optionInputs)$(k).onchange=()=>{
+ pendingRevision=null;
+ if(k==="allowBoth")$("allowHeat").checked=$("allowPause").checked=$("allowBoth").checked;
+ if(!savedOptions||sending||editConflict)return;
+ draftChanged=true;bandHint();$("settingsMsg").textContent=tr().permUnsaved;editButtons();
+};
+$("cancelSettings").onclick=()=>{
+ if(!savedOptions||sending)return;
+ draftChanged=editConflict=false;drawInputs(savedOptions);$("settingsMsg").textContent="";editButtons();
+};
+$("saveSettings").onclick=async()=>{
+ if(!settingsOnline||!savedOptions||!draftChanged||sending||editConflict)return;
+ const T=tr();
+ const settings={revision:savedOptions.revision,band:Number($("bandChoice").value),heat:$("allowHeat").checked,pause:$("allowPause").checked};
+ sending=true;serial++;editButtons();$("settingsMsg").textContent=T.permSaving;
+ try{
+  const res=await fetch("api/automation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({settings}),signal:AbortSignal.timeout(9000)});
+  const body=await res.json();
+  if(!res.ok){
+   $("settingsMsg").textContent=({busy:T.errBusy,changed:T.errChanged,unavailable:T.errUnavail})[body.error]||T.errRejected;
+   return;
+  }
+  if(!body.settings||["band","heat","pause"].some(k=>settings[k]!==body.settings[k]))throw Error();
+  savedOptions=body.settings;pendingRevision=body.settings.revision;draftChanged=false;
+  $("settingsMsg").textContent=T.permSaved;
+ }catch{$("settingsMsg").textContent=T.permSaveFail}
+ finally{sending=false;await refresh()}
+};
+
+function drawBoiler(x,a,offline,live){
+ const T=tr(), sample=a.native?.boiler_sample;
+ const bus=x.boiler||(x.adapters?Object.values(x.adapters)[0]:null);
+ const verified=sample&&a.native?.last_received>=sample.at&&a.native.last_received-sample.at<180;
+ const recent=verified&&!offline&&Math.abs((a.heartbeat||Date.now()/1000)-sample.at)<180;
+ let flow=null,req=null,flame=null,ch=null,dhw=null,fault=null,at=null,archived=false;
+ if(verified){
+  ({flow,request:req,flame,ch,dhw,fault,at}=sample);
+  archived=!recent;
+ }else if(bus&&!x.stale&&!offline){
+  flow=bus.flow?.value??bus.flow; req=bus.requested?.value??bus.request;
+  const bflag=v=>v===true||v===1?true:v===false||v===0?false:null;
+  flame=bflag(bus.flame?.value??bus.flame);
+  ch=bflag(bus.ch?.value??bus.ch);
+  dhw=bflag(bus.dhw?.value??bus.dhw);
+  fault=bflag(bus.fault?.value??bus.fault);
+ }
+ const headTxt=at?((archived?T.otArch:"OpenTherm · ")+stampShort(at)):T.otTitle;
+ const dhwTxt=live&&Number.isFinite(live.dhw)?T.otDhw+fmt(live.dhw):"";
+ const flameTxt=flame===true?T.flameOn:flame===false?T.flameOff:"—";
+ const modeTxt=fault===true?T.modeFault:dhw===true?T.modeDhw:ch===true?T.modeHeat:ch===false?T.modeIdle:"—";
+ const modeCls=fault===true?"chip err":dhw===true?"chip info":ch===true?"chip fire":"chip";
+ $("otHead").textContent=headTxt;
+ $("otDhw").textContent=dhwTxt;
+ $("otFlow").textContent=fmt(flow);
+ $("otReq").textContent=fmt(req);
+ $("otFlame").textContent=flameTxt;
+ $("otFlame").className=flame===true?"fire":"";
+ $("otMode").textContent=modeTxt;
+ $("otMode").className=modeCls;
+ if($("boilerOtFlow"))$("boilerOtFlow").textContent=fmt(flow);
+ if($("boilerOtReq"))$("boilerOtReq").textContent=fmt(req);
+ if($("boilerOtFlame")){$("boilerOtFlame").textContent=flameTxt;$("boilerOtFlame").className=flame===true?"fire":""}
+ if($("boilerOtMode")){$("boilerOtMode").textContent=modeTxt;$("boilerOtMode").className=fault===true?"err":""}
+ if($("boilerOtDhw"))$("boilerOtDhw").textContent=dhwTxt||"—";
+ return {flow,req,flame,ch,dhw,fault,archived};
+}
+
+function drawModel(x,a,stale,ot,passive=false){
+ const T=tr(), h=x.thermal_history, rec=!x.stale?x.recovery:null, disp=stale?null:x.heat_shadow?.dispatch;
+ const s=a.native, d=s?.decision, temps=(s?.temperatures?.length?[...s.temperatures]:[36,40,44,48,50,56]).sort((u,v)=>u-v);
+ const pzaCap=Number.isFinite(x.heat_shadow?.pza)?Math.floor(x.heat_shadow.pza-0.1):null;
+ const resolveCap=sameSlot=>sameSlot&&Number.isFinite(d?.cap)?d.cap:(!s?.until&&ot.ch&&Number.isFinite(ot.req)?(pzaCap!==null?Math.min(ot.req,pzaCap+1):ot.req):pzaCap);
+ const pickStep=(v,capVal)=>{
+  if(!Number.isFinite(v))return null;
+  const usable=temps.filter(t=>!Number.isFinite(capVal)||t<=capVal);
+  if(!usable.length||(v<usable[0]&&usable[0]-v>6))return null;
+  return usable.reduce((p,q)=>Math.abs(q-v)<Math.abs(p-v)?q:p);
+ };
+ const goalHorizon=ts=>{
+  const sched=Array.isArray(x.schedule)&&x.schedule.length===24?x.schedule:Array(24).fill(24);
+  let lo=Infinity,hi=-Infinity;
+  for(let k=0;k<19;k++){
+   const hr=((Math.floor((ts+k*600)/3600+tzOffsetHours)%24)+24)%24;
+   const g=sched[hr];
+   if(Number.isFinite(g)){lo=Math.min(lo,g);hi=Math.max(hi,g);}
+  }
+  return Number.isFinite(lo)?[lo,hi]:[23,24];
+ };
+ const describe=q=>!q?T.noCalc:q.heat?T.heat+fmt(q.supply):T.pause;
+ const planNote=q=>!q?"":q.heat?T.planOn(q.minutes,fmt(q.peak)):q.minutes?T.planDelay(q.delay,q.minutes):T.planIdle;
+
+ if(h&&h.complete<h.required){
+  $("historyBox").hidden=false;
+  const pct=Math.max(1,Math.min(100,Math.round(100*h.complete/h.required)));
+  $("historyTitle").textContent=T.histTitle(h.complete,h.required,numStr(h.complete/6,1));
+  $("historyEta").textContent=T.histEta(stampShort(h.earliest));
+  $("historyFill").style.width=pct+"%";
+  $("historyText").textContent=rec?T.histRec(rec.gap_bins):T.histBuild;
+ }else{
+  $("historyBox").hidden=true;
+ }
+
+ if(disp){
+  setPill("modelBadge",T.badgeFull,"good");
+  const ml=disp.water_shadow, vote=disp.actor;
+  $("dispatch").textContent=describe(ml);
+  $("mlMeta").textContent=planNote(ml);
+  const validVote=vote?.version===2&&vote.at===disp.at&&vote.water_sent===false&&typeof vote.heat==="boolean";
+  const sameSlot=Boolean(d&&Number.isFinite(disp.at)&&d.at===disp.at);
+  const cap=resolveCap(sameSlot);
+  const preset=validVote&&vote.heat?pickStep(vote.supply,cap):null;
+  $("waterVote").textContent=validVote?(vote.heat?T.heat+fmt(vote.supply):T.pause):T.noFresh;
+  $("rlMeta").textContent=validVote?(vote.heat?T.rlStepNote(vote.version,preset!==null&&preset!==vote.supply?fmt(preset):""):T.rlPauseNote(vote.version)):"";
+  const agree=validVote&&ml&&ml.heat===vote.heat;
+  const [minG,maxG]=Number.isFinite(disp.at)?goalHorizon(disp.at):[23,24];
+  const fc1=x.transition_v1?.[1]?.profile;
+  let fullOutcome=T.waitRl;
+  if(validVote&&ml){
+   if(!vote.heat){
+    if(!passive&&a.settings&&a.settings.pause===false)fullOutcome=T.permVetoPause;
+    else if(Number.isFinite(fc1)&&fc1<minG-.6)fullOutcome=T.mlVetoCold;
+    else fullOutcome=ot.ch===false?T.rlPauseIdle:(agree?T.agreePause:T.rlPauseOk);
+   }else{
+    const step=pickStep(vote.supply,cap);
+    if(!passive&&a.settings&&a.settings.heat===false)fullOutcome=T.permVetoHeat;
+    else if((Number.isFinite(ml.peak)&&ml.peak>=62)||(Number.isFinite(fc1)&&fc1>maxG+.5))
+     fullOutcome=T.mlVetoHot;
+    else if(step===null)fullOutcome=T.noPresetPza;
+    else if(ot.ch===true&&Number.isFinite(ot.req)&&step<ot.req&&(ot.req<=vote.supply||Math.abs(ot.req-vote.supply)<=Math.abs(step-vote.supply)))
+     fullOutcome=T.pzaHigher(fmt(step));
+    else if(ot.ch===true&&Number.isFinite(ot.req)&&(Math.abs(ot.req-step)<=1||(ot.req<=step+1&&Number.isFinite(ot.flow)&&ot.flow>=step-2)))
+     fullOutcome=T.alreadyFlow(fmt(step),fmt(ot.flow));
+    else fullOutcome=agree?T.agreeStep(fmt(step)):T.rlStep(fmt(step));
+   }
+  }
+  $("decisionOutcome").textContent=fullOutcome;
+  const metaParts=[];
+  if(Number.isFinite(cap))metaParts.push(T.pzaCap+fmt(cap));
+  if(sameSlot&&d.reason)metaParts.push(trBackend(d.reason));
+  $("decisionMeta").textContent=metaParts.join(" · ");
+ }else if(rec){
+  setPill("modelBadge",T.badgeRec(h?h.complete+"/"+h.required:T.active),"info");
+  const mlUnanOn=rec.ml_on===rec.ml_n, mlUnanOff=rec.ml_on===0;
+  const rlUnanOn=rec.rl_on===rec.rl_n, rlUnanOff=rec.rl_on===0;
+  $("dispatch").textContent=mlUnanOn?T.heat+fmt(rec.ml_supply):mlUnanOff?T.pause:T.noUnan;
+  $("mlMeta").textContent=T.scenFor(rec.ml_on,rec.ml_n)+(rec.ml_range&&rec.ml_range[0]!==rec.ml_range[1]?T.spread(rec.ml_range[0],rec.ml_range[1]):"");
+  $("waterVote").textContent=rlUnanOn?T.heat+fmt(rec.choice??rec.rl_range?.[0]):rlUnanOff?T.pause:T.noUnan;
+  $("rlMeta").textContent=T.scenFor(rec.rl_on,rec.rl_n)+(rec.rl_range&&rec.rl_range[0]!==rec.rl_range[1]?T.spread(rec.rl_range[0],rec.rl_range[1]):"");
+
+  const sameSlot=Boolean(d&&Number.isFinite(rec.at)&&d.at===rec.at);
+  const cap=resolveCap(sameSlot);
+  let outcome=T.schedRunning;
+  if(!rec.known_lag)outcome=T.recWaitLag;
+  else if(rec.choice===0)outcome=!passive&&a.settings&&a.settings.pause===false?T.permVetoPause:(ot.ch===false?T.rlPauseIdle:T.rlPauseOk);
+  else if(Number.isFinite(rec.choice)){
+   const step=pickStep(rec.choice,cap);
+   if(!passive&&a.settings&&a.settings.heat===false)outcome=T.permVetoHeat;
+   else if(step===null)outcome=T.noPresetPza;
+   else if(ot.ch===true&&Number.isFinite(ot.req)&&step<ot.req&&(ot.req<=rec.choice||Math.abs(ot.req-rec.choice)<=Math.abs(step-rec.choice)))
+    outcome=T.recStep(fmt(step),fmt(ot.flow));
+   else if(ot.ch===true&&Number.isFinite(ot.req)&&(Math.abs(ot.req-step)<=1||(ot.req<=step+1&&Number.isFinite(ot.flow)&&ot.flow>=step-2)))
+    outcome=T.alreadyFlow(fmt(step),fmt(ot.flow));
+   else outcome=T.recStepOn(fmt(step));
+  }else if(rlUnanOn)outcome=(rec.rl_range&&rec.rl_range[1]-rec.rl_range[0]>6)?T.recSpread:T.mlVetoHot;
+  else if(!rlUnanOn&&!rlUnanOff)outcome=T.recSplit;
+
+  $("decisionOutcome").textContent=outcome;
+  const metaParts=[];
+  if(Number.isFinite(cap))metaParts.push(T.pzaCap+"~"+fmt(cap));
+  if(sameSlot&&d.reason)metaParts.push(clock(d.at)+": "+trBackend(d.reason));
+  else if(d?.at&&!sameSlot)metaParts.push(T.lastEval+clock(d.at));
+  $("decisionMeta").textContent=metaParts.join(" · ");
+ }else{
+  setPill("modelBadge",T.badgeWait,"warn");
+  $("dispatch").textContent=T.noCalc;$("mlMeta").textContent="";
+  $("waterVote").textContent=T.noCalc;$("rlMeta").textContent="";
+  $("decisionOutcome").textContent=T.schedRunning;
+  $("decisionMeta").textContent=d?.at?T.lastEval+clock(d.at)+(d.reason?" · "+trBackend(d.reason):""):"";
+ }
+
+ for(const hr of [1,3,6]){
+  const full=x.transition_v1?.[hr]?.profile??x.transition_v1?.[hr]?.hold;
+  const band=rec?.forecast?.[hr];
+  if(Number.isFinite(full)&&!x.stale){
+   $("fc"+hr).textContent=fmt(full);
+   $("fc"+hr+"b").textContent=T.fullModelTag;
+  }else if(Array.isArray(band)&&band.length===2&&band.every(Number.isFinite)){
+   const mid=(band[0]+band[1])/2;
+   $("fc"+hr).textContent=fmt(mid);
+   $("fc"+hr+"b").textContent=fmt2(band[0])+"–"+fmt2(band[1]);
+  }else{
+   $("fc"+hr).textContent="—";
+   $("fc"+hr+"b").textContent="";
+  }
+ }
+}
+
+function renderStatus(x){
+ const T=tr(), a=x.automation||{};
+ tzOffsetHours=parseTzOffset(x);
+ enabled=!!a.enabled;
+ if($("brandName"))$("brandName").textContent=x.site_name?`ML-CLIMATE · ${x.site_name}`:"ML-CLIMATE";
+
+ const s=a.native||{};
+ const offline=s.link==="offline";
+ const passive=!!(x.read_only||x.supervised===false||x.backend==="sim"||(x.supervised===undefined&&!x.automation));
+ const modelStale=!!(x.stale||!x.origin||(!passive&&(!a.healthy||s.alarm)));
+ const ctrlStale=!!(x.stale||!x.origin||!a.healthy||s.alarm||passive);
+ const gap=x.warning===GAP_WARNING_RU||x.warning===GAP_WARNING_EN;
+ const hasRecovery=!x.stale&&!!x.recovery;
+ const live=!!(a.healthy&&!s.until&&s.link==="verified"&&s.observed);
+ const sensorsMissing=offline||x.stale||!x.origin||x.warning==="Нет свежих данных по всем четырём каналам."||x.warning==="No fresh data across all four channels.";
+
+ const room=live?s.observed.room:(!sensorsMissing?x.values?.[0]:null);
+ const outside=live?s.observed.outside:(!sensorsMissing?x.values?.[1]:null);
+ const target=live?s.observed.target:(!sensorsMissing?x.values?.[2]:null);
+ const boilerRoom=live?s.observed.boiler_room:(!sensorsMissing?x.values?.[3]:null);
+ $("room").textContent=fmt(room);
+ $("outside").textContent=fmt(outside);
+ $("target").textContent=fmt(target);
+ $("boiler").textContent=fmt(boilerRoom);
+ $("goalBadge").textContent=Number.isFinite(target)?T.goalPrefix+fmt(target)+(target<=23?T.nightTag:T.dayTag):T.goalPrefix+"—";
+ if($("deltaBadge")){
+  if(Number.isFinite(room)&&Number.isFinite(target)){
+   const dv=room-target;
+   $("deltaBadge").textContent=Math.abs(dv)<0.05?T.onTarget:(dv>0?"+":"")+fmt(dv);
+  }else $("deltaBadge").textContent="—";
+ }
+ $("time").textContent=offline&&s.last_received?T.lastSeen+clock(s.last_received)
+  :live?T.sensorAt+clock(s.observed.room_at)
+  :x.origin?T.sliceAt+x.origin.slice(8,10)+"."+x.origin.slice(5,7)+" · "+x.origin.slice(11,16):T.noSlice;
+
+ const ot=drawBoiler(x,a,offline,live?s.observed:null);
+ const pzaVal=Number.isFinite(x.heat_shadow?.pza)?x.heat_shadow.pza:(Number.isFinite(s.decision?.cap)?s.decision.cap:null);
+ if($("pzaChip"))$("pzaChip").textContent=T.pzaShort(fmt(pzaVal));
+ if($("boilerPzaLine"))$("boilerPzaLine").textContent=T.boilerPzaInfo(fmt(boilerRoom),fmt(pzaVal));
+
+ if(offline)setPill("zontPill",T.ctrlOff,"bad");
+ else if(ot.fault)setPill("zontPill",T.ctrlFault,"bad");
+ else if(ot.dhw)setPill("zontPill",T.ctrlDhw,"info");
+ else if(ot.flame)setPill("zontPill",T.ctrlHeat(fmt(ot.flow)),"good");
+ else if(s.link==="unverified")setPill("zontPill",T.ctrlCheck,"warn");
+ else setPill("zontPill",T.ctrlOnline,"good");
+
+ const p=a.pilot, expired=!!(p&&Number.isFinite(p.end)&&Date.now()/1000>=p.end-720);
+ const active=!!(enabled&&(!p||(!expired&&!p.stop)));
+ const observing=!!(active&&a.settings&&!a.settings.heat&&!a.settings.pause);
+
+ let ownerHeadline, ctrlLayer, ctrlPill, ctrlTone;
+ if(x.backend==="sim"){
+  ownerHeadline=T.ownSim; ctrlLayer=T.layerSim; ctrlPill=T.pillSim; ctrlTone="info";
+ }else if(x.read_only){
+  ownerHeadline=T.ownReadOnly; ctrlLayer=T.layerReadOnly; ctrlPill=T.pillReadOnly; ctrlTone="info";
+ }else if(offline){
+  ownerHeadline=T.ownOff; ctrlLayer=T.layerOff; ctrlPill=T.pillOff; ctrlTone="bad";
+ }else if(s.alarm){
+  ownerHeadline=T.ownAlarm; ctrlLayer=T.layerAlarm; ctrlPill=T.pillAlarm; ctrlTone="bad";
+ }else if(s.until){
+  ownerHeadline=s.desired?T.ownHeat(fmt(s.desired)):T.ownPause;
+  ctrlLayer=T.layerLease(clock(s.until));
+  ctrlPill=s.desired?T.pillHeat(fmt(s.desired)):T.pillPause; ctrlTone="good";
+ }else if(s.enabled&&active){
+  ownerHeadline=T.ownDirect;
+  ctrlLayer=hasRecovery?T.layerRec:T.layerFull;
+  ctrlPill=hasRecovery?T.pillRec:T.pillFull; ctrlTone=hasRecovery?"info":"good";
+ }else if(s.armed&&active){
+  ownerHeadline=T.ownAlarm; ctrlLayer=T.layerArmed; ctrlPill=T.pillArmed; ctrlTone="info";
+ }else if(observing){
+  ownerHeadline=T.ownAlarm; ctrlLayer=T.layerObs; ctrlPill=T.pillObs; ctrlTone="info";
+ }else{
+  ownerHeadline=T.ownAlarm; ctrlLayer=T.layerOffManual; ctrlPill=T.pillSched; ctrlTone="";
+ }
+
+ $("mode").textContent=ownerHeadline;
+ $("ctrlLayer").textContent=ctrlLayer;
+ if($("ctrlOwnerMirror"))$("ctrlOwnerMirror").textContent=ownerHeadline;
+ if($("ctrlLayerMirror"))$("ctrlLayerMirror").textContent=ctrlLayer;
+ setPill("pill",ctrlPill,ctrlTone);
+ $("reason").textContent=x.backend==="sim"?T.layerSim:trBackend((s.alarm||s.enabled||s.until||s.armed||s.pending||s.stage)?(s.message||a.reason||"—"):(a.reason||s.message||"—"));
+ $("masterMeta").textContent=(enabled?T.masterOn:T.masterOff)+" · "+(p?.stop?T.masterStop(p.stop):expired?T.masterExp:p?.end?T.masterUntil(stampShort(p.end)):T.masterReady);
+
+ $("switch").textContent=enabled?T.btnDisable:T.btnEnable;
+ $("switch").className=enabled?"ghostStop":"secondary";
+ $("switch").disabled=sending||passive||(!enabled&&(ctrlStale||expired||!!p?.stop));
+
+ const alerts=[];
+ let alertBad=false;
+ if(offline){alerts.push(T.alertOff(s.last_received?clock(s.last_received):""));alertBad=true}
+ else if(s.alarm){alerts.push(T.alertAlarm);alertBad=true}
+ else if(!passive&&!a.healthy){alerts.push(T.alertUnhealthy);alertBad=true}
+ if(x.stale)alerts.push(T.alertStale);
+ else if(x.warning&&!gap){
+  if(live&&(x.warning==="Нет свежих данных по всем четырём каналам."||x.warning==="No fresh data across all four channels."))alerts.push(T.alertGapSensors);
+  else alerts.push(trBackend(x.warning));
+ }
+ $("problem").textContent=alerts.join(" ");
+ $("problem").className="alert"+(alertBad?" bad":"");
+
+ const originSec=typeof x.origin==="string"?Date.parse(x.origin)/1000:NaN;
+ drawSchedule(x.schedule,originSec);
+ drawSettings(a,active,ctrlStale,passive);
+ drawNative(a,active,ctrlStale,gap,hasRecovery,passive,x.backend==="sim");
+ drawModel(x,a,modelStale,ot,passive);
+
+ const heat=modelStale?null:x.heat_shadow, plan=heat?.scenario;
+ $("thermal").innerHTML=heat?.prediction?[1,3,6].map(hr=>`<div><small>${T.inH(hr)}</small><b>${fmt(heat.prediction[hr].hold)}</b><small>${T.flameMin(Math.round(heat.prediction[hr].flame_minutes))}</small></div>`).join(""):`<small>${T.wait216}</small>`;
+ $("water").textContent=heat?T.flowPza(fmt(heat.flow),fmt(heat.pza)):"";
+ $("scenario").textContent=plan?(plan.request_min?T.scenOn(plan.request_min,fmt(plan.supply_target),fmt(plan.simulated_1h)):T.scenOff(fmt(plan.simulated_1h))):"";
+
+ const im=heat?.inertia, sc=im?.plan;
+ $("adaptive").innerHTML=im?[1,3,6].map(hr=>`<div><small>${T.inH(hr)}</small><b>${fmt(im.hold[hr])}</b></div>`).join(""):`<small>${T.wait216}</small>`;
+ $("predictWater").textContent=!im?"":sc?.blocked?T.boilerOob:T.flow10(fmt(im.water_10min));
+ $("online").textContent=im?T.onlineUpd(im.updates,im.skipped):"";
+ $("newPlan").textContent=!sc?"":sc.blocked==="supply"?T.planHidden:sc.blocked?T.planNoData:T.planLine(sc.request_min,fmt(sc.supply_target),fmt(sc.simulated_1h));
+ const paired=im?.scores?.["1"];
+ $("actualScores").textContent=paired?.n?T.maeLine(paired.n,paired.mae[0].toFixed(3),paired.mae[2].toFixed(3)):"";
+}
+
+async function refresh(){
+ const seq=++serial;
+ try{
+  const r=await fetch("api/status",{cache:"no-store",signal:AbortSignal.timeout(9000)});
+  if(!r.ok)throw Error();
+  const x=await r.json();
+  if(seq!==serial)return;
+  latest=x;
+  renderStatus(x);
+ }catch{
+  if(seq!==serial)return;
+  const T=tr();
+  latest=null;
+  for(const id of ["room","outside","target","boiler","time","otFlow","otReq","otFlame","otMode","deltaBadge","schedNext","boilerOtFlow","boilerOtReq","boilerOtFlame","boilerOtMode"]){
+   const el=$(id);if(el)el.textContent="—";
+  }
+  $("goalBadge").textContent=T.goalPrefix+"—";
+  settingsOnline=false;editButtons();
+  nativeReady=directReady=false;
+  for(const k of ["directBtn","nativeSave","airNative","boilerNative","switch"])$(k).disabled=true;
+  setPill("zontPill",T.noConn,"bad");
+  setPill("pill",T.noData,"bad");
+  setPill("nativeStatus",T.noConn,"bad");
+  setPill("permissionState",T.noConn,"bad");
+  setPill("modelBadge",T.noConn,"bad");
+  $("problem").textContent=T.alertConn;
+  $("problem").className="alert bad";
+ }
+ if(latest?.origin&&points.length&&points.at(-1).t!==Date.parse(latest.origin)/1000)void plot();
+ else renderGraph();
+}
+
+$("switch").onclick=async()=>{
+ if(sending)return;
+ if(enabled&&!confirm(tr().confirmDisableAll))return;
+ sending=true;serial++;$("switch").disabled=true;editButtons();
+ try{
+  const r=await fetch("api/automation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:!enabled}),signal:AbortSignal.timeout(9000)});
+  if(!r.ok)throw Error();
+ }catch{alert(tr().confirmFail)}
+ finally{sending=false;await refresh()}
+};
+
+const horizons=[1,3,6],hour=3600,step=600;
+let horizon=1,modelId=0,latest=null,points=[],archive=null,loading=false,selected=null;
+const diff=v=>(v>0?"+":"")+fmt2(v);
+
+function predicted(x,h){
+ const a=x?.transition_v1?.[h],b=x?.heat_shadow;
+ return [a?.profile,a?.hold,b?.prediction?.[h]?.hold,b?.inertia?.hold?.[h]][modelId];
+}
+function compare(rows,issued,h,m){
+ return rows.map(r=>{
+  const past=issued?.get(r.t-h*hour);
+  const p=past?.forecast?.[h]?.[m];
+  return {...r,p,issued:past?.checked,err:Number.isFinite(p)&&Number.isFinite(r.room)?p-r.room:null};
+ });
+}
+function renderGraph(){
+ if(!points.length)return;
+ const T=tr(), end=points.at(-1).t, begin=end-24*hour;
+ const rows=compare(points,archive,horizon,modelId);
+ const valid=rows.filter(r=>r.err!==null);
+ const now=latest&&!latest.stale&&Date.parse(latest.origin)/1000===end?latest:null;
+ let future=horizons.map(h=>({t:end+h*hour,p:predicted(now,h)})).filter(r=>Number.isFinite(r.p));
+ let usingRecovery=false;
+ if(!future.length&&now?.recovery?.forecast){
+  future=horizons.map(h=>{
+   const band=now.recovery.forecast[h];
+   return Array.isArray(band)&&band.length===2&&band.every(Number.isFinite)
+    ?{t:end+h*hour,p:(band[0]+band[1])/2,lo:band[0],hi:band[1]}:null;
+  }).filter(Boolean);
+  usingRecovery=future.length>0;
+ }
+ const vals=rows.flatMap(r=>[r.room,r.set,r.p]).concat(future.flatMap(r=>[r.p,r.lo,r.hi])).filter(Number.isFinite);
+ if(!vals.length){$("graph").innerHTML=T.chartNoData;return}
+ const lo=Math.floor((Math.min(...vals)-.15)*2)/2,hi=Math.ceil((Math.max(...vals)+.15)*2)/2;
+ const graph=$("graph"),width=Math.max(290,graph.clientWidth||880),mobile=width<540;
+ const left=43,right=width-20,top=29,bottom=222,span=right-left;
+ const X=t=>left+span*(t-begin)/(30*hour),Y=v=>top+(bottom-top)*(hi-v)/(hi-lo);
+ const blue="#455cc2",green="#096e5c";
+ const label=(x,y,s,anchor="middle",color="#52695f")=>`<text x="${x}" y="${y}" text-anchor="${anchor}" fill="${color}">${s}</text>`;
+ const dot=(t,v,col,rad=4)=>`<circle cx="${X(t)}" cy="${Y(v)}" r="${rad}" fill="${col}" stroke="white" stroke-width="1.5"/>`;
+ let svg=`<rect x="${X(end)}" y="${top}" width="${right-X(end)}" height="${bottom-top}" fill="#eff3ff"/>`;
+ const tick=hi-lo>6?2:hi-lo>3?1:.5;
+ for(let j=Math.ceil(lo/tick)*tick;j<=hi;j+=tick){
+  svg+=`<path stroke="#e1e9e6" d="M${left} ${Y(j)}H${right}"/>`+label(left-8,Y(j)+4,(lang==="ru"?String(j).replace(".",","):String(j))+"°","end");
+ }
+ for(let i=-24;i<=6;i+=mobile?6:3){
+  const t=end+i*hour;
+  svg+=label(X(t),244,clock(t),"middle",i>0?blue:"#52695f");
+ }
+ svg+=`<path stroke="#8795b1" stroke-dasharray="3 4" d="M${X(end)} ${top-7}V${bottom}"/>`;
+ svg+=label(X(end),14,T.lastMeas,mobile?"end":"middle","#344c46");
+ function line(data,key,color,dashed=false){
+  let path="",prev;
+  for(const r of data){
+   if(!Number.isFinite(r[key])){prev=null;continue}
+   const x=X(r.t),y=Y(r[key]);
+   if(!prev||r.t-prev>step)path+="M"+x+" "+y+"l0 0";
+   else path+=key==="set"?"H"+x+"V"+y:"L"+x+" "+y;
+   prev=r.t;
+  }
+  return `<path d="${path}" fill="none" stroke="${color}" stroke-width="${key==="set"?1.9:2.6}" stroke-linecap="round" stroke-linejoin="round" ${dashed?'stroke-dasharray="5 5"':''}/>`;
+ }
+ svg+=line(rows,"set","#cf7926")+line(rows,"room",green)+line(rows,"p",blue,true);
+ const last=rows.at(-1);
+ if(future.length){
+  if(usingRecovery&&Number.isFinite(last.room)){
+   const upper=[{t:end,v:last.room},...future.map(r=>({t:r.t,v:r.hi}))];
+   const lower=[...future.map(r=>({t:r.t,v:r.lo})).reverse(),{t:end,v:last.room}];
+   svg+=`<polygon points="${upper.concat(lower).map(r=>X(r.t)+","+Y(r.v)).join(" ")}" fill="#455cc224"/>`;
+  }
+  const trace=Number.isFinite(last.room)?[{t:end,p:last.room},...future]:future;
+  svg+=`<polyline points="${trace.map(r=>X(r.t)+","+Y(r.p)).join(" ")}" stroke="${blue}" stroke-width="2.5" fill="none"/>`;
+  for(const r of future)svg+=dot(r.t,r.p,blue);
+ }
+ if(Number.isFinite(last.room))svg+=dot(end,last.room,green);
+ graph.innerHTML=`<svg viewBox="0 0 ${width} 257" font-size="${mobile?11:12}" role="img" aria-label="${T.chartTitle}">${svg}<g id="cursor"></g></svg>`;
+ const rooms=rows.map(r=>r.room).filter(Number.isFinite);
+ $("summary").textContent=rooms.length?T.sumRange(fmt(Math.min(...rooms)),fmt(Math.max(...rooms))):T.chartNoData;
+ $("mae").textContent=valid.length?T.maeText(fmt2(valid.reduce((s,r)=>s+Math.abs(r.err),0)/valid.length),valid.length)
+  :archive?T.maeNone:T.maeUnavail;
+ $("caveat").textContent=(usingRecovery?T.cavRec:(modelId===0?T.cavSched:T.cavHold))
+  +tzName(tzOffsetHours)+". "
+  +(future.length?T.cavRight+future.map(r=>clock(r.t)+" — "+(Number.isFinite(r.lo)?fmt2(r.lo)+"…"+fmt2(r.hi):fmt(r.p))).join(", ")+".":T.cavNoFresh);
+ const all=rows.concat(future);
+ function show(r){
+  const historic=r.t<=end;
+  let text=clock(r.t);
+  let marks=`<path stroke="#9baeba" d="M${X(r.t)} ${top}V${bottom}"/>`;
+  if(historic){
+   text+=" · "+T.rdFact+fmt2(r.room);
+   if(Number.isFinite(r.room))marks+=dot(r.t,r.room,green);
+  }
+  if(Number.isFinite(r.p)){
+   marks+=dot(r.t,r.p,blue);
+   text+=Number.isFinite(r.lo)?" · "+T.rdBand+fmt2(r.lo)+"…"+fmt2(r.hi):" · "+T.rdFrom(clock(historic?r.issued:end))+fmt2(r.p);
+   if(historic&&r.err!==null)text+=" · "+T.rdErr+diff(r.err);
+  }else text+=" · "+T.rdNoFc(horizon);
+  if(historic)text+=" · "+T.rdSet+fmt(r.set);
+  $("readout").textContent=text;
+  const cursor=$("cursor");if(cursor)cursor.innerHTML=marks;
+ }
+ const pick=t=>all.reduce((a,b)=>Math.abs(b.t-t)<Math.abs(a.t-t)?b:a);
+ const initial=valid.at(-1)||last;
+ if(selected!==null&&selected<begin)selected=null;
+ show(selected===null?initial:pick(selected));
+ graph.onpointermove=graph.onpointerdown=e=>{
+  const t=begin+(e.clientX-graph.getBoundingClientRect().left-left)/span*30*hour;
+  const r=pick(t);selected=r.t;show(r);
+ };
+ graph.onpointerleave=e=>{if(e.pointerType==="mouse"){selected=null;show(initial)}};
+ graph.onkeydown=e=>{
+  if(!["ArrowLeft","ArrowRight"].includes(e.key))return;
+  e.preventDefault();
+  const i=all.indexOf(selected===null?initial:pick(selected));
+  const r=all[Math.min(all.length-1,Math.max(0,i+(e.key==="ArrowLeft"?-1:1)))];
+  selected=r.t;show(r);
+ };
+}
+for(const h of horizons)$("h"+h).onclick=()=>{
+ horizon=h;selected=null;
+ for(const k of horizons)$("h"+k).setAttribute("aria-pressed",String(k===h));
+ renderGraph();
+};
+$("model").onchange=()=>{modelId=Number($("model").value);selected=null;renderGraph()};
+if(typeof ResizeObserver!=="undefined")new ResizeObserver(()=>renderGraph()).observe($("graph"));
+
+async function plot(){
+ if(loading)return;
+ loading=true;
+ try{
+  const options={cache:"no-store",signal:AbortSignal.timeout(9000)};
+  const [r,history]=await Promise.all([fetch("10min.csv",options),fetch("api/accuracy?series=1",options)
+   .then(resp=>resp.ok?resp.json():null).catch(()=>null)]);
+  if(!r.ok)throw Error();
+  const number=s=>s?.trim()&&Number.isFinite(+s)?+s:null;
+  const data=(await r.text()).trim().split(/\r?\n/).slice(1).map(line=>{
+   const [stamp,room,,target]=line.split(",");
+   return {t:Date.parse(stamp)/1000,room:number(room),set:number(target)};
+  }).filter(r=>Number.isFinite(r.t));
+  if(!data.length)throw Error();
+  points=data.filter(r=>r.t>=data.at(-1).t-24*hour);
+  archive=Array.isArray(history?.series)?new Map(history.series.map(r=>[r.t,r])):null;
+  renderGraph();
+ }catch{
+  points=[];archive=null;
+  for(const id of ["graph","readout","mae","caveat"])$(id).textContent="";
+  $("summary").textContent=tr().archUnavail;
+ }finally{loading=false}
+}
+wireTooltips();
+applyStaticI18n();
+setTab(activeTab,false);
+refresh();plot();setInterval(()=>{if(!sending)refresh()},30000);setInterval(plot,300000);
+</script></html>

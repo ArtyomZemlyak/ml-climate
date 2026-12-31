@@ -1,0 +1,15 @@
+[package]
+name = "ml-climate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone predictive thermal ML/RL heating controller daemon, simulator, and portal server"
+
+[dependencies]
+backend-sim.workspace = true
+backend-zont.workspace = true
+climate-core.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true

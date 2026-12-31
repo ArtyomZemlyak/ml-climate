@@ -1,0 +1,28 @@
+[Unit]
+Description=ml-climate Independent Backup Lease Restore Watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ml-climate
+Group=ml-climate
+WorkingDirectory=/opt/ml-climate
+
+LoadCredential=client:/etc/ml-climate/client
+LoadCredential=token:/etc/ml-climate/token
+
+# Runs only when an active lease is overdue or stranded; acquires the same OS
+# flock as ml-climate.service so it never races the live regulator.
+ExecStart=/usr/local/bin/ml-climate restore-only \
+  --config /etc/ml-climate/config.json \
+  --state /var/lib/ml-climate
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# For an existing-state cutover, update both --state above and ReadWritePaths below.
+ReadWritePaths=/var/lib/ml-climate
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=128M

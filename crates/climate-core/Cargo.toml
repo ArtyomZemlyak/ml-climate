@@ -1,0 +1,15 @@
+[package]
+name = "climate-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Controller-agnostic thermal physics, ML safety envelope, RL v2 policy, weather, and telemetry core"
+
+[dependencies]
+chrono.workspace = true
+flate2.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

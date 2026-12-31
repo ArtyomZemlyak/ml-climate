@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Field Guide: 12 Production Heating &amp; ZONT Lessons — ml-climate</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="index.html">ml-climate</a>
+  <nav aria-label="Primary documentation">
+    <a href="index.html">Overview</a>
+    <a href="tutorials.html">Tutorials</a>
+    <a href="how-to.html">How-To Guides</a>
+    <a href="explanation.html">Explanation</a>
+    <a href="reference.html">Reference</a>
+    <a class="active" href="troubleshooting.html">Field Guide</a>
+  </nav>
+</header>
+
+<div class="shell">
+<aside class="sidebar" aria-label="Field guide index">
+  <h2>12 Production Lessons</h2>
+  <ul>
+    <li><a href="#l1">1. Flash memory ceiling (89–90%)</a></li>
+    <li><a href="#l2">2. Scoped activation trap</a></li>
+    <li><a href="#l3">3. Minute-9 time_left == 0 alarm</a></li>
+    <li><a href="#l4">4. Synthetic 22 °C contamination</a></li>
+    <li><a href="#l5">5. Cloud echo before hardware sync</a></li>
+    <li><a href="#l6">6. Stale idle setpoint vs. PZA</a></li>
+    <li><a href="#l7">7. 10-min lease chaining &amp; lag</a></li>
+    <li><a href="#l8">8. Absorbing preset deadlock</a></li>
+    <li><a href="#l9">9. Downward modulation &amp; cooldown</a></li>
+    <li><a href="#l10">10. Residual pipe water blocking</a></li>
+    <li><a href="#l11">11. DHW, radio lag &amp; sync stamps</a></li>
+    <li><a href="#l12">12. Locks, Keep-Alive &amp; shadow mode</a></li>
+  </ul>
+</aside>
+
+<main class="content">
+  <span class="eyebrow">Field Guide · Real-World Production Lessons</span>
+  <h1>12 Real-World Heating &amp; ZONT Controller Problems (and Exact Solutions)</h1>
+  <p class="lead">
+    Every safeguard in <code>ml-climate</code> exists because a real boiler, radio sensor, or controller firmware quirk
+    triggered a failure in live winter operation. Whether you are a homeowner troubleshooting your heating or an
+    engineer building a new controller adapter, this guide documents the 12 hardest edge cases we hit—and the exact
+    fixes built into the codebase.
+  </p>
+
+  <div class="callout note">
+    <strong class="label">Acronyms used on this page</strong>
+    <strong>PZA</strong> = weather-compensated supply curve ·
+    <strong>OpenTherm</strong> = two-way digital boiler bus ·
+    <strong>DHW</strong> = domestic hot water (taps/showers) ·
+    <strong>RL</strong> = reinforcement learning policy ·
+    <strong>ML</strong> = thermal physics safety model.
+    All hardware IDs shown below (<code>20001</code>, <code>20100</code>, <code>4001</code>, <code>8010</code>) are
+    generic placeholders matching <code>config.example.json</code>.
+  </div>
+
+  <!-- Lesson 1 -->
+  <article class="lesson" id="l1">
+    <h3><span class="num">01</span> Controller flash memory ceiling (89–90% limit &amp; 13-mode cap)</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>Creating extra heating modes on a ZONT SMART 2.0 PRO silently fails to sync to hardware—or worse, pushes configuration memory past 90%, risking rejected saves or partial flash corruption.</dd>
+      <dt>Root Cause</dt>
+      <dd>SMART 2.0 PRO boards have a small fixed configuration flash budget. Adding a virtual water circuit plus 7 new timed presets (pause + 6 supply temperatures) on top of existing user modes pushes verified installations to 89% memory usage and 13 total modes.</dd>
+      <dt>Exact Fix</dt>
+      <dd><code>backend-zont</code> enforces hard ceilings from <code>config.json</code> (<code>max_modes: 13</code>, <code>prepare_memory_limit_pct: 85</code> before creating new objects, <code>memory_limit_pct: 90</code> during normal operation) and reuses existing ML mode slots in place instead of appending duplicates. Before running <code>prepare</code>, always back up your controller config and check current flash usage.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 2 -->
+  <article class="lesson" id="l2">
+    <h3><span class="num">02</span> Scoped activation trap (<code>circuit_id</code> makes timed modes permanent)</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>You activate a 10-minute timed mode with <code>duration: 10</code> (minutes, i.e. 600 s), expecting it to expire automatically—but after 10 minutes the boiler stays stuck in the ML mode indefinitely.</dd>
+      <dt>Root Cause</dt>
+      <dd>On SMART 2.0 PRO firmware, passing a per-circuit <code>circuit_id</code> inside the mode-activation API payload turns a timed mode into a permanent circuit assignment, ignoring <code>duration</code>.</dd>
+      <dt>Exact Fix</dt>
+      <dd><code>ml-climate</code> always triggers timed modes globally with <code>duration</code> and <strong>never</strong> passes <code>circuit_id</code> during timed activation. Every ML preset pairs both the main air circuit and the virtual ML water circuit inside the mode definition itself, and the supervisor verifies that the firmware returns an active countdown timer after activation.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 3 -->
+  <article class="lesson" id="l3">
+    <h3><span class="num">03</span> Minute-9 integer <code>time_left == 0</code> alarm &amp; staggered dual-circuit expiry</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>During the final 60 seconds of a healthy 10-minute lease, the supervisor suddenly triggers a safety alarm claiming the timer disappeared early—or during a pause lease, one circuit returns to the schedule seconds before the second circuit finishes expiring.</dd>
+      <dt>Root Cause</dt>
+      <dd>ZONT reports <code>time_left</code> as truncated integer minutes. From 00:59 down to 00:00 remaining, the API returns <code>0</code> even though the timed mode is still active. Furthermore, when a paired mode spans two circuits (room air + virtual ML water), firmware can transition one circuit back to the native schedule a few seconds ahead of the other.</dd>
+      <dt>Exact Fix</dt>
+      <dd><code>native.rs</code> applies a <code>finish_grace_secs</code> window (default <code>75 s</code>) around the lease expiry timestamp so <code>time_left == 0</code> during the final minute is recognized as normal countdown completion. During a pause lease, both staggered circuit states (air returned first vs. water cleared first) are handled cleanly instead of raising a false manual-override alarm.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 4 -->
+  <article class="lesson" id="l4">
+    <h3><span class="num">04</span> Paired-mode <code>22 °C</code> synthetic target contaminating history &amp; forecasts</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>After a few ML supply pulses, the 1h/3h/6h room forecast drops artificially, gap recovery locks out, and historical CSV charts show fake 22.0 °C setpoint dips even though your schedule was 24.0 °C.</dd>
+      <dt>Root Cause</dt>
+      <dd>To keep the air thermostat from fighting a direct water preset during a 10-minute ML pulse, each paired mode parks the room air circuit at a low target (<code>paired_air_park_temp_c: 22.0</code>). That synthetic <code>22.0 °C</code> is logged in the controller's telemetry history for the air circuit.</dd>
+      <dt>Exact Fix</dt>
+      <dd><code>telemetry.rs</code> and <code>heat.rs</code> perform read-only <strong><code>mode_id</code>-scoped masking</strong>: wherever the historical target equals <code>22.0 °C</code> <em>and</em> the aligned <code>mode_id</code> belongs to the managed ML preset table, the telemetry reader substitutes your scheduled target for that hour. A genuine manual <code>22.0 °C</code> set by the homeowner (under the normal or manual mode ID) is never masked.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 5 -->
+  <article class="lesson" id="l5">
+    <h3><span class="num">05</span> Cloud echo before hardware sync failure</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>A restore API call returns HTTP 200 and the cloud immediately shows "Schedule active"—yet the physical boiler in the basement never received the command because the controller's GSM/Wi-Fi link lagged.</dd>
+      <dt>Root Cause</dt>
+      <dd>The cloud API echoes desired server state before the physical device executes <code>Sync_z3k_config</code>. Treating an HTTP 200 response as hardware confirmation masks failed returns, whereas failing immediately on the first 24-second timeout triggers false alarms during brief radio delays.</dd>
+      <dt>Exact Fix</dt>
+      <dd>Every schedule restore uses a <strong>two-tier return confirmation window</strong>: each supervisor tick polls hardware telemetry for up to <code>return_wait_secs</code> (<code>24 s</code>, staying well below systemd's timeout) and verifies actual circuit state and target temperature (accepting either the slot-start or live hour boundary target across hour transitions). If confirmation is still pending, it retries across ticks up to <code>return_deadline_secs</code> (<code>90 s</code>) before locking the alarm state.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 6 -->
+  <article class="lesson" id="l6">
+    <h3><span class="num">06</span> Boiler <code>work_mode = "unknown"</code> &amp; stale idle <code>setpoint_temp</code> vs. live PZA</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>When the boiler is idle between cycles, the API reports <code>work_mode: "unknown"</code> or leaves <code>setpoint_temp</code> stuck at an old value (for example, 10 °C or 30 °C), causing the supervisor to think no preset fits below the weather curve.</dd>
+      <dt>Root Cause</dt>
+      <dd>An idle boiler circuit often stops refreshing its OpenTherm target water temperature until central heating demand turns on again. Reading a stale idle <code>setpoint_temp</code> as the PZA ceiling underestimates what the boiler will actually allow once started.</dd>
+      <dt>Exact Fix</dt>
+      <dd><code>boiler_cap()</code> computes the live ceiling directly from your configured <code>pza_curve</code> evaluated at the measured outdoor temperature whenever the boiler is idle, and clamps against the live OpenTherm bus setpoint only when central heating is confirmed active. Non-finite or out-of-range bus numbers fail closed immediately.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 7 -->
+  <article class="lesson" id="l7">
+    <h3><span class="num">07</span> Consecutive 10-minute lease chaining &amp; 60-second <code>load_data</code> lag</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>During a cold night when the room needs two back-to-back 10-minute heating pulses, the second pulse gets skipped for 10 minutes with a "stale demand" or "bus mismatch" hold.</dd>
+      <dt>Root Cause</dt>
+      <dd>Historical telemetry polls (<code>load_data</code>) lag live device state by up to 60 seconds. Immediately after lease #1 expires and restores the schedule, the delayed history endpoint still reports the old circuit demand and bus water setpoint from seconds earlier while lease #1 was active.</dd>
+      <dt>Exact Fix</dt>
+      <dd><code>native.rs</code> tracks <code>restored_at</code>, <code>demand_at</code>, and <code>bus_at</code> timestamps across the handover. When lease #1 finishes cleanly in under 15 seconds on a natural expiry, the supervisor chains lease #2 on the <strong>same tick</strong> without waiting an extra 60 seconds, while validating live <code>air_io</code> mode and status so genuine manual changes are still detected immediately.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 8 -->
+  <article class="lesson" id="l8">
+    <h3><span class="num">08</span> Absorbing preset quantization deadlock (<code>50 + 4 = 54 → floor 50</code>)</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>In severe frost, the boiler stays trapped at the 50 °C preset forever even though the RL policy keeps asking for hotter water up to the 56 °C preset.</dd>
+      <dt>Root Cause</dt>
+      <dd>RL v2 limits supply changes while already heating to ±4 °C per 10-minute step for smooth modulation. When the current preset is 50 °C and the next preset is 56 °C (a 6 °C gap), RL asks for <code>50 + 4 = 54 °C</code>. A naive "floor to preset ≤ target" quantizer maps <code>54 °C → 50 °C</code> every single cycle, creating an absorbing fixed point that can never climb to 56 °C.</dd>
+      <dt>Exact Fix</dt>
+      <dd>Both the offline trainer (<code>pza_preset_cap()</code> in <code>tools/train_policy.py</code>) and live Rust/Web actuator select the <strong>nearest available preset ≤ PZA ceiling</strong> (breaking exact ties downward). Now <code>54 °C</code> maps cleanly to <code>56 °C</code> (distance 2 °C vs. 4 °C) whenever the PZA ceiling allows ≥ 56 °C.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 9 -->
+  <article class="lesson" id="l9">
+    <h3><span class="num">09</span> Non-preset downward modulation &amp; standby overtemp cooldown bounce</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>Two separate glitches when stepping water temperature down: (a) when the boiler runs at 52 °C under PZA and RL asks for 42 °C, the controller refuses to send the 40 °C preset thinking "52 °C is already hotter"; (b) after a heating cycle ends, residual 58 °C water triggers an early overtemp alarm when a 48 °C pulse starts.</dd>
+      <dt>Root Cause</dt>
+      <dd>An overly broad "skip if boiler setpoint ≥ preset" rule blocked intentional downward modulation to cooler presets. Separately, comparing instantaneous pipe flow against <code>desired + 6 °C</code> even while the burner was off/standing by caused false overtemp cancellations during normal post-cycle pipe cooldown.</dd>
+      <dt>Exact Fix</dt>
+      <dd>Downward modulation to a cooler preset is skipped only when the live boiler target is already closer to RL's continuous request than the preset is (for example, boiler at 52 °C when RL asks for 53 °C and the nearest preset is 50 °C). Early overtemp release fires only if flow hits the absolute hard ceiling (<code>overtemp_cap_c: 63 °C</code>) <em>or</em> central heating and the ML water circuit are both confirmed active with flow ≥ <code>desired + 6 °C</code>.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 10 -->
+  <article class="lesson" id="l10">
+    <h3><span class="num">10</span> Warm residual pipe water (<code>ch == false</code>) blocking starts &amp; premature cancellation</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>A new 40 °C heating pulse gets skipped because the water temperature sensor still reads 42 °C from 15 minutes ago—even though the circulation pump and burner are completely off.</dd>
+      <dt>Root Cause</dt>
+      <dd>Standing water inside the boiler heat exchanger stays warm long after central heating shuts off. Checking <code>flow &gt;= preset - 2</code> without checking whether central heating (<code>ch</code>) is actually active fools the supervisor into thinking the house is already receiving 42 °C circulation.</dd>
+      <dt>Exact Fix</dt>
+      <dd>The "sufficient flow already running" skip requires <code>ch == true</code> (confirmed active central heating circulation) alongside a matching live setpoint. Similarly, active pulses are given time to establish circulation instead of cancelling prematurely on transient flow readings in the first 3 minutes.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 11 -->
+  <article class="lesson" id="l11">
+    <h3><span class="num">11</span> DHW priority preemption, 9.25-min radio sensor lag &amp; counter timestamps</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>Taking a hot shower spikes supply temperature past 60 °C and triggers false heating faults, or a fresh room reading arrives slightly after a 10-minute observer snapshot and causes a fail-closed drift alarm.</dd>
+      <dt>Root Cause</dt>
+      <dd>On combi/indirect boilers, DHW (domestic hot water) always takes priority over radiators and temporarily drives flow to 60–70 °C. Meanwhile, battery-powered wireless room sensors transmit on ~9.25-minute intervals, so the live device readback can legitimately jump by 0.4 °C ahead of the last 10-minute observer frame.</dd>
+      <dt>Exact Fix</dt>
+      <dd>Active DHW raises <code>ClimateError::HotWaterDemand</code>, immediately restoring the native schedule and pausing ML telemetry updates across the DHW window (and escalating to alarm only if restoration fails past the 90-second deadline). Validated live-vs-observer sensor drift within <code>[10, 45] °C</code> holds cleanly for one slot without latching an alarm, while corrupted <code>NaN</code>, <code>null</code>, or out-of-range readings still fail closed.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 12 -->
+  <article class="lesson" id="l12">
+    <h3><span class="num">12</span> Concurrency (<code>controller.lock</code>), HTTP/1.1 Keep-Alive starvation &amp; <code>--read-only</code></h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>(a) The 2-minute backup restore timer races with the main supervisor tick, corrupting <code>native.json</code>; (b) 4 open browser tabs hold persistent HTTP/1.1 Keep-Alive connections open and freeze the web dashboard; (c) testing a new binary accidentally sends a live API write.</dd>
+      <dt>Root Cause</dt>
+      <dd>An in-process mutex does not synchronize two separate OS processes (<code>daemon</code> vs. <code>restore-only</code>). Small thread-pool HTTP servers without strict deadlines and <code>Connection: close</code> starve when idle browsers park open TCP sockets. Testing against production credentials without a transport-layer barrier risks unintended hardware writes.</dd>
+      <dt>Exact Fix</dt>
+      <dd><code>ControllerLock</code> pairs an in-process <code>Mutex</code> with an OS file lock (<code>std::fs::File::lock</code> on <code>controller.lock</code>, zero <code>unsafe</code>) and atomic temp-file + parent-directory <code>fsync</code> writes. The pure-stdlib HTTP/1.1 server uses 16 workers, a bounded 32-slot queue, an 8-second wall-clock deadline, and mandatory <code>Connection: close</code>. Passing <code>--read-only</code> swaps in <code>ReadOnlyTransport</code>, which rejects every non-read endpoint at the transport layer and skips all state-file mutations.</dd>
+    </dl>
+  </article>
+</main>
+</div>
+
+<footer class="siteFooter">
+  <span>ml-climate · Production Field Guide</span>
+  <span><a href="how-to.html">← How-To Guides</a> · <a href="reference.html">Reference →</a></span>
+</footer>
+</body>
+</html>

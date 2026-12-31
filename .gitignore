@@ -1,0 +1,49 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Local site configuration, credentials, and runtime state
+config.json
+.env
+.env.*
+*.pem
+*.key
+/private/
+/state/
+/sim-state/
+/models/
+!config.example.json
+
+# Telemetry archives and local databases
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.npz
+*.npy
+*.jsonl
+10min.csv
+history-10min.csv
+native.json
+supervisor.json
+automation.json
+control-options.json
+schedule.json
+thermal-learning-*.json
+controller.lock
+
+# Python & Node tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+node_modules/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

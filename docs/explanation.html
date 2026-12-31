@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Explanation — ml-climate Documentation</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="index.html">ml-climate</a>
+  <nav aria-label="Primary documentation">
+    <a href="index.html">Overview</a>
+    <a href="tutorials.html">Tutorials</a>
+    <a href="how-to.html">How-To Guides</a>
+    <a class="active" href="explanation.html">Explanation</a>
+    <a href="reference.html">Reference</a>
+    <a href="troubleshooting.html">Field Guide</a>
+  </nav>
+</header>
+
+<div class="shell">
+<aside class="sidebar" aria-label="On this page">
+  <h2>Explanation</h2>
+  <ul>
+    <li><a class="current" href="#thermal-inertia">1. Why ±0.1 °C thermostats swing ±0.6 °C</a></li>
+    <li><a href="#rl-vs-mpc">2. RL v2 + ML safety vs. rigid MPC</a></li>
+    <li><a href="#decision-funnel">Safety-first decision funnel</a></li>
+    <li><a href="#gap-recovery">16-corner gap recovery</a></li>
+    <li><a href="#hardware-lease">3. Why a 10-minute lease fails safe</a></li>
+    <li><a href="#lease-lifecycle">Lease state machine</a></li>
+    <li><a href="#rust-python">4. Why Rust online + Python offline</a></li>
+    <li><a href="#crate-architecture">4-crate modular architecture</a></li>
+  </ul>
+</aside>
+
+<main class="content">
+  <span class="eyebrow">Explanation · Understanding-oriented</span>
+  <h1>Physics, Control Design, and Safety Architecture</h1>
+  <p class="lead">
+    Hydronic heating looks deceptively simple until you measure it at 10-minute resolution. This page explains the
+    thermal physics behind room temperature swings and the engineering choices inside <code>ml-climate</code>.
+  </p>
+
+  <h2 id="thermal-inertia">1. Why an ordinary ±0.1 °C thermostat still swings ±0.6 °C</h2>
+  <p>
+    Homeowners often tighten their thermostat's deadband (hysteresis) from ±0.5 °C down to ±0.1 °C expecting a flat
+    room temperature line. In a water-heated (hydronic) house with panel radiators, heated floors, and masonry walls,
+    tightening the deadband rarely removes overshoot and often doubles boiler wear.
+  </p>
+  <p>Three physical constraints cause the oscillation:</p>
+  <ul>
+    <li>
+      <strong>45 to 80 minutes of thermal transport lag.</strong> When the boiler ignites, heat must warm the primary
+      loop water, travel through manifolds and radiators, convect into room air, and finally warm the wall-mounted
+      sensor. By the time the sensor sees +0.1 °C of rise, the radiators and surrounding plaster have already absorbed
+      far more energy.
+    </li>
+    <li>
+      <strong>+0.30 °C of post-shutoff coasting over 75 minutes.</strong> In measured winter logs, shutting off the
+      boiler the instant room air crosses 24.1 °C still leaves 45–55 °C water sitting in the radiators and warm mass in
+      the floor slab. That stored heat keeps draining into the room for the next 75 minutes, pushing room air to
+      24.4–24.7 °C.
+    </li>
+    <li>
+      <strong>Zero active cooling.</strong> A boiler can add heat quickly, but a winter house only loses heat slowly
+      through its walls and windows. If the room overshoots by +0.6 °C before an evening setback or a sunny morning,
+      the controller cannot pull that heat back out—it can only wait hours while the bedroom stays uncomfortably warm.
+    </li>
+  </ul>
+  <p>
+    On top of inertia, wireless battery sensors report slowly (for example, every 9.25 minutes on many radio probes),
+    so a reactive thermostat acts on stale air readings while ignoring the boiler's supply water temperature, outdoor
+    wind chill, and incoming morning sunlight.
+  </p>
+
+  <h2 id="rl-vs-mpc">2. How RL v2 + the ML Safety Envelope beats rigid MPC</h2>
+  <p>
+    Classic Model Predictive Control (MPC — searching over candidate future boiler schedules at every tick) sounds
+    ideal on paper, and <code>ml-climate</code> does run an independent 4-store physical thermal model every 10 minutes.
+    However, using raw MPC directly as the live actuator ran into two real-world failure modes:
+  </p>
+  <ol>
+    <li>
+      <strong>Discrete controller quantization traps.</strong> Many residential controllers expose discrete preset
+      water temperatures (such as 36, 40, 44, 48, 50, and 56 °C) capped by a weather-compensated curve (PZA). A
+      continuous MPC plan that assumes 43.2 °C water behaves erratically once quantized to 40 °C or 44 °C under a
+      moving PZA ceiling.
+    </li>
+    <li>
+      <strong>Sensitivity to unmeasured disturbances.</strong> Opening a hallway door, cooking, or afternoon sun on a
+      window introduces unmodelled heat gains. Pure open-loop MPC reacts sluggishly unless augmented with a causal
+      residual observer and trained across plant-gain mismatch.
+    </li>
+  </ol>
+  <p>
+    Instead, <code>ml-climate</code> separates <strong>optimization</strong> from <strong>safety</strong>:
+  </p>
+  <ul>
+    <li>
+      <strong>RL v2 (19-feature linear policy, 1.5 µs evaluation):</strong> Trained offline via Cross-Entropy Method
+      (CEM) search across domain-randomized gain (0.78×–1.22×), pipe transport delays (0–32 min), deep frost (−37 °C),
+      and the exact discrete PZA+preset actuator. It runs a causal residual heat-balance observer and reads 1h, 3h, 5h,
+      and 6h schedule lookahead plus day-ahead weather forecasts. Every weight sign is constrained physically
+      (warmer room, faster rise, fuller thermal stores, or positive residual drift strictly reduce demand and water
+      temperature; colder outdoor air increases supply up to a bounded slope).
+    </li>
+    <li>
+      <strong>ML Safety Envelope (independent 4-store thermal model):</strong> Every 10 minutes an independent
+      4-store physics model (0.5h, 2h, 6h, and 12h decay constants) plus a schedule-aware forecaster checks the RL
+      policy's vote. If a heating pulse would push predicted peak flow to ≥ 62 °C or push the 1-hour room forecast more
+      than +0.5 °C above the 3-hour schedule maximum, ML vetoes heat and yields to the native schedule. If a pause
+      would drop the 1-hour forecast more than −0.6 °C below the 3-hour schedule minimum, ML vetoes pause.
+    </li>
+  </ul>
+
+  <figure class="diagram" id="decision-funnel">
+    <svg viewBox="0 0 860 350" role="img" aria-label="Safety-first decision funnel from sensors to 10-minute hardware lease">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,1 L10,5 L0,9 z" fill="#4b625b"/>
+        </marker>
+      </defs>
+      <!-- Top Row: Inputs -->
+      <rect x="30" y="16" width="245" height="58" rx="10" fill="#eaf1fb" stroke="#23539b" stroke-width="1.5"/>
+      <text x="152" y="39" text-anchor="middle" font-size="13" font-weight="700" fill="#183a6e">Sensors &amp; OpenTherm Bus</text>
+      <text x="152" y="58" text-anchor="middle" font-size="11.5" fill="#2c4d7f">Room, outside, flow, flame, DHW</text>
+
+      <rect x="308" y="16" width="245" height="58" rx="10" fill="#eaf1fb" stroke="#23539b" stroke-width="1.5"/>
+      <text x="430" y="39" text-anchor="middle" font-size="13" font-weight="700" fill="#183a6e">Open-Meteo Forecast</text>
+      <text x="430" y="58" text-anchor="middle" font-size="11.5" fill="#2c4d7f">Temp, wind, dual-facade solar</text>
+
+      <rect x="585" y="16" width="245" height="58" rx="10" fill="#eaf1fb" stroke="#23539b" stroke-width="1.5"/>
+      <text x="707" y="39" text-anchor="middle" font-size="13" font-weight="700" fill="#183a6e">24h Schedule &amp; Permissions</text>
+      <text x="707" y="58" text-anchor="middle" font-size="11.5" fill="#2c4d7f">3h lookahead · heat/pause flags</text>
+
+      <!-- Arrows down to parallel models -->
+      <line x1="152" y1="74" x2="240" y2="108" stroke="#4b625b" stroke-width="1.6" marker-end="url(#arrow)"/>
+      <line x1="430" y1="74" x2="290" y2="108" stroke="#4b625b" stroke-width="1.6" marker-end="url(#arrow)"/>
+      <line x1="430" y1="74" x2="570" y2="108" stroke="#4b625b" stroke-width="1.6" marker-end="url(#arrow)"/>
+      <line x1="707" y1="74" x2="620" y2="108" stroke="#4b625b" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+      <!-- Row 2: RL + ML -->
+      <rect x="70" y="112" width="330" height="66" rx="11" fill="#e1f3ec" stroke="#0e6b57" stroke-width="1.8"/>
+      <text x="235" y="137" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4c3f">RL v2 Supply Policy (1.5 µs)</text>
+      <text x="235" y="157" text-anchor="middle" font-size="12" fill="#18574a">19 features · causal observer · demand + 30–70 °C cap</text>
+
+      <rect x="460" y="112" width="330" height="66" rx="11" fill="#e1f3ec" stroke="#0e6b57" stroke-width="1.8"/>
+      <text x="625" y="137" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4c3f">ML Thermal Safety Envelope (1.5 ms)</text>
+      <text x="625" y="157" text-anchor="middle" font-size="12" fill="#18574a">4-store physics · 1h/3h/6h forecast · peak &lt; 62 °C</text>
+
+      <!-- Arrows to Safety Gate -->
+      <line x1="235" y1="178" x2="360" y2="208" stroke="#4b625b" stroke-width="1.6" marker-end="url(#arrow)"/>
+      <line x1="625" y1="178" x2="500" y2="208" stroke="#4b625b" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+      <!-- Row 3: Hard Safety & Actuator Gate -->
+      <rect x="95" y="212" width="540" height="58" rx="11" fill="#fff8ec" stroke="#d9822b" stroke-width="1.8"/>
+      <text x="365" y="235" text-anchor="middle" font-size="13.5" font-weight="700" fill="#6e3d06">Hard Safety &amp; Actuator Gate (Fail-Closed)</text>
+      <text x="365" y="254" text-anchor="middle" font-size="11.5" fill="#7c470b">Room ∈ [21.5, 25.3] °C · Nearest preset ≤ PZA · DHW == 0 · No manual override · Finite JSON</text>
+
+      <!-- Side escape: Hold / Native Schedule -->
+      <line x1="635" y1="241" x2="682" y2="241" stroke="#c43d2f" stroke-width="1.8" marker-end="url(#arrow)"/>
+      <rect x="688" y="214" width="150" height="54" rx="10" fill="#fff2f0" stroke="#c43d2f" stroke-width="1.6"/>
+      <text x="763" y="237" text-anchor="middle" font-size="12.5" font-weight="700" fill="#7a1f16">Any veto / fault</text>
+      <text x="763" y="254" text-anchor="middle" font-size="11.5" fill="#7a1f16">→ Native schedule</text>
+
+      <!-- Bottom Row: 10-Min Hardware Lease -->
+      <line x1="365" y1="270" x2="365" y2="294" stroke="#0e6b57" stroke-width="2" marker-end="url(#arrow)"/>
+      <rect x="175" y="298" width="380" height="42" rx="10" fill="#103831"/>
+      <text x="365" y="324" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ffffff">10-Minute Hardware Lease Timer → Boiler (OpenTherm)</text>
+    </svg>
+    <figcaption>
+      Figure 2. Every live command passes through both RL v2 and the independent ML safety envelope, then a strict
+      fail-closed hardware gate before a 10-minute timed lease is issued. Any missing value, DHW tap draw, or safety
+      veto yields immediately to the thermostat's native schedule.
+    </figcaption>
+  </figure>
+
+  <h3 id="gap-recovery">16-corner gap recovery after telemetry outages</h3>
+  <p>
+    The full 4-store thermal model normally requires 36 hours (216 consecutive 10-minute bins) of clean history so its
+    exponential thermal stores have settled. If your ISP drops out for 2 hours, waiting another 36 hours to resume
+    control wastes an entire winter day.
+  </p>
+  <p>
+    When a bounded history gap occurs, <code>ml-climate</code> runs <strong>16-corner gap recovery</strong>
+    (<code>0.815 ms</code> in Rust). It evaluates the extreme boundary combinations (empty vs. saturated thermal stores
+    during the missing window) and permits a live RL command <em>only</em> when all corners agree unanimously on
+    heating vs. pause and stay inside the ML safety envelope. On the dashboard, you see the resulting forecast as a
+    shaded uncertainty corridor until all 216 bins refill.
+  </p>
+
+  <h2 id="hardware-lease">3. Why a 10-minute hardware lease guarantees autonomous fallback</h2>
+  <p>
+    A common flaw in DIY smart-heating scripts is permanently rewriting the thermostat's setpoint or switching the
+    boiler into a manual override mode. If the server crashes, runs out of disk space, loses power, or drops its
+    internet connection, the boiler stays frozen at the last written temperature indefinitely—either overheating the
+    house or letting pipes freeze.
+  </p>
+  <p>
+    <code>ml-climate</code> never relies on the server staying alive to keep the house safe. Instead, every heating
+    pulse or pause is issued as a <strong>bounded 10-minute timed mode (hardware lease)</strong> executed by the
+    controller's own microcontroller:
+  </p>
+  <ul>
+    <li>While the server is healthy, the supervisor monitors the OpenTherm bus every 15–60 seconds and either chains a new 10-minute lease cleanly at expiry or lets the controller return to its native schedule.</li>
+    <li>If the server crashes or the WAN link dies, the controller's hardware timer counts down to zero and restores the native schedule automatically in at most 10 minutes.</li>
+    <li>A separate backup timer (<code>ml-climate-restore.timer</code>) runs every 2 minutes as an independent watchdog to verify schedule restoration if the main daemon stops cleanly or hits a transient API error.</li>
+  </ul>
+
+  <div class="mermaid" id="lease-lifecycle">
+stateDiagram-v2
+    [*] --> NativeSchedule: Startup / Fail-Safe Default
+    NativeSchedule --> LeaseActive: RL + ML + Safety Gate OK\n(10-min hardware timer)
+    LeaseActive --> BusConfirmed: OpenTherm bus confirms\nrequested water / pause
+    BusConfirmed --> NativeSchedule: Natural expiry (10 min)\nor early overtemp/DHW release
+    BusConfirmed --> LeaseActive: Fast (&lt;15s) clean expiry\n+ same-tick next-slot chain
+    LeaseActive --> Returning: Early stop / DHW / Expiry\n(24s readback wait)
+    Returning --> NativeSchedule: Hardware sync confirmed\nwithin 90s return deadline
+    Returning --> AlarmLocked: Unconfirmed after 90s\nor unexpected manual conflict
+    AlarmLocked --> NativeSchedule: Read-only operator verify\nconfirms native schedule
+  </div>
+
+  <h2 id="rust-python">4. Why Rust on the server and Python offline</h2>
+  <p>
+    Running a heating supervisor 24/7 on a tiny $4/month Linux VPS has different constraints from training reinforcement
+    learning policies on a workstation:
+  </p>
+  <ul>
+    <li>
+      <strong>Online runtime in Rust:</strong> A single static binary compiles with <code>#![forbid(unsafe_code)]</code>,
+      holds <strong>5.4 MiB RSS</strong> (resident set size) in memory, evaluates the RL v2 policy in
+      <strong>1.5 µs</strong>, runs the full observer + 4-store ML pipeline in <strong>1.50 ms</strong> (core thermal
+      step <strong>0.15 ms</strong>), and serves the loopback dashboard on pure stdlib sockets with zero third-party
+      HTTP framework bloat or garbage-collector pauses.
+    </li>
+    <li>
+      <strong>Offline training in Python + NumPy:</strong> Training runs once on your laptop or workstation over weeks
+      of archived data. Vectorized NumPy evaluates 96 candidate policies × 28 randomized episodes × 144 steps in parallel
+      with zero PyTorch or GPU dependency (<code>requirements.txt</code> is literally just <code>numpy&gt;=1.26</code>),
+      then exports a plain JSON file (<code>supply-v2.json</code>) that the Rust binary validates strictly on load.
+    </li>
+  </ul>
+
+  <figure class="diagram" id="crate-architecture">
+    <svg viewBox="0 0 860 270" role="img" aria-label="4-crate modular workspace architecture">
+      <defs>
+        <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,1 L10,5 L0,9 z" fill="#0e6b57"/>
+        </marker>
+      </defs>
+      <!-- Top binary crate -->
+      <rect x="230" y="14" width="400" height="58" rx="12" fill="#103831"/>
+      <text x="430" y="39" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">crates/ml-climate (CLI &amp; Daemon Binary)</text>
+      <text x="430" y="58" text-anchor="middle" font-size="12" fill="#c5e4d9">daemon · restore-only · simulate · smoke · bench · loopback HTTP/1.1</text>
+
+      <!-- Middle backend crates -->
+      <rect x="24" y="106" width="248" height="62" rx="11" fill="#e1f3ec" stroke="#0e6b57" stroke-width="1.6"/>
+      <text x="148" y="131" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0c4c3f">crates/backend-zont</text>
+      <text x="148" y="151" text-anchor="middle" font-size="11.5" fill="#18574a">ZONT SMART 2.0 PRO · 10-min lease</text>
+
+      <rect x="306" y="106" width="248" height="62" rx="11" fill="#e1f3ec" stroke="#0e6b57" stroke-width="1.6"/>
+      <text x="430" y="131" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0c4c3f">crates/backend-sim</text>
+      <text x="430" y="151" text-anchor="middle" font-size="11.5" fill="#18574a">Virtual 4-store house · zero hardware</text>
+
+      <rect x="588" y="106" width="248" height="62" rx="11" fill="#f0f4f1" stroke="#4b625b" stroke-width="1.5" stroke-dasharray="5 4"/>
+      <text x="712" y="131" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2c453e">Your Custom Backend</text>
+      <text x="712" y="151" text-anchor="middle" font-size="11.5" fill="#4b625b">OpenTherm · Home Assistant · MQTT</text>
+
+      <!-- Bottom core crate -->
+      <rect x="80" y="200" width="700" height="58" rx="12" fill="#eaf1fb" stroke="#23539b" stroke-width="1.8"/>
+      <text x="430" y="224" text-anchor="middle" font-size="14.5" font-weight="700" fill="#183a6e">crates/climate-core (Controller-Agnostic Core Library)</text>
+      <text x="430" y="244" text-anchor="middle" font-size="12" fill="#2c4d7f">HeatingBackend &amp; TelemetrySource traits · RL v2 · 4-store ML · 16-corner recovery · SQLite · Open-Meteo · SiteConfig</text>
+
+      <!-- Arrows -->
+      <line x1="310" y1="72" x2="180" y2="104" stroke="#0e6b57" stroke-width="1.6" marker-end="url(#arr2)"/>
+      <line x1="430" y1="72" x2="430" y2="104" stroke="#0e6b57" stroke-width="1.6" marker-end="url(#arr2)"/>
+      <line x1="550" y1="72" x2="680" y2="104" stroke="#4b625b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr2)"/>
+
+      <line x1="148" y1="168" x2="250" y2="198" stroke="#0e6b57" stroke-width="1.6" marker-end="url(#arr2)"/>
+      <line x1="430" y1="168" x2="430" y2="198" stroke="#0e6b57" stroke-width="1.6" marker-end="url(#arr2)"/>
+      <line x1="712" y1="168" x2="610" y2="198" stroke="#4b625b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr2)"/>
+    </svg>
+    <figcaption>
+      Figure 3. Controller-specific code lives strictly in backend crates implementing <code>HeatingBackend</code> and
+      <code>TelemetrySource</code>. All thermal physics, RL inference, weather fetching, and safety checks live in
+      <code>climate-core</code> with zero hardcoded installation IDs.
+    </figcaption>
+  </figure>
+</main>
+</div>
+
+<footer class="siteFooter">
+  <span>ml-climate · Explanation</span>
+  <span>Next: <a href="reference.html">Reference →</a> · <a href="troubleshooting.html">Field Guide →</a></span>
+</footer>
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({ startOnLoad: true, theme: window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "neutral" });
+</script>
+</body>
+</html>

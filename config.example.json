@@ -1,0 +1,81 @@
+{
+  "site_name": "Example Nordic House",
+  "timezone_offset_hours": 2,
+  "weather": {
+    "latitude": 60.17,
+    "longitude": 24.94,
+    "facade_azimuths": [-45, 135]
+  },
+  "schedule": {
+    "hourly_target_c": [
+      23.0, 23.0, 23.0, 23.0, 23.0, 23.0,
+      24.0, 24.0, 24.0, 24.0, 24.0, 24.0,
+      24.0, 24.0, 24.0, 24.0, 24.0, 24.0,
+      24.0, 24.0, 24.0, 23.0, 23.0, 23.0
+    ]
+  },
+  "pza_curve": {
+    "outside_c": [-40.0, -30.0, -20.0, -10.0, 0.0, 10.0, 20.0],
+    "supply_c": [64.0, 61.4, 56.9, 50.5, 42.4, 32.4, 20.6]
+  },
+  "safety": {
+    "room_min_c": 21.5,
+    "room_max_c": 25.3,
+    "overtemp_margin_c": 6.0,
+    "overtemp_cap_c": 63.0,
+    "slot_window_secs": 240,
+    "checked_window_secs": 300,
+    "finish_grace_secs": 75,
+    "natural_grace_secs": 12,
+    "return_wait_secs": 24,
+    "return_deadline_secs": 90,
+    "default_air_band_c": 0.2
+  },
+  "http": {
+    "bind_host": "127.0.0.1",
+    "port": 8766
+  },
+  "backend": {
+    "kind": "sim",
+    "sim": {
+      "initial_room_c": 23.3,
+      "initial_water_c": 34.0,
+      "initial_outside_c": -12.0,
+      "air_band_c": 0.2,
+      "boiler_band_c": 5.0,
+      "supply_presets_c": [36, 40, 44, 48, 50, 56]
+    },
+    "zont": {
+      "device_id": 100001,
+      "device_type_code": "SMART20_PRO",
+      "air_circuit_id": 20001,
+      "air_circuit_name": "Heating",
+      "boiler_circuit_id": 20002,
+      "dhw_circuit_id": 20003,
+      "adapter_id": 4001,
+      "room_sensor_id": 4002,
+      "outside_sensor_id": 8001,
+      "boiler_room_sensor_id": 8002,
+      "normal_mode_id": 20100,
+      "normal_mode_name": "Schedule",
+      "schedule_timetable_id": 20101,
+      "pza_curve_id": 8010,
+      "water_consumer_name": "ML Supply",
+      "paired_air_park_temp_c": 22.0,
+      "water_min_temp_c": 15.0,
+      "water_max_temp_c": 56.0,
+      "boiler_max_temp_c": 70.0,
+      "supply_presets_c": [36, 40, 44, 48, 50, 56],
+      "legacy_supply_presets_c": [36, 40, 44, 48, 52, 56],
+      "max_modes": 13,
+      "memory_limit_pct": 90,
+      "prepare_memory_limit_pct": 85,
+      "radio_dbm_min": -42.0,
+      "reserved_mode_ids": [],
+      "legacy_trim_mode_id": null,
+      "legacy_trim_mode_name": null,
+      "legacy_trim_temp_c": null,
+      "require_schedule_match": true
+    }
+  }
+}

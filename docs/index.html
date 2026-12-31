@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ml-climate — Predictive Hydronic Heating Control in Rust</title>
+<meta name="description" content="Safety-bounded reinforcement learning and thermal physics for hydronic home heating. Runs in 5.4 MiB RAM with a 10-minute autonomous hardware lease.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="index.html">ml-climate</a>
+  <nav aria-label="Primary documentation">
+    <a class="active" href="index.html">Overview</a>
+    <a href="tutorials.html">Tutorials</a>
+    <a href="how-to.html">How-To Guides</a>
+    <a href="explanation.html">Explanation</a>
+    <a href="reference.html">Reference</a>
+    <a href="troubleshooting.html">Field Guide</a>
+  </nav>
+</header>
+
+<div class="shell landing">
+<main class="content">
+  <section class="hero">
+    <span class="eyebrow">Open-Source · Rust Runtime · Zero Hardware Required to Try</span>
+    <h1>Stop hydronic radiator overshoot before it starts.</h1>
+    <p class="lead">
+      <code>ml-climate</code> pairs a 19-feature reinforcement learning (RL) supply-water policy with an independent
+      4-store thermal physics safety envelope. It cuts room temperature tracking error in half while keeping every
+      command behind a 10-minute hardware lease timer so your thermostat always falls back autonomously.
+    </p>
+    <div class="ctaRow">
+      <a class="btn primary" href="tutorials.html">Try in 5 Minutes (No Hardware)</a>
+      <a class="btn ghost" href="explanation.html">How the Physics Works</a>
+      <a class="btn ghost" href="troubleshooting.html">12 Real-World Field Lessons</a>
+    </div>
+  </section>
+
+  <section class="kpiGrid" aria-label="Verified benchmarks">
+    <div class="kpi">
+      <small>Mean Tracking Error (MAE)</small>
+      <strong>0.56 → 0.29 °C</strong>
+      <span>Thermostat vs. RL v2 under PZA + 6 presets</span>
+    </div>
+    <div class="kpi">
+      <small>Server Footprint</small>
+      <strong>5.4 MiB RAM</strong>
+      <span>Single static Rust binary · <code>#![forbid(unsafe_code)]</code></span>
+    </div>
+    <div class="kpi">
+      <small>Decision Latency</small>
+      <strong>1.5 µs RL · 1.5 ms full</strong>
+      <span>0.15 ms core step · zero Python on server</span>
+    </div>
+    <div class="kpi">
+      <small>Hardware Fallback</small>
+      <strong>≤ 10 minutes</strong>
+      <span>Controller-side timer restores native schedule</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>What happens in 30 seconds: thermal coasting vs. predictive control</h2>
+    <p>
+      Radiators, pipes, and masonry floors hold heat long after a boiler shuts off. Even a thermostat set to a tight
+      ±0.1 °C deadband reacts only after the room sensor moves—by then, 45 to 80 minutes of stored heat is already
+      travelling through the room, pushing indoor temperature <strong>+0.30 °C past the shutoff point over the next
+      75 minutes</strong>. Because a hydronic heating system has no active cooling, you must stop early and modulate
+      supply water temperature ahead of weather and schedule changes.
+    </p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 860 300" role="img" aria-label="Comparison of standard thermostat thermal coasting overshoot against predictive RL supply control">
+        <defs>
+          <linearGradient id="bandGrad" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0%" stop-color="#148066" stop-opacity="0.14"/>
+            <stop offset="100%" stop-color="#148066" stop-opacity="0.06"/>
+          </linearGradient>
+        </defs>
+        <!-- Plot background -->
+        <rect x="64" y="28" width="768" height="206" rx="6" fill="none" stroke="#9eb5ad" stroke-opacity="0.35"/>
+        <!-- Comfort band 23.5 - 24.5 -->
+        <rect x="64" y="79" width="768" height="104" fill="url(#bandGrad)"/>
+        <!-- Horizontal grid lines: 25.0, 24.5, 24.0, 23.5, 23.0 -->
+        <g stroke="#9eb5ad" stroke-opacity="0.3" stroke-dasharray="3 4">
+          <line x1="64" y1="28" x2="832" y2="28"/>
+          <line x1="64" y1="79" x2="832" y2="79"/>
+          <line x1="64" y1="183" x2="832" y2="183"/>
+          <line x1="64" y1="234" x2="832" y2="234"/>
+        </g>
+        <!-- Target line 24.0 C -->
+        <line x1="64" y1="131" x2="832" y2="131" stroke="#4b625b" stroke-width="1.5" stroke-dasharray="6 5"/>
+        <!-- Y-axis labels -->
+        <g fill="currentColor" font-size="12" text-anchor="end" opacity="0.78">
+          <text x="56" y="32">25.0°</text>
+          <text x="56" y="83">24.5°</text>
+          <text x="56" y="135" font-weight="700">24.0°</text>
+          <text x="56" y="187">23.5°</text>
+          <text x="56" y="238">23.0°</text>
+        </g>
+        <!-- X-axis labels (0h to 6h) -->
+        <g fill="currentColor" font-size="12" text-anchor="middle" opacity="0.78">
+          <text x="64" y="254">0h</text>
+          <text x="192" y="254">1h</text>
+          <text x="320" y="254">2h</text>
+          <text x="448" y="254">3h</text>
+          <text x="576" y="254">4h</text>
+          <text x="704" y="254">5h</text>
+          <text x="832" y="254">6h</text>
+        </g>
+        <!-- Ordinary thermostat curve: swings 23.4 -> 24.65 -> 23.45 -> 24.60 -->
+        <path d="M64,193 C110,198 150,185 192,150 C225,122 252,100 280,82 C315,61 355,58 396,74 C448,96 490,155 544,189 C580,206 616,184 658,142 C698,101 738,65 784,68 C804,70 818,76 832,84"
+              fill="none" stroke="#c85d28" stroke-width="2.8" stroke-dasharray="7 5" stroke-linecap="round"/>
+        <!-- Shutoff marker on ordinary thermostat -->
+        <circle cx="256" cy="100" r="5" fill="#c85d28"/>
+        <line x1="256" y1="100" x2="348" y2="63" stroke="#c85d28" stroke-width="1.3" stroke-dasharray="2 3"/>
+        <circle cx="348" cy="63" r="5" fill="#c85d28"/>
+        <text x="260" y="47" fill="#c85d28" font-size="12" font-weight="700">+0.30 °C coasting over 75 min after boiler stops</text>
+
+        <!-- ml-climate RL v2 curve: smooth predictive hold around 23.85 - 24.15 -->
+        <path d="M64,193 C106,174 148,146 192,135 C244,124 294,126 350,132 C412,138 470,135 536,129 C600,124 666,130 732,133 C772,135 804,132 832,130"
+              fill="none" stroke="#0e7d63" stroke-width="3.2" stroke-linecap="round"/>
+        <!-- Early shutoff callout -->
+        <circle cx="176" cy="140" r="5" fill="#0e7d63"/>
+        <text x="184" y="164" fill="#0e7d63" font-size="12" font-weight="700">RL lowers water / stops early</text>
+
+        <!-- Legend bar -->
+        <g font-size="12.5" font-weight="600">
+          <line x1="64" y1="282" x2="94" y2="282" stroke="#0e7d63" stroke-width="3.2"/>
+          <text x="102" y="286" fill="currentColor">ml-climate RL v2 + ML safety</text>
+          <line x1="335" y1="282" x2="365" y2="282" stroke="#c85d28" stroke-width="2.8" stroke-dasharray="7 5"/>
+          <text x="373" y="286" fill="currentColor">Standard relay thermostat (±0.3 °C)</text>
+          <rect x="645" y="274" width="18" height="14" rx="3" fill="#148066" fill-opacity="0.22"/>
+          <text x="670" y="286" fill="currentColor">±0.5 °C comfort band</text>
+        </g>
+      </svg>
+      <figcaption>
+        Figure 1. Standard thermostats react after room air crosses the deadband, causing delayed overheating as hot
+        radiators and floors release stored energy. <code>ml-climate</code> tracks two fast/slow thermal stores and
+        weather forecasts to step supply water down before overshoot occurs.
+      </figcaption>
+    </figure>
+
+    <div class="tableWrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Control Strategy (711-step winter holdout · 4-store plant)</th>
+            <th>Mean Error (MAE)</th>
+            <th>Within ±0.5 °C</th>
+            <th>Hot &gt; +0.5 °C</th>
+            <th>Starts / day</th>
+            <th>Frost &gt; 25 °C</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Standard relay thermostat + weather curve (PZA)</td>
+            <td>0.560 °C</td>
+            <td>54.0%</td>
+            <td>28.0%</td>
+            <td>4.2</td>
+            <td>—</td>
+          </tr>
+          <tr>
+            <td>RL v1 baseline (continuous)</td>
+            <td>0.316 °C</td>
+            <td>79.2%</td>
+            <td>12.7%</td>
+            <td>5.4</td>
+            <td>1.9%</td>
+          </tr>
+          <tr>
+            <td><strong>RL v2 · continuous 30–70 °C (OpenTherm)</strong></td>
+            <td><strong>0.272 °C</strong></td>
+            <td><strong>85.0%</strong></td>
+            <td><strong>9.4%</strong></td>
+            <td>6.08</td>
+            <td><strong>0.0%</strong></td>
+          </tr>
+          <tr>
+            <td><strong>RL v2 · 6 discrete presets</strong></td>
+            <td><strong>0.280 °C</strong></td>
+            <td><strong>84.8%</strong></td>
+            <td><strong>8.3%</strong></td>
+            <td>5.87</td>
+            <td><strong>0.0%</strong></td>
+          </tr>
+          <tr>
+            <td><strong>RL v2 · 6 presets + PZA ceiling (production ZONT)</strong></td>
+            <td><strong>0.293 °C</strong></td>
+            <td><strong>82.4%</strong></td>
+            <td><strong>7.7%</strong></td>
+            <td><strong>5.06</strong></td>
+            <td><strong>0.0%</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section aria-label="Documentation quadrants">
+    <h2 style="border-top:0;padding-top:0;margin-top:8px;">Explore the documentation</h2>
+    <p class="lead" style="font-size:16px;margin-bottom:16px;">
+      Structured with the Diátaxis framework so you can jump straight to the task you have right now.
+    </p>
+    <div class="quadGrid">
+      <a class="quadCard" href="tutorials.html">
+        <span class="tag">Tutorials · Learning-oriented</span>
+        <h3>Start Without Hardware</h3>
+        <p>Run the built-in virtual house simulator in 5 minutes, open the dashboard, and follow your first heating cycle in plain English.</p>
+      </a>
+      <a class="quadCard" href="how-to.html">
+        <span class="tag">How-To Guides · Goal-oriented</span>
+        <h3>Deploy, Connect &amp; Train</h3>
+        <p>Step-by-step guides to deploy on a Linux VPS, connect a ZONT SMART 2.0 PRO safely, add a new hardware backend, or train your house policy.</p>
+      </a>
+      <a class="quadCard" href="explanation.html">
+        <span class="tag">Explanation · Understanding-oriented</span>
+        <h3>Physics, RL &amp; Safety Architecture</h3>
+        <p>Why tight thermostats swing, how RL v2 + the ML safety envelope work together, why 10-minute hardware leases fail safe, and why Rust + Python.</p>
+      </a>
+      <a class="quadCard" href="reference.html">
+        <span class="tag">Reference · Information-oriented</span>
+        <h3>Config, CLI, HTTP API &amp; Invariants</h3>
+        <p>Exact <code>config.json</code> schema, CLI flags, loopback HTTP security contract, 19-feature RL policy JSON format, and safety checklist.</p>
+      </a>
+    </div>
+    <a class="quadCard" href="troubleshooting.html" style="border-left:4px solid var(--warn-border);">
+      <span class="tag" style="color:var(--warn-border);">Production Field Guide · Hard-Won Lessons</span>
+      <h3>12 Real-World Heating &amp; ZONT Controller Problems (and Exact Solutions)</h3>
+      <p>Flash memory ceilings (89% limit), scoped activation traps, minute-9 timer alarms, synthetic target contamination, lease chaining races, preset deadlocks, and how <code>ml-climate</code> solves every one.</p>
+    </a>
+  </section>
+</main>
+</div>
+
+<footer class="siteFooter">
+  <span>ml-climate · MIT License</span>
+  <span>Loopback-only HTTP · Zero <code>unsafe</code> Rust · Offline NumPy training</span>
+</footer>
+</body>
+</html>

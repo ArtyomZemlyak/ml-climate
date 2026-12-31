@@ -1,0 +1,565 @@
+"use strict";
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const replay = require("./replay.js");
+
+// 1. Verify replay.js offline schedule simulator
+{
+  const arch = replay.syntheticArchive(4);
+  const res = replay.compare(arch, replay.night());
+  assert.equal(res.base.length, 4 * 24);
+  assert.equal(res.plan.length, 4 * 24);
+  assert.ok(Number.isFinite(res.baseline.mae) && res.baseline.mae > 0);
+  assert.ok(Number.isFinite(res.controlled.mae) && res.controlled.mae > 0);
+  assert.match(replay.csvText(res), /^local_time,goal_c,/);
+  assert.throws(() => replay.simulate(arch, [24], "fixed"));
+}
+
+// 2. Load portal.html inside an isolated VM harness
+const html = fs.readFileSync(__dirname + "/portal.html", "utf8");
+assert.doesNotMatch(html, /sarsa|event-rl|timeZone:\s*["']|23,5 °C|23\.5 °C/i, "dead SARSA / air-trim / hardcoded TZ removed");
+const script = html.split("<script>")[1].split("</script>")[0];
+
+function makeHarness({ search = "", storage = {} } = {}) {
+  const elements = new Map(
+    [...html.matchAll(/ id="([^"]+)"/g)].map(m => [
+      m[1],
+      {
+        textContent: "",
+        innerHTML: "",
+        className: "",
+        style: {},
+        hidden: false,
+        disabled: false,
+        checked: false,
+        value: "",
+        open: false,
+        setAttribute(k, v) {
+          this[k] = v;
+        },
+      },
+    ])
+  );
+
+  const device = {
+    mode: "live",
+    site_name: "Example Nordic House",
+    timezone_offset_hours: 2,
+    schedule: Array.from({ length: 24 }, (_, h) => (h < 6 || h >= 21 ? 23 : 24)),
+    automation: {
+      enabled: true,
+      healthy: true,
+      reason: "Native schedule active",
+      settings: { revision: 0, heat: true, pause: true, band: 0 },
+      settings_seen: 0,
+    },
+    origin: "2026-01-15T23:00+02:00",
+    values: [23.8, -9.0, 23.0, 24.5],
+    adapters: {
+      "4001": {
+        flow: { value: 44.2 },
+        requested: { value: 46.0 },
+        flame: { value: 1 },
+        ch: { value: 1 },
+        dhw: { value: 0 },
+        fault: { value: 0 },
+      },
+    },
+  };
+
+  const origin = Date.parse(device.origin) / 1000;
+  const issued = { t: origin - 3600, checked: origin - 3585, forecast: { 1: [24.1, 24.0, 23.9, 23.75] } };
+  let series = [
+    issued,
+    { t: origin - 3 * 3600, checked: origin - 3 * 3600 + 15, forecast: { 3: [23.6, 23.7, null, null] } },
+    { t: origin - 4200, checked: origin - 4185, forecast: { 1: [25, 25, 25, 25] } },
+  ];
+  device.transition_v1 = {
+    1: { profile: 23.3, hold: 23.4 },
+    3: { profile: 23.5, hold: 23.6 },
+    6: { profile: 23.5, hold: 24.0 },
+  };
+
+  const requests = [];
+  const nativeRequests = [];
+  let approved = false;
+
+  const store = { ...storage };
+  const context = vm.createContext({
+    document: {
+      documentElement: { lang: "en" },
+      title: "",
+      getElementById: k => elements.get(k),
+    },
+    location: { search },
+    localStorage: {
+      getItem: k => (k in store ? store[k] : null),
+      setItem: (k, v) => {
+        store[k] = String(v);
+      },
+    },
+    URLSearchParams,
+    setInterval: () => {},
+    AbortSignal,
+    confirm: () => approved,
+    alert: () => {},
+    fetch: async (path, opts = {}) => {
+      if (path === "api/accuracy?series=1") return { ok: !!series, json: async () => ({ series }) };
+      if (path === "10min.csv") {
+        return {
+          ok: true,
+          text: async () =>
+            "time,room,outside,setpoint\n" +
+            "2026-01-15T22:40+02:00,24,-9,24\n" +
+            "2026-01-15T22:50+02:00,,-9,23\n" +
+            "2026-01-15T23:00+02:00,23.8,-9,23",
+        };
+      }
+      if (path === "api/automation") {
+        const { settings, native } = JSON.parse(opts.body);
+        if (native) {
+          nativeRequests.push(native);
+          device.automation.native.pending = native;
+          return { ok: true, json: async () => device.automation };
+        }
+        if (settings) {
+          assert.equal(settings.revision, device.automation.settings.revision);
+          device.automation.settings = { ...settings, revision: settings.revision + 1 };
+          return { ok: true, json: async () => device.automation };
+        }
+        requests.push(JSON.parse(opts.body));
+        device.automation.enabled = requests.at(-1).enabled;
+      } else {
+        assert.equal(path, "api/status");
+      }
+      return { ok: true, json: async () => device };
+    },
+  });
+  vm.runInContext(script, context);
+  return {
+    elements,
+    device,
+    origin,
+    context,
+    requests,
+    nativeRequests,
+    store,
+    setSeries: s => {
+      series = s;
+    },
+    setApproved: v => {
+      approved = v;
+    },
+    content: id => elements.get(id).textContent,
+  };
+}
+
+(async () => {
+  const h = makeHarness();
+  const { elements, device, origin, context, content, requests, nativeRequests } = h;
+
+  // Initial English rendering, dynamic timezone (+02:00), and generic adapter ID 4001
+  await vm.runInContext("refresh()", context);
+  await vm.runInContext("plot()", context);
+  assert.match(elements.get("graph").innerHTML, /svg/);
+  assert.doesNotMatch(elements.get("graph").innerHTML, /NaN|undefined/);
+  assert.equal(content("brandName"), "ML-CLIMATE · Example Nordic House");
+  assert.equal(content("room"), "23.8°");
+  assert.equal(content("target"), "23.0°");
+  assert.match(content("goalBadge"), /Target 23\.0° · night/);
+  assert.equal(content("otFlow"), "44.2°");
+  assert.equal(content("otReq"), "46.0°");
+  assert.equal(content("otFlame"), "burning");
+  assert.equal(content("otMode"), "Heating");
+  assert.match(content("tzCaption"), /UTC\+2/);
+
+  // Chart readout, horizons, and models in English
+  assert.match(content("readout"), /23:00 .*Actual 23\.80° .*22:00 — 24\.10° .*\+0\.30°/);
+  assert.match(content("mae"), /0\.30° .*1 matches/);
+  assert.match(content("caveat"), /UTC\+2.*00:00 — 23\.3°.*02:00 — 23\.5°.*05:00 — 23\.5°/);
+  elements.get("h3").onclick();
+  assert.match(content("readout"), /20:00 — 23\.60° .*-0\.20°/);
+  elements.get("h6").onclick();
+  assert.match(content("mae"), /No matched forecasts/);
+  elements.get("h1").onclick();
+  const selectModel = value => {
+    elements.get("model").value = value;
+    elements.get("model").onchange();
+  };
+  selectModel("1");
+  assert.match(content("mae"), /0\.20°/);
+  selectModel("2");
+  assert.match(content("mae"), /0\.10°/);
+  selectModel("3");
+  assert.match(content("mae"), /0\.05°/);
+
+  // RL v2 + ML safety envelope pipeline: nearest preset, #24.3 downward cap, #24.12 vetoes, stale reason suppression
+  const native = (device.automation.native = {
+    revision: 5,
+    prepared: true,
+    enabled: true,
+    air: 0.2,
+    boiler: 10,
+    checked: Math.floor(Date.now() / 1000),
+    link: "verified",
+    last_received: origin,
+    temperatures: [36, 40, 44, 48, 50, 56],
+    boiler_sample: { at: origin - 10, request: 52, flow: 46.0, flame: true, ch: true, fault: false, dhw: false },
+    decision: { at: origin - 3600, cap: 52, reason: "Stale reason 1h ago" },
+  });
+  device.heat_shadow = {
+    dispatch: {
+      at: origin,
+      active: true,
+      water_shadow: { heat: true, minutes: 20, supply: 48, peak: 52 },
+      actor: { at: origin, version: 2, heat: true, supply: 42, water_sent: false },
+    },
+    flow: 46,
+    pza: 52,
+    scenario: { request_min: 40, supply_target: 44, simulated_1h: 23.3 },
+    prediction: Object.fromEntries([1, 3, 6].map(hr => [hr, { hold: 23.3, flame_minutes: 25 }])),
+    inertia: {
+      hold: { 1: 23.0, 3: 23.5, 6: 24.0 },
+      water_10min: 40,
+      updates: 3,
+      skipped: 2,
+      plan: { blocked: "supply" },
+      scores: { 1: { n: 2, mae: [0.3, 0.25, 0.2] } },
+    },
+  };
+  await vm.runInContext("refresh()", context);
+  // #24.3: non-preset 42 C under PZA 52 C (flow 46 C) must show downward preset 40.0 C, not PZA/flow hold
+  assert.match(content("waterVote"), /Heat · 42\.0°/);
+  assert.match(content("rlMeta"), /RL v2 · nearest preset 40\.0°/);
+  assert.match(content("decisionOutcome"), /Agree: preset 40\.0°/);
+  assert.doesNotMatch(content("decisionOutcome"), /PZA|already/);
+  // Stale decision.reason (d.at !== disp.at) MUST be suppressed
+  assert.doesNotMatch(content("decisionMeta"), /Stale reason/);
+  // Current-slot decision.reason IS displayed
+  native.decision = { at: origin, cap: 52, reason: "Fresh slot decision" };
+  await vm.runInContext("refresh()", context);
+  assert.match(content("decisionMeta"), /Fresh slot decision/);
+
+  // ML safety envelope: peak >= 62 vetoes heat
+  device.heat_shadow.dispatch.water_shadow.peak = 62;
+  await vm.runInContext("refresh()", context);
+  assert.match(content("decisionOutcome"), /ML safety: overheat risk/);
+
+  // ML safety envelope: fc1 > maxG + 0.5 vetoes heat (night 23:00 -> maxG = 23 -> threshold 23.5)
+  device.heat_shadow.dispatch.water_shadow.peak = 52;
+  device.transition_v1[1].profile = 23.6;
+  await vm.runInContext("refresh()", context);
+  assert.match(content("decisionOutcome"), /ML safety: overheat risk/);
+
+  // ML safety envelope: fc1 < minG - 0.6 vetoes pause (night 23:00 -> minG = 23 -> threshold 22.4)
+  device.heat_shadow.dispatch.actor = { at: origin, version: 2, heat: false, supply: null, water_sent: false };
+  device.transition_v1[1].profile = 22.3;
+  await vm.runInContext("refresh()", context);
+  assert.match(content("decisionOutcome"), /ML safety: undercool risk/);
+
+  // Pause allowed when inside ML safety envelope
+  device.transition_v1[1].profile = 23.3;
+  await vm.runInContext("refresh()", context);
+  assert.match(content("decisionOutcome"), /RL: pause for 10 min \(ML safety OK\)/);
+
+  // Stale actor slot rejected
+  device.heat_shadow.dispatch.actor.at -= 600;
+  await vm.runInContext("refresh()", context);
+  assert.match(content("waterVote"), /No fresh vote/);
+
+  // Diagnostics cards render cleanly without dead SARSA/pilot elements
+  assert.match(content("scenario"), /40 min/);
+  assert.match(elements.get("thermal").innerHTML, /25 min/);
+  assert.match(content("newPlan"), /hidden/);
+  assert.match(content("online"), /updates: 3/i);
+  assert.match(content("actualScores"), /0\.200/);
+
+  // EN -> RU language toggle works live and updates numbers, labels, and chart
+  elements.get("langRu").onclick();
+  assert.equal(h.store.ml_climate_lang, "ru");
+  assert.equal(content("room"), "23,8°");
+  assert.match(content("goalBadge"), /Цель 23,0° · ночь/);
+  assert.match(content("decisionOutcome"), /Ожидание решения RL/);
+  assert.match(content("tzCaption"), /Время дома · UTC\+2/);
+  // Toggle back to EN
+  elements.get("langEn").onclick();
+  assert.equal(h.store.ml_climate_lang, "en");
+  assert.equal(content("room"), "23.8°");
+
+  // Native direct control actions (prepare -> bands -> start -> stop)
+  delete device.heat_shadow;
+  Object.assign(native, { prepared: false, enabled: false, revision: 5, pending: null });
+  await vm.runInContext("refresh()", context);
+  assert.match(content("directBtn"), /Prepare virtual circuit/);
+  await elements.get("directBtn").onclick();
+  assert.equal(nativeRequests.length, 0, "confirm=false cancels command");
+  h.setApproved(true);
+  elements.get("airNative").value = "0.3";
+  elements.get("airNative").onchange();
+  await vm.runInContext("refresh()", context);
+  assert.equal(elements.get("airNative").value, "0.3");
+  await elements.get("nativeSave").onclick();
+  assert.deepEqual(nativeRequests, [{ revision: 5, action: "bands", air: 0.3, boiler: 10 }]);
+  Object.assign(native, { pending: null, prepared: true, revision: 6 });
+  await vm.runInContext("refresh()", context);
+  assert.match(content("directBtn"), /Enable direct control/);
+  await elements.get("directBtn").onclick();
+  assert.deepEqual(nativeRequests.at(-1), { revision: 6, action: "start" });
+  Object.assign(native, { pending: null, enabled: true, revision: 7 });
+  await vm.runInContext("refresh()", context);
+  assert.match(content("directBtn"), /Stop direct control/);
+  await elements.get("directBtn").onclick();
+  assert.deepEqual(nativeRequests.at(-1), { revision: 7, action: "stop" });
+  Object.assign(native, { pending: null, enabled: false, revision: 8 });
+
+  // Settings & optimistic concurrency conflict handling
+  const change = (id, key, value) => {
+    const el = elements.get(id);
+    el[key] = value;
+    el.onchange();
+  };
+  change("bandChoice", "value", "0.4");
+  await vm.runInContext("refresh()", context);
+  assert.equal(elements.get("bandChoice").value, "0.4");
+  elements.get("cancelSettings").onclick();
+  assert.equal(elements.get("bandChoice").value, "0");
+  change("allowBoth", "checked", false);
+  await elements.get("saveSettings").onclick();
+  assert.deepEqual(device.automation.settings, { revision: 1, heat: false, pause: false, band: 0 });
+  assert.match(content("pill"), /observe/);
+  device.automation.settings_seen = 1;
+  await vm.runInContext("refresh()", context);
+  assert.match(content("settingsMsg"), /applied/);
+  change("allowBoth", "checked", true);
+  change("allowPause", "checked", false);
+  change("bandChoice", "value", "0.3");
+  await elements.get("saveSettings").onclick();
+  assert.deepEqual(device.automation.settings, { revision: 2, heat: true, pause: false, band: 0.3 });
+  change("allowPause", "checked", true);
+  device.automation.settings = { ...device.automation.settings, revision: 3 };
+  await vm.runInContext("refresh()", context);
+  assert.equal(elements.get("saveSettings").disabled, true);
+  elements.get("cancelSettings").onclick();
+  assert.equal(elements.get("allowPause").checked, false);
+
+  // Master switch
+  await elements.get("switch").onclick();
+  await elements.get("switch").onclick();
+  assert.deepEqual(requests, [{ enabled: false }, { enabled: true }]);
+
+  // Offline state + OpenTherm archive fallback
+  device.automation.healthy = false;
+  Object.assign(native, {
+    alarm: true,
+    link: "offline",
+    last_received: origin - 3600,
+    boiler_sample: { at: origin - 3624, request: 51, flow: 51.97, flame: true, ch: true, fault: false, dhw: false },
+  });
+  await vm.runInContext("refresh()", context);
+  assert.equal(content("room"), "—");
+  assert.equal(content("target"), "—");
+  assert.match(content("zontPill"), /offline/);
+  assert.match(content("otHead"), /OpenTherm archive/);
+  assert.equal(content("otFlow"), "52.0°");
+  assert.equal(content("otReq"), "51.0°");
+
+  // Gap recovery: live sensors stay visible, corridor polygon rendered, direct recovery start offered
+  delete device.transition_v1;
+  device.values = [23.1, -10.8, 24.0, 28.7];
+  device.warning = "Gaps in the last 25 hours. Forecast paused.";
+  device.thermal_history = { required: 216, complete: 70, earliest: origin + 146 * 600 };
+  device.recovery = {
+    at: origin,
+    active: true,
+    known_lag: true,
+    gap_bins: 13,
+    ml_on: 4,
+    ml_n: 4,
+    rl_on: 4,
+    rl_n: 4,
+    choice: 55,
+    ml_supply: 49,
+    forecast: { 1: [23.35, 23.4], 3: [23.93, 24.06], 6: [24.43, 24.5] },
+  };
+  device.automation.heartbeat = origin;
+  device.automation.healthy = true;
+  Object.assign(native, {
+    alarm: false,
+    enabled: false,
+    link: "verified",
+    last_received: origin,
+    checked: Math.floor(Date.now() / 1000),
+    memory: 84,
+    observed: { room: 23.1, room_at: origin - 60, dhw: 50, target: 24, outside: -10.8, boiler_room: 28.7 },
+    boiler_sample: { at: origin - 24, request: 51, flow: 51.4, flame: true, ch: true, fault: false, dhw: false },
+  });
+  await vm.runInContext("refresh()", context);
+  assert.equal(content("room"), "23.1°");
+  assert.equal(content("outside"), "-10.8°");
+  assert.equal(content("target"), "24.0°");
+  assert.match(content("historyTitle"), /70 of 216/);
+  assert.equal(content("fc1"), "23.4°");
+  assert.match(content("fc1b"), /23\.35°–23\.40°/);
+  assert.match(elements.get("graph").innerHTML, /polygon/);
+  assert.match(content("directBtn"), /gap recovery/);
+  assert.equal(elements.get("directBtn").disabled, false);
+
+  // Without recovery, directBtn offers arm
+  delete device.recovery;
+  await vm.runInContext("refresh()", context);
+  assert.match(content("directBtn"), /Arm after history/);
+
+  // 3. Verify ?lang=ru&tab=boiler URL parameters boot directly in native Russian on the Boiler tab
+  const hRu = makeHarness({ search: "?lang=ru&tab=boiler" });
+  await vm.runInContext("refresh()", hRu.context);
+  assert.equal(hRu.content("room"), "23,8°");
+  assert.match(hRu.content("heroTitle"), /Комната/);
+  assert.match(hRu.content("goalBadge"), /Цель 23,0°/);
+  assert.equal(hRu.elements.get("panelBoiler").hidden, false);
+  assert.equal(hRu.elements.get("panelOverview").hidden, true);
+  assert.equal(hRu.elements.get("tabBoiler")["aria-selected"], "true");
+
+  // 3b. Verify 4-tab switching, keyboard navigation, KPI badges, flash bar, and (i) tooltips in EN + RU
+  {
+    const hUi = makeHarness();
+    const { elements: el, device: dev, context: ctx, content: txt, store } = hUi;
+    dev.automation.native = {
+      revision: 3,
+      prepared: true,
+      enabled: true,
+      checked: Math.floor(Date.now() / 1000),
+      link: "verified",
+      memory: 89,
+      temperatures: [36, 40, 44, 48, 50, 56],
+    };
+    await vm.runInContext("refresh()", ctx);
+    assert.equal(txt("deltaBadge"), "+0.8°");
+    assert.match(txt("schedNext"), /Next 24\.0° at 06:00/);
+    assert.equal(el.get("memWrap").hidden, false);
+    assert.equal(txt("memText"), "89%");
+    assert.equal(el.get("memFill").className, "memFill warn");
+
+    // Default tab is overview
+    assert.equal(el.get("panelOverview").hidden, false);
+    assert.equal(el.get("panelControl").hidden, true);
+    assert.equal(el.get("panelBoiler").hidden, true);
+    assert.equal(el.get("panelDiag").hidden, true);
+
+    // Click Control tab
+    el.get("tabControl").onclick();
+    assert.equal(store.ml_climate_tab, "control");
+    assert.equal(el.get("panelControl").hidden, false);
+    assert.equal(el.get("panelOverview").hidden, true);
+    assert.equal(el.get("tabControl")["aria-selected"], "true");
+
+    // Keyboard ArrowRight from Control -> Boiler
+    el.get("tabControl").onkeydown({ key: "ArrowRight", preventDefault() {} });
+    assert.equal(store.ml_climate_tab, "boiler");
+    assert.equal(el.get("panelBoiler").hidden, false);
+    assert.equal(el.get("panelControl").hidden, true);
+
+    // Every data-tip key in HTML must exist in both EN and RU dictionaries
+    const tipKeys = [...new Set([...html.matchAll(/data-tip="([^"]+)"/g)].map(m => m[1]))];
+    assert.ok(tipKeys.length >= 15, `expected >= 15 info tooltips, got ${tipKeys.length}`);
+    for (const k of tipKeys) {
+      vm.runInContext(`showTip(${JSON.stringify(k)}, null, true)`, ctx);
+      assert.equal(el.get("tipPop").hidden, false, `EN tooltip missing for ${k}`);
+      assert.ok(txt("tipPop").length > 15, `EN tooltip too short for ${k}`);
+    }
+    el.get("langRu").onclick();
+    for (const k of tipKeys) {
+      vm.runInContext(`showTip(${JSON.stringify(k)}, null, true)`, ctx);
+      assert.equal(el.get("tipPop").hidden, false, `RU tooltip missing for ${k}`);
+      assert.ok(txt("tipPop").length > 15, `RU tooltip too short for ${k}`);
+    }
+    // Switching tabs closes open tooltip
+    el.get("tabDiag").onclick();
+    assert.equal(el.get("tipPop").hidden, true);
+    assert.equal(el.get("panelDiag").hidden, false);
+  }
+
+  // 4. Verify --read-only shadow mode, sim backend, and unsupervised mode display forecasts &
+  //    heat_shadow.dispatch without red fault alerts while keeping all actuation buttons disabled
+  {
+    const hShadow = makeHarness();
+    const { elements: el, device: dev, origin: org, context: ctx, content: txt } = hShadow;
+    dev.backend = "zont";
+    dev.supervised = true;
+    dev.read_only = true;
+    dev.automation = {
+      enabled: true,
+      healthy: false,
+      reason: "Ожидание запуска",
+      settings: { revision: 1, heat: true, pause: true, band: 0 },
+      native: {
+        revision: 2,
+        prepared: true,
+        enabled: true,
+        alarm: false,
+        checked: Math.floor(Date.now() / 1000),
+        temperatures: [36, 40, 44, 48, 50, 56],
+      },
+    };
+    dev.heat_shadow = {
+      dispatch: {
+        at: org,
+        active: true,
+        water_shadow: { heat: true, minutes: 20, supply: 48, peak: 52 },
+        actor: { at: org, version: 2, heat: true, supply: 44, water_sent: false },
+      },
+      flow: 44.2,
+      pza: 52,
+      prediction: Object.fromEntries([1, 3, 6].map(hr => [hr, { hold: 23.4, flame_minutes: 20 }])),
+      inertia: { hold: { 1: 23.3, 3: 23.5, 6: 23.7 }, water_10min: 44, updates: 1, skipped: 0 },
+    };
+    await vm.runInContext("refresh()", ctx);
+    assert.equal(el.get("problem").className, "alert", "read-only must not show red fault banner");
+    assert.equal(txt("problem"), "");
+    assert.match(txt("waterVote"), /Heat · 44\.0°/, "read-only must still render RL dispatch");
+    assert.match(txt("decisionOutcome"), /Agree: preset 44\.0°/);
+    assert.equal(txt("fc1"), "23.3°");
+    assert.match(el.get("thermal").innerHTML, /20 min/);
+    for (const id of ["switch", "directBtn", "nativeSave", "airNative", "boilerNative", "saveSettings", "allowBoth", "allowHeat", "allowPause", "bandChoice"]) {
+      assert.equal(el.get(id).disabled, true, `read-only must disable ${id}`);
+    }
+
+    // Switching read_only=false on live supervised ZONT with !healthy MUST show red fault banner & blank dispatch
+    dev.read_only = false;
+    await vm.runInContext("refresh()", ctx);
+    assert.equal(el.get("problem").className, "alert bad");
+    assert.match(txt("problem"), /supervisor/i);
+    assert.equal(txt("waterVote"), "No calculation");
+
+    // Virtual simulator backend (no automation/supervisor) must render forecasts & dispatch cleanly with disabled controls
+    dev.backend = "sim";
+    dev.supervised = false;
+    dev.read_only = false;
+    delete dev.automation;
+    await vm.runInContext("refresh()", ctx);
+    assert.equal(el.get("problem").className, "alert", "sim mode must not show red fault banner");
+    assert.equal(txt("problem"), "");
+    assert.match(txt("mode"), /Virtual House Simulator/);
+    assert.match(txt("waterVote"), /Heat · 44\.0°/);
+    assert.equal(txt("fc1"), "23.3°");
+    for (const id of ["switch", "directBtn", "nativeSave", "airNative", "boilerNative", "saveSettings", "allowBoth", "allowHeat", "allowPause", "bandChoice"]) {
+      assert.equal(el.get(id).disabled, true, `sim mode must disable ${id}`);
+    }
+
+    // Unsupervised ZONT mode (supervised=false, no automation) must also render cleanly with disabled controls
+    dev.backend = "zont";
+    dev.supervised = false;
+    dev.read_only = false;
+    await vm.runInContext("refresh()", ctx);
+    assert.equal(el.get("problem").className, "alert");
+    assert.equal(txt("problem"), "");
+    assert.match(txt("waterVote"), /Heat · 44\.0°/);
+    assert.equal(el.get("switch").disabled, true);
+    assert.equal(el.get("directBtn").disabled, true);
+  }
+
+  console.log("All ml-climate web portal & simulator tests passed (EN + RU)");
+})().catch(err => {
+  console.error(err);
+  process.exitCode = 1;
+});

@@ -1,0 +1,9 @@
+# Default builds stay portable across all x86-64 CPUs (including KVM qemu64 / x86-64-v2).
+# To opt into AVX2 + FMA + BMI2 on known modern hosts, build with:
+#   RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+#
+# [target.x86_64-unknown-linux-gnu]
+# rustflags = ["-C", "target-cpu=x86-64-v3"]
+#
+# [target.x86_64-pc-windows-msvc]
+# rustflags = ["-C", "target-cpu=x86-64-v3"]

@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tutorials — ml-climate Documentation</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="index.html">ml-climate</a>
+  <nav aria-label="Primary documentation">
+    <a href="index.html">Overview</a>
+    <a class="active" href="tutorials.html">Tutorials</a>
+    <a href="how-to.html">How-To Guides</a>
+    <a href="explanation.html">Explanation</a>
+    <a href="reference.html">Reference</a>
+    <a href="troubleshooting.html">Field Guide</a>
+  </nav>
+</header>
+
+<div class="shell">
+<aside class="sidebar" aria-label="On this page">
+  <h2>Tutorials</h2>
+  <ul>
+    <li><a class="current" href="#try-5min">1. Try in 5 minutes (no hardware)</a></li>
+    <li><a href="#build-run">Build and run a 7-day simulation</a></li>
+    <li><a href="#run-dashboard">Start the local web dashboard</a></li>
+    <li><a href="#first-cycle">2. Understanding your first heating cycle</a></li>
+    <li><a href="#glossary">Plain-English terms</a></li>
+    <li><a href="#cycle-walkthrough">Step-by-step winter cycle</a></li>
+    <li><a href="#override-safety">Showers, manual changes &amp; outages</a></li>
+  </ul>
+  <h2>Next Steps</h2>
+  <ul>
+    <li><a href="how-to.html">Deploy on a Linux VPS →</a></li>
+    <li><a href="explanation.html">Why thermostats overshoot →</a></li>
+  </ul>
+</aside>
+
+<main class="content">
+  <span class="eyebrow">Tutorials · Learning-oriented</span>
+  <h1>Getting Started Without Hardware</h1>
+  <p class="lead">
+    You do not need a boiler, a smart thermostat, or a cloud account to see how <code>ml-climate</code> works.
+    These two tutorials run entirely on your own computer using the built-in virtual house simulator.
+  </p>
+
+  <h2 id="try-5min">Tutorial 1: Try ml-climate in 5 minutes without hardware</h2>
+  <p>
+    Before you begin, install the Rust toolchain (<code>rustup</code>, Rust 1.85 or newer) and Git. You will build
+    <code>ml-climate</code> from source, run a 7-day simulated winter test, and open the live web dashboard.
+  </p>
+
+  <h3 id="build-run">1. Clone the repository and run a 7-day simulation</h3>
+  <p>Run these commands in a terminal:</p>
+  <pre><code>git clone https://github.com/ArtyomZemlyak/ml-climate.git
+cd ml-climate
+cargo run --release --bin ml-climate -- simulate --days 7</code></pre>
+  <p>
+    The simulator creates a virtual insulated house with a 4-store thermal model (representing radiator water,
+    room air, interior surfaces, and masonry mass) connected to a virtual OpenTherm boiler and a weather-compensated
+    supply curve. Within a few seconds, it prints a summary comparing the controller's tracking error against the
+    23 °C night / 24 °C day schedule:
+  </p>
+  <ul>
+    <li><strong>MAE</strong> (mean absolute error): average distance in °C between the room temperature and your target.</li>
+    <li><strong>p90</strong>: 90% of all 10-minute readings stay within this distance of the target.</li>
+    <li><strong>starts/day</strong>: how many times per day the boiler ignites (lower values reduce burner wear).</li>
+    <li><strong>min / max room</strong>: coldest and warmest indoor temperatures during the 7-day run.</li>
+  </ul>
+
+  <h3 id="run-dashboard">2. Start the local simulator daemon and open the dashboard</h3>
+  <p>
+    To inspect the web interface locally, copy the example configuration and start the daemon in simulator mode.
+    Because <code>config.example.json</code> sets <code>backend.kind</code> to <code>"sim"</code>, no external
+    network calls to a boiler controller are made.
+  </p>
+  <pre><code>cp config.example.json config.local.json
+cargo run --release --bin ml-climate -- daemon \
+  --config config.local.json \
+  --state ./sim-state \
+  --assets ./web</code></pre>
+  <p>
+    Open <code>http://127.0.0.1:8766/</code> in your browser. Use the <strong>EN / RU</strong> switch in the top-right
+    corner to toggle the interface language at any time.
+  </p>
+  <ol>
+    <li>Look at the four top KPI tiles: they stay visible across every tab and show live room temperature and target delta, current setpoint and next scheduled change, virtual OpenTherm boiler flow and flame state, and outdoor temperature with the PZA ceiling.</li>
+    <li>On the <strong>Overview</strong> tab, inspect the three-step <strong>Decision Pipeline</strong> card: step 1 shows the thermal safety model (ML), step 2 shows the reinforcement learning policy (RL v2), and step 3 shows the final bounded command sent to the boiler. Hover or tap any <code>(i)</code> badge for concise inline explanations.</li>
+    <li>Switch to the <strong>Control</strong> tab and click <strong>Open 24-hour schedule simulator</strong> (or open <code>http://127.0.0.1:8766/schedule.html</code>) to experiment with custom day/night schedules without touching any live settings.</li>
+    <li>Press <code>Ctrl+C</code> in your terminal when you are done.</li>
+  </ol>
+
+  <div class="callout note">
+    <strong class="label">Loopback-only by design</strong>
+    The dashboard binds strictly to <code>127.0.0.1:8766</code>. Other devices on your network cannot reach it
+    unless you intentionally put an authenticating reverse proxy (such as Caddy) or a private VPN in front of it.
+  </div>
+
+  <h2 id="first-cycle">Tutorial 2: Understanding your first heating cycle</h2>
+  <p>
+    This walkthrough is written for homeowners and non-programmers. It explains what the system is doing during a
+    normal winter evening and why its decisions look different from an ordinary wall thermostat.
+  </p>
+
+  <h3 id="glossary">Plain-English terms you will see on the dashboard</h3>
+  <ul>
+    <li><strong>OpenTherm</strong>: a two-way digital cable between your thermostat and boiler. Instead of only clicking the boiler ON or OFF like a light switch, OpenTherm asks the boiler for a specific water temperature (for example, 44 °C instead of 60 °C).</li>
+    <li><strong>PZA (weather-compensated curve)</strong>: a built-in table inside your boiler controller that sets the maximum water temperature based on outdoor air. At 0 °C outside it might allow 42 °C water; at −20 °C outside it allows 56 °C water. <code>ml-climate</code> never asks for hotter water than this curve allows.</li>
+    <li><strong>DHW (domestic hot water)</strong>: water for taps and showers. Whenever you open a hot tap, the boiler switches to DHW and <code>ml-climate</code> steps aside immediately.</li>
+    <li><strong>ML (machine learning) safety model</strong>: a physics-based mathematical model fitted to your house's past data. Every 10 minutes it forecasts where the room temperature will be in 1, 3, and 6 hours and checks whether a heating pulse risks overheating or freezing.</li>
+    <li><strong>RL (reinforcement learning) policy</strong>: a lightweight decision formula trained offline on thousands of simulated winter days to keep the room steady with minimal boiler starts.</li>
+    <li><strong>MAE (mean absolute error)</strong>: the average number of degrees your room drifted away from your schedule. Lower is steadier: 0.29 °C MAE means the room stays roughly twice as steady as a 0.56 °C MAE thermostat.</li>
+  </ul>
+
+  <h3 id="cycle-walkthrough">What happens during one 2-hour winter heating cycle</h3>
+  <ol>
+    <li>
+      <strong>17:50 — Room is 23.7 °C, target is 24.0 °C.</strong>
+      An ordinary thermostat with a ±0.3 °C deadband waits until 23.7 °C, then fires the boiler at full weather-curve
+      temperature (say, 52 °C). <code>ml-climate</code> notices the outdoor temperature is falling and starts earlier
+      with gentler 44 °C water for a 10-minute lease window.
+    </li>
+    <li>
+      <strong>18:10 — Room reaches 23.9 °C, radiators are warm.</strong>
+      Even though the room is still 0.1 °C <em>below</em> the 24.0 °C target, the RL policy calculates that the warm
+      water already inside your radiators and walls will carry the room up to 24.05 °C over the next hour. It issues a
+      10-minute <strong>Pause</strong> command so the boiler stops early instead of overheating the room to 24.6 °C.
+    </li>
+    <li>
+      <strong>18:20 — Checking the safety envelope.</strong>
+      Before sending any command, the ML thermal safety check verifies that pausing will not drop the 1-hour room
+      forecast more than 0.6 °C below target, and that heating will not push the 1-hour forecast more than 0.5 °C
+      above target or push boiler water above 62 °C. If a safety rule disagrees, <code>ml-climate</code> yields back to
+      your controller's native schedule.
+    </li>
+    <li>
+      <strong>20:00 — Preparing for the 21:00 night setback (23.0 °C).</strong>
+      <code>ml-climate</code> looks 3 hours ahead in your schedule. Starting at 18:00–19:00, it lets the room drift
+      gently downward toward 23.0 °C instead of firing one last big heating cycle at 20:40 that would keep the bedroom
+      too warm at bedtime.
+    </li>
+  </ol>
+
+  <h3 id="override-safety">What happens when you take a shower, turn the dial, or lose internet?</h3>
+  <ul>
+    <li><strong>You open a hot tap (DHW):</strong> The supervisor detects hot-water demand immediately, cancels any active ML water lease, and restores the native controller mode until hot-water heating finishes.</li>
+    <li><strong>You change the temperature manually on the thermostat or app:</strong> Manual owner input always wins. The supervisor detects the changed mode, stops issuing commands, and displays that manual control is active.</li>
+    <li><strong>Your server crashes or the internet drops:</strong> Every command sent by <code>ml-climate</code> carries a <strong>10-minute hardware countdown timer</strong> inside the thermostat itself. If the server disappears, the timer expires automatically within 10 minutes and your thermostat resumes its normal built-in heating schedule with zero intervention.</li>
+  </ul>
+
+  <div class="callout warn">
+    <strong class="label">Safety first</strong>
+    Never remove your boiler's factory temperature limits, pressure relief valve, or native thermostat schedule.
+    <code>ml-climate</code> is a bounded supervisory layer on top of your existing controller, not a replacement for
+    hardware safety interlocks.
+  </div>
+</main>
+</div>
+
+<footer class="siteFooter">
+  <span>ml-climate · Tutorials</span>
+  <span>Next: <a href="how-to.html">How-To Guides →</a></span>
+</footer>
+</body>
+</html>

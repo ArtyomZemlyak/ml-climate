@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reference — ml-climate Documentation</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="index.html">ml-climate</a>
+  <nav aria-label="Primary documentation">
+    <a href="index.html">Overview</a>
+    <a href="tutorials.html">Tutorials</a>
+    <a href="how-to.html">How-To Guides</a>
+    <a href="explanation.html">Explanation</a>
+    <a class="active" href="reference.html">Reference</a>
+    <a href="troubleshooting.html">Field Guide</a>
+  </nav>
+</header>
+
+<div class="shell">
+<aside class="sidebar" aria-label="Reference sections">
+  <h2>Reference</h2>
+  <ul>
+    <li><a class="current" href="#config">1. config.json Schema</a></li>
+    <li><a href="#cfg-top">Top-level &amp; Weather</a></li>
+    <li><a href="#cfg-safety">Schedule, PZA &amp; Safety</a></li>
+    <li><a href="#cfg-backend">HTTP &amp; Backends (sim / zont)</a></li>
+    <li><a href="#cli">2. CLI Commands &amp; Flags</a></li>
+    <li><a href="#http-api">3. HTTP API &amp; Security</a></li>
+    <li><a href="#policy-schema">4. RL v2 Policy JSON Schema</a></li>
+    <li><a href="#safety-invariants">5. Safety Invariants Checklist</a></li>
+  </ul>
+</aside>
+
+<main class="content">
+  <span class="eyebrow">Reference · Information-oriented</span>
+  <h1>Technical Reference</h1>
+  <p class="lead">
+    Exact schemas, CLI flags, HTTP endpoints, security headers, RL v2 policy format, and fail-closed hardware safety
+    invariants for <code>ml-climate</code>.
+  </p>
+
+  <!-- 1. config.json Schema -->
+  <h2 id="config">1. <code>config.json</code> Schema</h2>
+  <p>
+    <code>ml-climate</code> validates every field in <code>SiteConfig</code> at startup and refuses to start if any
+    value is missing, non-finite, or out of bounds. See <code>config.example.json</code> in the repository root for a
+    complete ready-to-run simulator configuration.
+  </p>
+
+  <h3 id="cfg-top">Top-level &amp; <code>weather</code></h3>
+  <div class="tableWrap">
+    <table>
+      <thead><tr><th>Key</th><th>Type</th><th>Default / Example</th><th>Valid Range &amp; Description</th></tr></thead>
+      <tbody>
+        <tr><td><code>site_name</code></td><td>string</td><td><code>"Example Nordic House"</code></td><td>Display label shown in the web dashboard header.</td></tr>
+        <tr><td><code>timezone_offset_hours</code></td><td>integer</td><td><code>2</code></td><td><code>-12..=14</code>. Fixed UTC offset used for hourly schedule lookups and chart timestamps.</td></tr>
+        <tr><td><code>weather.latitude</code></td><td>number</td><td><code>60.17</code></td><td><code>-90.0..=90.0</code>. Site latitude passed to Open-Meteo.</td></tr>
+        <tr><td><code>weather.longitude</code></td><td>number</td><td><code>24.94</code></td><td><code>-180.0..=180.0</code>. Site longitude passed to Open-Meteo.</td></tr>
+        <tr><td><code>weather.facade_azimuths</code></td><td>[int, int]</td><td><code>[-45, 135]</code></td><td>Two solar facade azimuth angles (degrees from south) for tilted irradiance forecasts.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="cfg-safety"><code>schedule</code>, <code>pza_curve</code> &amp; <code>safety</code></h3>
+  <div class="tableWrap">
+    <table>
+      <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Valid Range &amp; Description</th></tr></thead>
+      <tbody>
+        <tr><td><code>schedule.hourly_target_c</code></td><td>number[24]</td><td>23 °C (21–06h), 24 °C (06–21h)</td><td>24 values, each in <code>22.0..=25.0</code> in <code>0.5 °C</code> steps (index = local hour 0..23).</td></tr>
+        <tr><td><code>pza_curve.outside_c</code></td><td>number[]</td><td><code>[-40,-30,-20,-10,0,10,20]</code></td><td>≥ 2 strictly increasing finite outdoor temperature breakpoints (°C).</td></tr>
+        <tr><td><code>pza_curve.supply_c</code></td><td>number[]</td><td><code>[64,61.4,56.9,50.5,42.4,32.4,20.6]</code></td><td>Matching boiler supply-water ceiling temperatures (°C) for piecewise-linear interpolation.</td></tr>
+        <tr><td><code>safety.room_min_c</code></td><td>number</td><td><code>21.5</code></td><td><code>10.0..=30.0</code> (&lt; <code>room_max_c</code>). Hard lower indoor temperature limit for RL supervision.</td></tr>
+        <tr><td><code>safety.room_max_c</code></td><td>number</td><td><code>25.3</code></td><td><code>15.0..=35.0</code>. Hard upper indoor temperature limit for RL supervision.</td></tr>
+        <tr><td><code>safety.overtemp_margin_c</code></td><td>number</td><td><code>6.0</code></td><td><code>&gt; 0.0</code>. Early-release flow margin above desired preset during an active heat pulse (°C).</td></tr>
+        <tr><td><code>safety.overtemp_cap_c</code></td><td>number</td><td><code>63.0</code></td><td><code>35.0..=85.0</code>. Absolute boiler supply flow ceiling triggering immediate early release (°C).</td></tr>
+        <tr><td><code>safety.slot_window_secs</code></td><td>integer</td><td><code>240</code></td><td><code>30..=590</code>. Window at start of each 10-minute slot during which new commands may start.</td></tr>
+        <tr><td><code>safety.checked_window_secs</code></td><td>integer</td><td><code>300</code></td><td><code>30..=600</code>. Maximum observer frame age allowed for live control decisions.</td></tr>
+        <tr><td><code>safety.finish_grace_secs</code></td><td>integer</td><td><code>75</code></td><td><code>0..=180</code>. Final lease seconds where integer <code>time_left == 0</code> is treated as normal countdown.</td></tr>
+        <tr><td><code>safety.natural_grace_secs</code></td><td>integer</td><td><code>12</code></td><td>Read-only grace wait at natural hardware timer expiry before issuing an active restore.</td></tr>
+        <tr><td><code>safety.return_wait_secs</code></td><td>integer</td><td><code>24</code></td><td>Per-tick readback wait during schedule restoration (kept below systemd timeout).</td></tr>
+        <tr><td><code>safety.return_deadline_secs</code></td><td>integer</td><td><code>90</code></td><td><code>15..=300</code>. Total multi-tick return confirmation deadline before latching alarm lock.</td></tr>
+        <tr><td><code>safety.default_air_band_c</code></td><td>number</td><td><code>0.2</code></td><td>One of <code>0.1, 0.2, 0.3, 0.4, 0.5</code>. Expected native air hysteresis band (°C).</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="cfg-backend"><code>http</code> &amp; <code>backend</code> (<code>sim</code> / <code>zont</code>)</h3>
+  <div class="tableWrap">
+    <table>
+      <thead><tr><th>Key</th><th>Type</th><th>Default / Example</th><th>Description</th></tr></thead>
+      <tbody>
+        <tr><td><code>http.bind_host</code></td><td>string</td><td><code>"127.0.0.1"</code></td><td>Loopback interface address. Keep on <code>127.0.0.1</code> behind an authenticating proxy.</td></tr>
+        <tr><td><code>http.port</code></td><td>u16</td><td><code>8766</code></td><td>TCP port for the embedded HTTP/1.1 dashboard and JSON API (<code>1..=65535</code>).</td></tr>
+        <tr><td><code>backend.kind</code></td><td>string</td><td><code>"sim"</code></td><td>Active backend adapter: <code>"sim"</code> (virtual house) or <code>"zont"</code> (SMART 2.0 PRO).</td></tr>
+        <tr><td><code>backend.sim.*</code></td><td>object</td><td>See <code>config.example.json</code></td><td><code>initial_room_c</code>, <code>initial_water_c</code>, <code>initial_outside_c</code>, <code>air_band_c</code>, <code>boiler_band_c</code>, <code>supply_presets_c</code>.</td></tr>
+        <tr><td><code>backend.zont.device_id</code></td><td>integer</td><td><code>100001</code></td><td>ZONT controller numeric ID (positive integer).</td></tr>
+        <tr><td><code>backend.zont.device_type_code</code></td><td>string</td><td><code>"SMART20_PRO"</code></td><td>Expected hardware board type verified on every check.</td></tr>
+        <tr><td><code>backend.zont.air_circuit_id</code> / <code>boiler_circuit_id</code> / <code>dhw_circuit_id</code></td><td>integer</td><td><code>20001</code> / <code>20002</code> / <code>20003</code></td><td>Three distinct positive circuit IDs for room air heating, primary boiler, and domestic hot water (DHW).</td></tr>
+        <tr><td><code>backend.zont.air_circuit_name</code></td><td>string</td><td><code>"Heating"</code></td><td><strong>Exact hardware label</strong> of the room air heating circuit in ZONT. Verified verbatim on every read and restore; must match your controller's configured circuit name.</td></tr>
+        <tr><td><code>backend.zont.adapter_id</code> / <code>room_sensor_id</code> / <code>outside_sensor_id</code> / <code>boiler_room_sensor_id</code></td><td>integer</td><td><code>4001</code> / <code>4002</code> / <code>8001</code> / <code>8002</code></td><td>OpenTherm boiler adapter ID and three temperature sensor IDs.</td></tr>
+        <tr><td><code>backend.zont.normal_mode_id</code> / <code>schedule_timetable_id</code> / <code>pza_curve_id</code></td><td>integer</td><td><code>20100</code> / <code>20101</code> / <code>8010</code></td><td>Native schedule mode ID, timetable ID, and PZA weather curve ID on the controller.</td></tr>
+        <tr><td><code>backend.zont.normal_mode_name</code></td><td>string</td><td><code>"Schedule"</code></td><td><strong>Exact hardware label</strong> of the native schedule mode in ZONT. Verified verbatim on every read and emergency restore; must match your controller's mode name.</td></tr>
+        <tr><td><code>backend.zont.water_consumer_name</code></td><td>string</td><td><code>"ML Supply"</code></td><td><strong>Exact hardware label</strong> for the virtual direct-water consumer circuit created during <code>prepare</code> and verified on every supervisor tick.</td></tr>
+        <tr><td><code>backend.zont.paired_air_park_temp_c</code></td><td>number</td><td><code>22.0</code></td><td><code>15.0..=25.0</code>. Synthetic air target parked during paired ML pulses (masked in telemetry by <code>mode_id</code>).</td></tr>
+        <tr><td><code>backend.zont.supply_presets_c</code></td><td>int[]</td><td><code>[36,40,44,48,50,56]</code></td><td>Strictly increasing integer water presets in <code>30..=70</code> (°C). Optional <code>legacy_supply_presets_c</code> for migration.</td></tr>
+        <tr><td><code>backend.zont.water_min_temp_c</code> / <code>water_max_temp_c</code> / <code>boiler_max_temp_c</code></td><td>number</td><td><code>15.0</code> / <code>56.0</code> / <code>70.0</code></td><td>Virtual circuit minimum/maximum and hard boiler upper water limits (°C).</td></tr>
+        <tr><td><code>backend.zont.max_modes</code> / <code>memory_limit_pct</code> / <code>prepare_memory_limit_pct</code></td><td>integer</td><td><code>13</code> / <code>90</code> / <code>85</code></td><td>Hardware flash protection ceilings preventing mode overflow and memory exhaustion.</td></tr>
+        <tr><td><code>backend.zont.radio_dbm_min</code></td><td>number</td><td><code>-42.0</code></td><td>Radio signal health floor (dBm) for battery wireless room sensors.</td></tr>
+        <tr><td><code>backend.zont.reserved_mode_ids</code></td><td>int[]</td><td><code>[]</code></td><td>Additional user mode IDs that <code>prepare</code> must never overwrite.</td></tr>
+        <tr><td><code>backend.zont.legacy_trim_mode_id</code> / <code>legacy_trim_mode_name</code> / <code>legacy_trim_temp_c</code></td><td>int | string | number | null</td><td><code>null</code></td><td>Optional legacy air-trim mode ID, <strong>exact hardware label</strong>, and target temperature (°C). Verified during config checks and used solely for stranded-mode cleanup back to <code>normal_mode_id</code>.</td></tr>
+        <tr><td><code>backend.zont.require_schedule_match</code></td><td>bool</td><td><code>true</code></td><td>Require the controller's active schedule timetable to match <code>schedule.hourly_target_c</code> before enabling or issuing direct commands.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- 2. CLI Commands -->
+  <h2 id="cli">2. CLI Commands &amp; Flags</h2>
+  <div class="tableWrap">
+    <table>
+      <thead><tr><th>Subcommand</th><th>Flags</th><th>Purpose</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>ml-climate daemon</code></td>
+          <td><code>--config &lt;file&gt;</code>, <code>[--models &lt;dir&gt;]</code>, <code>[--state &lt;dir&gt;]</code>, <code>[--assets &lt;dir&gt;]</code>, <code>[--port &lt;u16&gt;]</code>, <code>[--supervised]</code>, <code>[--read-only]</code></td>
+          <td>Runs the 5-minute telemetry observer, adaptive 15–60s safety supervisor, and loopback HTTP/1.1 dashboard (<code>--state</code> defaults to <code>state</code>, <code>--assets</code> defaults to <code>web</code>; <code>--models</code> is required when <code>backend.kind == "zont"</code>). Pass <code>--read-only</code> to enforce a strict transport allowlist with zero writes.</td>
+        </tr>
+        <tr>
+          <td><code>ml-climate restore-only</code></td>
+          <td><code>--config &lt;file&gt;</code>, <code>--state &lt;dir&gt;</code></td>
+          <td>One-shot safety watchdog invoked by <code>ml-climate-restore.timer</code> (or manually during rollback) to clear any expired/active lease and verify schedule restoration.</td>
+        </tr>
+        <tr>
+          <td><code>ml-climate simulate</code></td>
+          <td><code>[--days &lt;N&gt;]</code>, <code>[--config &lt;file&gt;]</code>, <code>[--models &lt;dir&gt;]</code>, <code>[--json]</code></td>
+          <td>Runs the zero-hardware 4-store virtual house simulator (default <code>7</code> days) with synthetic default weights (or your trained <code>--models</code>) and prints MAE, p90, starts/day, and min/max room temp (optionally as JSON).</td>
+        </tr>
+        <tr>
+          <td><code>ml-climate smoke</code></td>
+          <td><code>--config &lt;file&gt;</code>, <code>[--models &lt;dir&gt;]</code></td>
+          <td>Loads and validates config plus all model JSON files (schema, dimensions, finite weights) and verifies pipeline execution without hardware I/O.</td>
+        </tr>
+        <tr>
+          <td><code>ml-climate bench</code></td>
+          <td><code>--config &lt;file&gt;</code>, <code>[--models &lt;dir&gt;]</code></td>
+          <td>Measures median inference latency for the full observer + ML pipeline, 16-corner gap recovery, and RL v2 policy evaluation.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p>
+    <strong>Environment variables:</strong> For the ZONT backend, prefer systemd <code>LoadCredential</code> via
+    <code>CREDENTIALS_DIRECTORY</code> containing <code>client</code> and <code>token</code> files (automatically falling
+    back to <code>zont-client</code> and <code>zont-token</code> if absent). For manual CLI invocations without
+    <code>CREDENTIALS_DIRECTORY</code>, set <code>ZONT_CLIENT</code> (contact email identifier) and
+    <code>ZONT_TOKEN</code> (API token) — never place tokens inside <code>config.json</code>. Setting
+    <code>ML_CLIMATE_SUPERVISED=1</code> (or legacy alias <code>ZONT_SUPERVISED=1</code>) is equivalent to passing
+    <code>--supervised</code>.
+  </p>
+
+  <!-- 3. HTTP API -->
+  <h2 id="http-api">3. HTTP API &amp; Security Contract</h2>
+  <p>
+    The embedded server runs on pure Rust stdlib sockets (<code>16</code> worker threads, <code>32</code>-slot bounded
+    accept queue, <code>8 s</code> total wall-clock read/write deadline, mandatory <code>Connection: close</code>). All
+    JSON responses serialize through <code>FiniteSerializer</code> (rejecting any <code>NaN</code> or
+    <code>±Infinity</code>).
+  </p>
+
+  <h3>Required Request Security Checks &amp; Response Headers</h3>
+  <ul>
+    <li><code>Host</code> must equal <code>127.0.0.1:&lt;port&gt;</code> (duplicate security headers → HTTP <code>403</code>).</li>
+    <li>For <code>POST</code> requests: <code>Origin</code> must equal <code>http://127.0.0.1:&lt;port&gt;</code>, <code>Sec-Fetch-Site</code> must not be <code>cross-site</code> or <code>same-site</code>, query strings are rejected (<code>403</code>), <code>Content-Type</code> must be <code>application/json</code>, <code>Transfer-Encoding</code> is rejected (<code>400</code>), and <code>Content-Length</code> must be <code>1..=512</code> bytes.</li>
+    <li>Header block cap: <code>8 KiB</code> / <code>64</code> headers max (exceeding returns HTTP <code>431</code>).</li>
+    <li>Every response includes <code>Cache-Control: no-store</code>, <code>X-Content-Type-Options: nosniff</code>, <code>Referrer-Policy: no-referrer</code>, and strict <code>Content-Security-Policy</code> with <code>frame-ancestors 'none'</code>.</li>
+  </ul>
+
+  <div class="tableWrap">
+    <table>
+      <thead><tr><th>Method &amp; Path</th><th>Status Codes</th><th>Payload &amp; Purpose</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /</code></td><td>200, 404</td><td>Serves <code>web/portal.html</code> (bilingual EN/RU live dashboard).</td></tr>
+        <tr><td><code>GET /schedule.html</code></td><td>200, 404</td><td>Serves <code>web/schedule.html</code> (local 24-hour what-if schedule simulator).</td></tr>
+        <tr><td><code>GET /replay.js</code></td><td>200, 404</td><td>Serves <code>web/replay.js</code> shared simulator library.</td></tr>
+        <tr><td><code>GET /10min.csv</code></td><td>200, 404</td><td>Recent 10-minute room, outdoor, and setpoint telemetry CSV for the dashboard chart.</td></tr>
+        <tr><td><code>GET /history-10min.csv</code></td><td>200, 404</td><td>Extended archived 10-minute telemetry CSV from the active device state directory when present.</td></tr>
+        <tr><td><code>GET /api/status</code></td><td>200</td><td>Full live telemetry frame: <code>site_name</code>, <code>timezone_offset_hours</code>, <code>supervised</code>, <code>read_only</code>, <code>backend</code>, <code>schedule</code>, <code>values</code>, <code>transition_v1</code>, <code>heat_shadow</code>, <code>recovery</code>, <code>thermal_history</code>, and <code>automation</code> (including <code>native</code> lease state and <code>settings</code>).</td></tr>
+        <tr><td><code>GET /api/accuracy</code></td><td>200</td><td>Aggregated rolling forecast accuracy summary loaded from <code>accuracy.json</code> (or <code>{}</code> before the first hourly score).</td></tr>
+        <tr><td><code>GET /api/accuracy?series=1</code></td><td>200, 503</td><td>Historical forecast series for 1h/3h/6h chart overlay and MAE scoring.</td></tr>
+        <tr><td><code>POST /api/automation</code></td><td>200, 400, 403, 409, 503</td><td>Accepts exactly one key: <code>{"enabled": bool}</code> (master switch), <code>{"settings": {"revision", "heat", "pause", "band"}}</code>, or <code>{"native": {"revision", "action": "prepare"|"start"|"arm"|"stop"|"check"|"bands", ...}}</code>. Uses optimistic concurrency on <code>revision</code> and <code>controller.lock</code> (<code>409 {"error":"busy"|"changed"|"unavailable"|"readonly"}</code>).</td></tr>
+        <tr><td><code>POST /api/schedule</code></td><td>200, 400, 409, 503</td><td>Validates and saves a 24-element hourly target schedule array (<code>22.0..=25.0</code> in <code>0.5 °C</code> steps; blocked with <code>409</code> in <code>--read-only</code> or locked supervised mode).</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- 4. RL Policy JSON Schema -->
+  <h2 id="policy-schema">4. RL v2 Policy JSON Schema (<code>supply-v2.json</code>)</h2>
+  <p>
+    The offline trainer (<code>tools/train_policy.py</code> + <code>tools/evaluate_policy.py</code>) exports a single
+    compact JSON artifact loaded and strictly validated by <code>climate_core::models::direct_actor::is_valid_v2_model</code>:
+  </p>
+  <pre><code>{
+  "version": 2,
+  "features": [
+    "offset", "error", "rate", "fast", "slow", "cold", "wind", "sun", "on",
+    "residual", "next_hour", "hours_1_3", "hours_3_5", "hours_5_6",
+    "weather_trend", "se_forecast", "nw_forecast", "water_excess", "stored_gradient"
+  ],
+  "weights": [
+    [ /* 19 finite floats: demand head (heat if score &gt;= 0.0 when dwell &gt;= 3) */ ],
+    [ /* 19 finite floats: supply head (clipped 30..=70 °C, ±4 °C ramp while heating) */ ]
+  ],
+  "coef": [ /* 7 finite floats: 2-store thermal drift coefficients for causal observer */ ],
+  "limits": [30, 70],
+  "step": 1
+}</code></pre>
+
+  <div class="tableWrap">
+    <table>
+      <thead><tr><th>#</th><th>Feature Name</th><th>Formula</th><th>Physical Sign Constraint</th></tr></thead>
+      <tbody>
+        <tr><td>0</td><td><code>offset</code></td><td><code>1.0</code></td><td>Bias intercept</td></tr>
+        <tr><td>1</td><td><code>error</code></td><td><code>round_1(r) - goal</code></td><td><code>w_ask[1] &lt; 0</code>, <code>w_cap[1] &lt; 0</code></td></tr>
+        <tr><td>2</td><td><code>rate</code></td><td><code>round_1(r) - round_1(r_1h_ago)</code></td><td><code>w_ask[2] &lt; 0</code>, <code>w_cap[2] &lt; 0</code></td></tr>
+        <tr><td>3</td><td><code>fast</code></td><td><code>(fast_1h_store - 12) / 12</code></td><td><code>w_cap[3] &lt; 0</code></td></tr>
+        <tr><td>4</td><td><code>slow</code></td><td><code>(slow_4h_store - 12) / 12</code></td><td><code>w_ask[4] &lt; 0</code>, <code>w_cap[4] &lt; 0</code></td></tr>
+        <tr><td>5</td><td><code>cold</code></td><td><code>(-outdoor_c - 5) / 15</code></td><td><code>0 &lt; w_cap[5] &lt;= 9.5</code></td></tr>
+        <tr><td>6</td><td><code>wind</code></td><td><code>(wind_kmh - 10) * (24 - outdoor_c) / 360</code></td><td>Learned</td></tr>
+        <tr><td>7</td><td><code>sun</code></td><td><code>facade_1_wm2 / 300</code></td><td>Learned</td></tr>
+        <tr><td>8</td><td><code>on</code></td><td><code>was_heating - 0.5</code></td><td>Learned hysteresis</td></tr>
+        <tr><td>9</td><td><code>residual</code></td><td><code>causal_observer_c_per_hr / 0.12</code></td><td><code>w_ask[9] &lt; 0</code>, <code>w_cap[9] &lt; 0</code></td></tr>
+        <tr><td>10–13</td><td><code>next_hour</code> .. <code>hours_5_6</code></td><td>Mean future schedule target − current <code>goal</code></td><td>Anticipatory pre-heat / pre-cool</td></tr>
+        <tr><td>14–16</td><td><code>weather_trend</code>, <code>se_forecast</code>, <code>nw_forecast</code></td><td>4-hour Open-Meteo temperature delta &amp; facade solar means</td><td>Weather feedforward</td></tr>
+        <tr><td>17</td><td><code>water_excess</code></td><td><code>(flow_c - round_1(r) - 20) / 20</code></td><td>Boiler state feedback</td></tr>
+        <tr><td>18</td><td><code>stored_gradient</code></td><td><code>(fast - slow) / 12</code></td><td>Radiator-vs-masonry gradient</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- 5. Safety Invariants -->
+  <h2 id="safety-invariants">5. Hardware Safety Invariants Checklist</h2>
+  <p>Every release build is verified by unit and integration tests against these invariants:</p>
+  <ul>
+    <li><strong>Zero <code>unsafe</code> Rust:</strong> <code>#![forbid(unsafe_code)]</code> enforced in every crate.</li>
+    <li><strong>Fail-closed numerics:</strong> Every <code>NaN</code>, <code>±Inf</code>, <code>null</code>, boolean-for-number, or out-of-range reading rejects actuation cleanly; JSON output passes through <code>FiniteSerializer</code>.</li>
+    <li><strong>Hard indoor bounds:</strong> Active commands require <code>room_min_c &lt; room &lt; room_max_c</code> (default <code>21.5..25.3 °C</code>).</li>
+    <li><strong>Weather-curve (PZA) ceiling:</strong> Quantized supply presets never exceed <code>floor(pza(outside) - 0.1)</code>; nearest preset ≤ cap breaks ties downward.</li>
+    <li><strong>ML thermal safety envelope:</strong> Heating is vetoed if predicted peak flow ≥ <code>62 °C</code> or 1h forecast &gt; <code>max_3h_goal + 0.5 °C</code>; pause is vetoed if 1h forecast &lt; <code>min_3h_goal - 0.6 °C</code>.</li>
+    <li><strong>Bounded 10-minute hardware lease:</strong> Timed commands always carry a controller-side 600-second expiration (never scoped permanent overrides).</li>
+    <li><strong>Two-tier restoration confirmation:</strong> 24-second per-tick verification with 90-second total deadline before alarm lockout; backed up by 2-minute <code>ml-climate-restore.timer</code>.</li>
+    <li><strong>DHW and manual override supremacy:</strong> Active hot-water demand or owner thermostat intervention immediately yields to the native controller.</li>
+    <li><strong>Flash wear &amp; memory ceiling:</strong> Mode creation refuses to exceed <code>prepare_memory_limit_pct</code> (85%), <code>memory_limit_pct</code> (90%), or <code>max_modes</code> (13), and reuses existing slots in place.</li>
+    <li><strong>Cross-process serialization &amp; crash durability:</strong> All controller I/O holds OS <code>File::lock</code> on <code>controller.lock</code>; all JSON writes use atomic temp-file rename with parent directory <code>fsync</code>.</li>
+    <li><strong>Read-only transport barrier:</strong> <code>--read-only</code> enforces an explicit HTTP allowlist preventing any write request or state mutation.</li>
+  </ul>
+</main>
+</div>
+
+<footer class="siteFooter">
+  <span>ml-climate · Reference</span>
+  <span><a href="explanation.html">← Explanation</a> · <a href="troubleshooting.html">Field Guide →</a></span>
+</footer>
+</body>
+</html>

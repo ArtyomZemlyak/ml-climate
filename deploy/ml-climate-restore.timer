@@ -1,0 +1,11 @@
+[Unit]
+Description=Run ml-climate independent backup restore watchdog every 2 minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=120s
+AccuracySec=15s
+Unit=ml-climate-restore.service
+
+[Install]
+WantedBy=timers.target
