@@ -1256,3 +1256,67 @@ pub fn live_tick(
     }
     Ok(result)
 }
+
+/// Read-only snapshot of live 4-store NLMS online weight calibration for `/api/learning`.
+#[derive(Debug, Clone, Serialize)]
+pub struct NlmsLearningSnapshot {
+    pub at: i64,
+    pub learned: i64,
+    pub skipped: i64,
+    pub weights: BTreeMap<String, [f64; 6]>,
+    pub scores: BTreeMap<String, ScoreRow>,
+}
+
+/// Read `thermal-learning-v1.json` safely without mutating disk (returns `None` if absent or corrupt).
+pub fn read_nlms_snapshot(folder: &Path) -> Option<NlmsLearningSnapshot> {
+    let state: LearningState = read_json_opt(&folder.join("thermal-learning-v1.json"))
+        .ok()
+        .flatten()?;
+    if state.version != 1 {
+        return None;
+    }
+    let mut weights = BTreeMap::new();
+    for (k, wt) in &state.weights {
+        if matches!(k.as_str(), "1" | "3" | "6") && wt.iter().all(|v| v.is_finite()) {
+            let mut rounded = [0.0; 6];
+            for (dst, &src) in rounded.iter_mut().zip(wt.iter()) {
+                *dst = round_digits(src, 4);
+            }
+            weights.insert(k.clone(), rounded);
+        }
+    }
+    let mut scores = BTreeMap::new();
+    for (k, &(cnt, a, b, c)) in &state.metrics {
+        if !matches!(k.as_str(), "1" | "3" | "6")
+            || cnt < 0
+            || !a.is_finite()
+            || !b.is_finite()
+            || !c.is_finite()
+        {
+            continue;
+        }
+        let mae = if cnt > 0 {
+            let nf = cnt as f64;
+            let row = [
+                round_digits(a / nf, 4),
+                round_digits(b / nf, 4),
+                round_digits(c / nf, 4),
+            ];
+            if row.iter().all(|v| v.is_finite()) {
+                Some(row)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        scores.insert(k.clone(), ScoreRow { n: cnt, mae });
+    }
+    Some(NlmsLearningSnapshot {
+        at: state.at,
+        learned: state.learned,
+        skipped: state.skipped,
+        weights,
+        scores,
+    })
+}

@@ -18,7 +18,7 @@
 use crate::config::{goal_at, read_json_opt, round_digits, save_json_atomic, ClimateError, PzaCurve, Result};
 use crate::models::direct_actor::{context, eval_policy, observer_update, round_1, ActorModel, FEATURES_V2, LIMITS_V2};
 use crate::models::heat::{nan_max, np_clip, ThermalGrid};
-use crate::models::heat_plan::{state_at, DECAY};
+use crate::models::heat_plan::{relay, state_at, DECAY};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -51,11 +51,14 @@ pub const FEATURES_V3: [&str; 24] = [
 ];
 
 pub const ONLINE_RL_STATE_FILE: &str = "online-rl-v1.json";
+pub const RETRAIN_HISTORY_FILE: &str = "retrain-history.json";
 
 const GAIN_MIN: f64 = 0.68;
 const GAIN_MAX: f64 = 1.35;
 const BIAS_MAX: f64 = 0.28;
 const MAX_RING_24H: usize = 144;
+pub const MAX_RLS_HISTORY: usize = 72;
+pub const MAX_RETRAIN_HISTORY: usize = 12;
 
 /// Condensing / flue-loss gas burn energy proxy for one 10-minute step.
 /// Proportional to delivered water-to-room delta divided by boiler thermal efficiency
@@ -78,6 +81,21 @@ pub struct OnlineRlStepMetric {
     pub started: bool,
 }
 
+/// One clean 1-hour RLS adaptation milestone persisted for the live Learning UI chart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnlineRlHistoryPoint {
+    pub stamp: i64,
+    pub gain_hat: f64,
+    pub bias_hat: f64,
+    pub h_1h: f64,
+    pub innov: f64,
+    pub kind: String,
+    #[serde(default)]
+    pub mae_24h: Option<f64>,
+    #[serde(default)]
+    pub gas_24h: f64,
+}
+
 /// Persistent state of the live Orthogonal 1-Hour Integral RLS plant estimator and gas/comfort tracker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnlinePlantRls {
@@ -98,6 +116,8 @@ pub struct OnlinePlantRls {
     pub gas_index_total: f64,
     #[serde(default)]
     pub ring_24h: VecDeque<OnlineRlStepMetric>,
+    #[serde(default)]
+    pub history: VecDeque<OnlineRlHistoryPoint>,
 }
 
 impl Default for OnlinePlantRls {
@@ -125,6 +145,7 @@ impl OnlinePlantRls {
             skipped_dirty: 0,
             gas_index_total: 0.0,
             ring_24h: VecDeque::with_capacity(MAX_RING_24H),
+            history: VecDeque::with_capacity(MAX_RLS_HISTORY),
         }
     }
 
@@ -135,6 +156,9 @@ impl OnlinePlantRls {
             Ok(Some(mut st)) if st.is_sane() => {
                 while st.ring_24h.len() > MAX_RING_24H {
                     st.ring_24h.pop_front();
+                }
+                while st.history.len() > MAX_RLS_HISTORY {
+                    st.history.pop_front();
                 }
                 st
             }
@@ -175,6 +199,22 @@ impl OnlinePlantRls {
                     && m.gas.is_finite()
                     && (0.0..=500.0).contains(&m.gas)
             })
+            && self.history.len() <= MAX_RLS_HISTORY
+            && self.history.iter().all(|h| {
+                h.stamp >= 0
+                    && h.gain_hat.is_finite()
+                    && (GAIN_MIN..=GAIN_MAX).contains(&h.gain_hat)
+                    && h.bias_hat.is_finite()
+                    && (-BIAS_MAX..=BIAS_MAX).contains(&h.bias_hat)
+                    && h.h_1h.is_finite()
+                    && h.h_1h.abs() <= 100.0
+                    && h.innov.is_finite()
+                    && h.innov.abs() <= 10.0
+                    && matches!(h.kind.as_str(), "heat" | "idle")
+                    && h.mae_24h.is_none_or(|m| m.is_finite() && (0.0..=50.0).contains(&m))
+                    && h.gas_24h.is_finite()
+                    && (0.0..=1e6).contains(&h.gas_24h)
+            })
     }
 
     /// Fail-closed live gain estimate (returns `1.0` if state is corrupted).
@@ -200,10 +240,16 @@ impl OnlinePlantRls {
     /// Apply one 1-hour orthogonal integral RLS update on a clean 6-step window.
     #[inline]
     pub fn apply_hour_block(&mut self, h_1h: f64, b_1h: f64, r_1h: f64) {
+        self.apply_hour_block_at(self.last_stamp, h_1h, b_1h, r_1h);
+    }
+
+    /// Apply one 1-hour orthogonal integral RLS update and append a clean history milestone when `stamp > 0`.
+    pub fn apply_hour_block_at(&mut self, stamp: i64, h_1h: f64, b_1h: f64, r_1h: f64) {
         if !h_1h.is_finite() || !b_1h.is_finite() || !r_1h.is_finite() {
             self.skipped_dirty = self.skipped_dirty.saturating_add(1);
             return;
         }
+        let mut updated: Option<(&'static str, f64)> = None;
         if h_1h >= 0.25 {
             let y_g = r_1h - b_1h - self.bias_hat;
             let innov_g = (y_g - self.gain_hat * h_1h).clamp(-0.45, 0.45);
@@ -212,6 +258,7 @@ impl OnlinePlantRls {
             self.gain_hat = (0.996 * self.gain_hat + 0.004 * 1.0 + k_g * innov_g).clamp(GAIN_MIN, GAIN_MAX);
             self.p_gain = ((1.0 - k_g * h_1h) * self.p_gain / lam_g).clamp(0.002, 0.08);
             self.hours_heating = self.hours_heating.saturating_add(1);
+            updated = Some(("heat", innov_g));
         } else if h_1h <= 0.12 {
             let y_b = r_1h - b_1h - self.gain_hat * h_1h;
             let innov_b = (y_b - self.bias_hat).clamp(-0.35, 0.35);
@@ -220,6 +267,37 @@ impl OnlinePlantRls {
             self.bias_hat = (0.97 * self.bias_hat + k_b * innov_b).clamp(-BIAS_MAX, BIAS_MAX);
             self.p_bias = ((1.0 - k_b) * self.p_bias / lam_b).clamp(0.001, 0.04);
             self.hours_idle = self.hours_idle.saturating_add(1);
+            updated = Some(("idle", innov_b));
+        }
+        if let Some((kind, innov)) = updated
+            && stamp > 0
+        {
+            let n24 = self.ring_24h.len();
+            let mae_24h = if n24 > 0 {
+                Some(round_digits(
+                    self.ring_24h.iter().map(|m| m.abs_err).sum::<f64>() / (n24 as f64),
+                    3,
+                ))
+            } else {
+                None
+            };
+            let gas_24h = round_digits(
+                self.ring_24h.iter().map(|m| m.gas).sum::<f64>().min(1e6),
+                1,
+            );
+            if self.history.len() >= MAX_RLS_HISTORY {
+                self.history.pop_front();
+            }
+            self.history.push_back(OnlineRlHistoryPoint {
+                stamp,
+                gain_hat: round_digits(self.gain_hat, 4),
+                bias_hat: round_digits(self.bias_hat, 4),
+                h_1h: round_digits(h_1h.clamp(-100.0, 100.0), 3),
+                innov: round_digits(innov, 4),
+                kind: kind.into(),
+                mae_24h,
+                gas_24h,
+            });
         }
     }
 
@@ -308,7 +386,7 @@ impl OnlinePlantRls {
             if self.acc_dirty {
                 self.skipped_dirty = self.skipped_dirty.saturating_add(1);
             } else {
-                self.apply_hour_block(self.acc_heat, self.acc_base, self.acc_real);
+                self.apply_hour_block_at(stamp, self.acc_heat, self.acc_base, self.acc_real);
             }
             self.acc_steps = 0;
             self.acc_heat = 0.0;
@@ -643,6 +721,260 @@ pub fn upgrade_v2_to_v3_init(v2: &ActorModel) -> Result<ActorModel> {
         limits: Some(vec![LIMITS_V2.0, LIMITS_V2.1]),
         step: Some(1),
     })
+}
+
+/// Side-by-side 6-hour closed-loop trajectories comparing:
+/// 1. `rl`: active RL v3/v2 policy + discrete PZA-capped presets,
+/// 2. `native`: standard thermostat relay (`air_band`) + schedule + PZA,
+/// 3. `no_heat`: passive cooling with boiler OFF for 6 hours.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForecastScenarios {
+    pub at: i64,
+    pub model_version: i64,
+    pub hours: [u8; 6],
+    pub rl: [f64; 6],
+    pub native: [f64; 6],
+    pub no_heat: [f64; 6],
+    pub rl_heat_min_6h: u16,
+    pub native_heat_min_6h: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rl_next_supply: Option<f64>,
+}
+
+/// Simulate 3 deterministic 6-hour room trajectories (`rl`, `native`, `no_heat`) from the same
+/// live thermal state `s0` using the live RLS `gain_hat` and `bias_hat`. Returns `None` on any non-finite input.
+#[allow(clippy::too_many_arguments)]
+pub fn forecast_scenarios(
+    stamp: i64,
+    s0: [f64; 5],
+    lag_ring0: [f64; 6],
+    w_future: &[[f64; 5]],
+    actor: &ActorModel,
+    coef: &[f64; 7],
+    rls: Option<&OnlinePlantRls>,
+    obs0: f64,
+    prev_cap0: f64,
+    dwell0: usize,
+    air_band: f64,
+    schedule: &[f64; 24],
+    tz_offset_hours: i32,
+    pza_curve: &PzaCurve,
+    presets: &[f64],
+) -> Option<ForecastScenarios> {
+    if w_future.len() < 37
+        || !s0.iter().all(|v| v.is_finite())
+        || !lag_ring0.iter().all(|v| v.is_finite())
+        || !coef.iter().all(|v| v.is_finite())
+        || !obs0.is_finite()
+        || !air_band.is_finite()
+        || !w_future[..37].iter().all(|r| r.iter().all(|v| v.is_finite()))
+    {
+        return None;
+    }
+
+    let mut sorted_presets: Vec<f64> = presets
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && (LIMITS_V2.0..=LIMITS_V2.1).contains(v))
+        .collect();
+    sorted_presets.sort_by(|a, b| a.total_cmp(b));
+    sorted_presets.dedup();
+
+    let gain = rls.map(|r| r.safe_gain()).unwrap_or(1.0);
+    let bias_hat = rls.map(|r| r.safe_bias()).unwrap_or(0.0);
+    let bias_step = bias_hat / 6.0;
+
+    // 1. Closed-loop RL v3/v2 trajectory
+    let mut s_rl = s0;
+    let mut obs_rl = obs0.clamp(-0.32, 0.32);
+    let mut prev_cap = if prev_cap0.is_finite() { prev_cap0 } else { 0.0 };
+    let mut dwell = dwell0.max(1);
+    let mut ring = lag_ring0;
+    let mut rl_pts = [0.0; 6];
+    let mut rl_heat_min_6h = 0u16;
+    let mut rl_next_supply: Option<f64> = None;
+
+    // 2. Native thermostat relay + PZA trajectory
+    let mut s_nat = s0;
+    let mut nat_pts = [0.0; 6];
+    let mut native_heat_min_6h = 0u16;
+
+    // 3. Passive cooling (boiler OFF) trajectory
+    let mut s_off = s0;
+    let mut off_pts = [0.0; 6];
+
+    let mut w_win = [[0.0; 5]; 25];
+    for j in 0..36 {
+        let t_step = stamp + (j as i64) * 600;
+        let met_now = w_future[j];
+        let met_next = w_future[j + 1];
+        for k in 0..25 {
+            let idx = (j + k).min(36);
+            w_win[k] = w_future[idx];
+        }
+        let ctx = context(t_step, &w_win, schedule, tz_offset_hours);
+        let pza_now = (pza_curve.eval(met_now[0]) - 0.1).floor();
+
+        // RL step
+        let (raw_call, raw_cap) = eval_actor_any(
+            actor,
+            s_rl,
+            ring[j % 6],
+            met_now,
+            ctx,
+            obs_rl,
+            prev_cap,
+            dwell,
+            gain,
+            bias_hat,
+            if pza_now.is_finite() { pza_now } else { 48.0 },
+        );
+        ring[j % 6] = s_rl[0];
+        let eff_cap = pza_preset_cap(raw_cap, met_now[0], raw_call, &sorted_presets, pza_curve);
+        let eff_call = raw_call && eff_cap > 0.0;
+        let was_rl = s_rl[3] > 0.5;
+        let before_rl = s_rl;
+        let (next_rl, _) = step_delayed_2store(
+            s_rl,
+            met_next,
+            eff_call,
+            eff_cap,
+            coef,
+            gain,
+            bias_step,
+            0.88,
+            s_rl[1],
+            0.0,
+        );
+        s_rl = next_rl;
+        obs_rl = observer_update(obs_rl, before_rl[0], before_rl[1], before_rl[2], s_rl[0], met_next, coef);
+        dwell = if eff_call == was_rl { dwell + 1 } else { 1 };
+        prev_cap = eff_cap;
+        if eff_call {
+            rl_heat_min_6h = rl_heat_min_6h.saturating_add(10);
+            if rl_next_supply.is_none() {
+                rl_next_supply = Some(round_digits(eff_cap, 1));
+            }
+        }
+
+        // Native relay step
+        let goal_now = goal_at(schedule, tz_offset_hours, t_step);
+        let nat_call = relay(s_nat[0], s_nat[3], goal_now, air_band);
+        let nat_cap = if nat_call && pza_now.is_finite() && pza_now > 20.0 {
+            pza_now.min(LIMITS_V2.1)
+        } else {
+            0.0
+        };
+        let nat_eff = nat_call && nat_cap > 0.0;
+        let (next_nat, _) = step_delayed_2store(
+            s_nat,
+            met_next,
+            nat_eff,
+            nat_cap,
+            coef,
+            gain,
+            bias_step,
+            0.88,
+            s_nat[1],
+            0.0,
+        );
+        s_nat = next_nat;
+        if nat_eff {
+            native_heat_min_6h = native_heat_min_6h.saturating_add(10);
+        }
+
+        // Passive cooling step (boiler OFF)
+        let (next_off, _) = step_delayed_2store(
+            s_off,
+            met_next,
+            false,
+            0.0,
+            coef,
+            gain,
+            bias_step,
+            0.88,
+            s_off[1],
+            0.0,
+        );
+        s_off = next_off;
+
+        if (j + 1) % 6 == 0 {
+            let h_idx = j / 6;
+            if !s_rl[0].is_finite() || !s_nat[0].is_finite() || !s_off[0].is_finite() {
+                return None;
+            }
+            rl_pts[h_idx] = round_digits(s_rl[0], 2);
+            nat_pts[h_idx] = round_digits(s_nat[0], 2);
+            off_pts[h_idx] = round_digits(s_off[0], 2);
+        }
+    }
+
+    Some(ForecastScenarios {
+        at: stamp,
+        model_version: actor.version,
+        hours: [1, 2, 3, 4, 5, 6],
+        rl: rl_pts,
+        native: nat_pts,
+        no_heat: off_pts,
+        rl_heat_min_6h,
+        native_heat_min_6h,
+        rl_next_supply,
+    })
+}
+
+/// Compact persisted record of a `ml-climate retrain` run for the Learning UI audit table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrainHistoryEntry {
+    pub at: i64,
+    pub promoted: bool,
+    #[serde(default)]
+    pub gate_passed: bool,
+    pub promote_requested: bool,
+    pub weather_coverage_pct: f64,
+    pub train_steps: usize,
+    pub val_days: usize,
+    pub incumbent_mae_c: f64,
+    pub candidate_mae_c: f64,
+    pub incumbent_w05_pct: f64,
+    pub candidate_w05_pct: f64,
+    pub candidate_frost_over25_pct: f64,
+    pub candidate_max_starts_day: f64,
+    pub improvement_pct: f64,
+    pub gate_reason: String,
+}
+
+pub fn load_retrain_history(folder: &Path) -> Vec<RetrainHistoryEntry> {
+    match read_json_opt::<Vec<RetrainHistoryEntry>>(&folder.join(RETRAIN_HISTORY_FILE)) {
+        Ok(Some(mut items)) => {
+            items.retain(|e| {
+                e.at >= 0
+                    && e.weather_coverage_pct.is_finite()
+                    && e.incumbent_mae_c.is_finite()
+                    && e.candidate_mae_c.is_finite()
+                    && e.incumbent_w05_pct.is_finite()
+                    && e.candidate_w05_pct.is_finite()
+                    && e.candidate_frost_over25_pct.is_finite()
+                    && e.candidate_max_starts_day.is_finite()
+                    && e.improvement_pct.is_finite()
+            });
+            if items.len() > MAX_RETRAIN_HISTORY {
+                let drop_n = items.len() - MAX_RETRAIN_HISTORY;
+                items.drain(0..drop_n);
+            }
+            items
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn append_retrain_history_atomic(folder: &Path, entry: RetrainHistoryEntry) -> Result<()> {
+    let mut items = load_retrain_history(folder);
+    items.push(entry);
+    if items.len() > MAX_RETRAIN_HISTORY {
+        let drop_n = items.len() - MAX_RETRAIN_HISTORY;
+        items.drain(0..drop_n);
+    }
+    save_json_atomic(&folder.join(RETRAIN_HISTORY_FILE), &items)
 }
 
 // ============================================================================
@@ -2066,5 +2398,129 @@ mod tests {
         assert!(rep.incumbent.composite_cost.is_finite());
         assert!(rep.candidate.composite_cost.is_finite());
         assert!(rep.fitted_coef[3] >= 0.0 && rep.fitted_coef[4] >= 0.0);
+    }
+
+    #[test]
+    fn forecast_scenarios_separates_rl_native_and_no_heat_and_rejects_nan() {
+        let coef = [0.002, 0.036, 0.004, 0.014, 0.015, 0.012, 0.005];
+        let mut w_ask = vec![0.0; 19];
+        let mut w_cap = vec![0.0; 19];
+        w_ask[0] = -0.15;
+        w_ask[1] = -2.0;
+        w_cap[0] = 46.0;
+        w_cap[1] = -8.0;
+        let actor = ActorModel {
+            version: 2,
+            features: crate::models::direct_actor::FEATURES_V2
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            limits: Some(vec![30.0, 70.0]),
+            step: Some(1),
+            weights: vec![w_ask, w_cap],
+            coef: coef.to_vec(),
+        };
+        let pza = PzaCurve::default();
+        let sched = [23.5; 24];
+        let w_cold = [[-16.0, 6.0, 80.0, 0.0, 0.0]; 37];
+        let s0 = [22.9, 6.0, 6.0, 0.0, 32.0];
+        let ring = [23.0; 6];
+        let rls = OnlinePlantRls::new();
+        let presets = [36.0, 40.0, 44.0, 48.0, 50.0, 56.0];
+
+        let sc = forecast_scenarios(
+            1_767_225_600,
+            s0,
+            ring,
+            &w_cold,
+            &actor,
+            &coef,
+            Some(&rls),
+            0.0,
+            0.0,
+            3,
+            0.2,
+            &sched,
+            3,
+            &pza,
+            &presets,
+        )
+        .expect("valid forecast_scenarios");
+        assert_eq!(sc.hours, [1, 2, 3, 4, 5, 6]);
+        assert!(sc.rl.iter().all(|v| v.is_finite()));
+        assert!(sc.native.iter().all(|v| v.is_finite()));
+        assert!(sc.no_heat.iter().all(|v| v.is_finite()));
+        assert!(sc.rl_heat_min_6h > 0, "cold room below goal must schedule RL heat");
+        assert!(
+            sc.no_heat[5] < sc.rl[5],
+            "passive cooling ({}) must end colder than RL ({})",
+            sc.no_heat[5],
+            sc.rl[5]
+        );
+        // NaN state fails closed to None
+        assert!(forecast_scenarios(
+            1_767_225_600,
+            [f64::NAN, 6.0, 6.0, 0.0, 32.0],
+            ring,
+            &w_cold,
+            &actor,
+            &coef,
+            Some(&rls),
+            0.0,
+            0.0,
+            3,
+            0.2,
+            &sched,
+            3,
+            &pza,
+            &presets,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn rls_history_caps_at_72_and_retrain_history_roundtrips() {
+        let mut rls = OnlinePlantRls::new();
+        for i in 0..85i64 {
+            rls.apply_hour_block_at(1_767_225_600 + i * 3600, 0.4, -0.1, 0.35);
+        }
+        assert_eq!(rls.history.len(), MAX_RLS_HISTORY);
+        assert!(rls.is_sane());
+        assert_eq!(rls.history.back().unwrap().kind, "heat");
+
+        let dir = std::env::temp_dir().join(format!(
+            "ml_climate_retrain_hist_{}_{}",
+            std::process::id(),
+            crate::config::unix_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..15i64 {
+            append_retrain_history_atomic(
+                &dir,
+                RetrainHistoryEntry {
+                    at: 1_767_225_600 + i * 86_400,
+                    promoted: i == 14,
+                    gate_passed: i >= 10,
+                    promote_requested: i == 14,
+                    weather_coverage_pct: 82.5,
+                    train_steps: 2400,
+                    val_days: 7,
+                    incumbent_mae_c: 0.31,
+                    candidate_mae_c: 0.28,
+                    incumbent_w05_pct: 86.0,
+                    candidate_w05_pct: 91.0,
+                    candidate_frost_over25_pct: 0.0,
+                    candidate_max_starts_day: 4.5,
+                    improvement_pct: 2.4,
+                    gate_reason: "OK".into(),
+                },
+            )
+            .unwrap();
+        }
+        let loaded = load_retrain_history(&dir);
+        assert_eq!(loaded.len(), MAX_RETRAIN_HISTORY);
+        assert!(loaded.last().unwrap().promoted);
+        assert!(loaded.last().unwrap().gate_passed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

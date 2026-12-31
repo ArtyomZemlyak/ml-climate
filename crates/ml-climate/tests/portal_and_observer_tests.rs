@@ -176,6 +176,22 @@ fn live_http_server_status_headers_csrf_read_only_and_flock() {
     );
     assert!(sched_resp.contains("let profile = [23.0,"));
 
+    // 2b. GET /api/learning returns 200 OK with finite JSON containing active_policy & history arrays
+    let learn_resp = send_raw_http(
+        Arc::clone(&ctx),
+        "GET /api/learning HTTP/1.1\r\nHost: 127.0.0.1:8766\r\n\r\n",
+    );
+    assert!(
+        learn_resp.starts_with("HTTP/1.1 200 OK"),
+        "GET /api/learning must succeed, got: {learn_resp}"
+    );
+    let learn_body = learn_resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let learn_json: Value = serde_json::from_str(learn_body).expect("valid learning json");
+    assert!(learn_json.get("rls_history").and_then(|v| v.as_array()).is_some());
+    assert!(learn_json.get("retrain_history").and_then(|v| v.as_array()).is_some());
+    assert!(learn_json.pointer("/active_policy/version").and_then(|v| v.as_i64()).is_some());
+    assert!(learn_json.pointer("/active_policy/features").and_then(|v| v.as_array()).is_some());
+
     // 3. Invalid Host -> 403 Forbidden
     let bad_host = send_raw_http(
         Arc::clone(&ctx),
@@ -358,6 +374,12 @@ fn observer_evaluate_sim_snapshot_and_journal_scoring() {
     assert_eq!(status["site_name"], site.site_name);
     assert!(status.pointer("/heat_shadow/dispatch/actor/version") == Some(&json!(2)));
     assert!(status.pointer("/values/0").and_then(|v| v.as_f64()).is_some());
+    assert!(
+        status.pointer("/forecast_scenarios/rl/5").and_then(|v| v.as_f64()).is_some()
+            && status.pointer("/forecast_scenarios/native/5").and_then(|v| v.as_f64()).is_some()
+            && status.pointer("/forecast_scenarios/no_heat/5").and_then(|v| v.as_f64()).is_some(),
+        "evaluate_sim_snapshot must populate rl, native, and no_heat 6h forecast scenarios"
+    );
     assert!(dir.join("10min.csv").exists());
     assert!(dir.join("online-rl-v1.json").exists());
 

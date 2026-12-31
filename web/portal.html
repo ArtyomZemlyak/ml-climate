@@ -65,7 +65,7 @@ header{display:flex;align-items:center;justify-content:space-between;gap:10px 14
 #otFlame.fire,#boilerOtFlame.fire{color:#a85506}
 #otMode.err,#boilerOtMode.err{color:var(--danger)}
 
-/* 4-Tab Bar */
+/* 5-Tab Bar */
 .tabBar{display:flex;gap:4px;background:#e4ece7;padding:4px;border-radius:14px;margin-bottom:16px;overflow-x:auto}
 .tabBtn{flex:1;min-width:110px;border:0;background:none;color:#325147;font:inherit;font-size:13.5px;font-weight:650;padding:9px 14px;border-radius:10px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;transition:background .15s,color .15s;white-space:nowrap}
 .tabBtn:hover:not([aria-selected=true]){background:rgba(255,255,255,.55);color:var(--ink)}
@@ -123,7 +123,9 @@ button.ghostStop{background:#f8ece9;color:#932e22}
 .fTile{background:var(--soft);border-radius:11px;padding:8px 11px;min-width:0}
 .fTile small{display:block;font-size:11.5px}
 .fTile b{display:block;font-size:18px;font-weight:650}
-.fTile .band{display:block;font-size:11px;color:#3c5b8c}
+.fTile .band{display:block;font-size:11px;color:#3c5b8c;line-height:1.35}
+.forecastNote{display:block;margin-top:8px;font-size:12px;color:var(--muted)}
+.forecastNote:empty{display:none}
 .lastLine{font-size:12.5px;color:#355249;background:#f3f7f4;border-radius:10px;padding:7px 11px;margin-bottom:10px}
 .lastLine:empty{display:none}
 
@@ -135,13 +137,36 @@ select{font:inherit;font-size:13.5px;color:var(--ink);background:#fff;padding:7p
 .segTabs button{padding:5px 11px;border-radius:7px;color:#36554b;background:none;font-size:13px;font-weight:650}
 .segTabs button[aria-pressed=true]{background:var(--hero);color:#fff}
 .legend{justify-content:flex-start;font-size:12.5px;color:#344c46}
+.legend span[hidden]{display:none}
 .legend span:before{content:"";display:inline-block;vertical-align:middle;width:16px;border-top:3px solid #096e5c;margin-right:5px}
 .legend .set:before{border-color:#cf7926}
 .legend .past:before{border-color:#455cc2;border-top-style:dashed}
 .legend .future:before{border-color:#455cc2}
-#graph{position:relative;touch-action:pan-y;cursor:crosshair}
-#graph svg{display:block;width:100%;margin:8px 0 4px;overflow:visible}
-#readout{font-size:13.5px;min-height:20px;margin:4px 0 8px}
+.legend .rl:before{border-color:#0e7258}
+.legend .noheat:before{border-color:#9c6a43;border-top-style:dotted}
+#graph,#rlsGraph{position:relative;touch-action:pan-y;cursor:crosshair}
+#graph svg,#rlsGraph svg{display:block;width:100%;margin:8px 0 4px;overflow:visible}
+#readout,#rlsReadout{font-size:13.5px;min-height:20px;margin:4px 0 8px}
+
+/* Learning Tab */
+.wList{display:grid;gap:7px;margin-top:6px}
+.wRow{display:grid;grid-template-columns:118px 1fr 56px;align-items:center;gap:8px;font-size:12.5px}
+.wTrack{position:relative;height:8px;background:#e6eee9;border-radius:99px;overflow:hidden}
+.wMid{position:absolute;left:50%;top:0;bottom:0;width:1px;background:#9db2a9}
+.wBar{position:absolute;top:0;bottom:0;border-radius:99px;background:var(--accent)}
+.wBar.neg{background:var(--blue)}
+.wVal{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted);font-weight:600}
+.emptyNote{padding:16px 14px;border-radius:12px;background:var(--soft);border:1px dashed var(--line-strong);color:var(--muted);font-size:13px;text-align:center}
+.statusTag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:99px;font-size:11.5px;font-weight:650;background:#e6eee9;color:#314d44;white-space:nowrap}
+.statusTag.good{background:#d7f3e4;color:#0a6148}
+.statusTag.info{background:#e1eefc;color:#1c4f8f}
+.statusTag.warn{background:#fdf0d8;color:#8e4f09}
+.rlsLegend{display:flex;flex-wrap:wrap;gap:12px;font-size:12.5px;color:#344c46;margin:4px 0}
+.rlsLegend span:before{content:"";display:inline-block;vertical-align:middle;width:14px;border-top:3px solid #0e7258;margin-right:5px}
+.rlsLegend .bias:before{border-color:#2e58b8;border-top-style:dashed}
+.coefGrid{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 8px}
+.coefChip{font-size:12px;padding:3px 9px;border-radius:8px;background:#eef4f0;color:#274a3f;font-variant-numeric:tabular-nums}
+.plainTable tbody tr:last-child td{font-weight:400;background:none}
 .scores{background:#f2f6fc;border-radius:11px;padding:9px 13px;color:#2b417d;font-size:13.5px}
 #caveat{display:block;margin-top:7px}
 
@@ -287,6 +312,7 @@ footer{font-size:12px;color:var(--muted);padding:10px 2px 4px;display:flex;justi
  <button type="button" class="tabBtn" role="tab" id="tabOverview" aria-controls="panelOverview" aria-selected="true">Overview</button>
  <button type="button" class="tabBtn" role="tab" id="tabControl" aria-controls="panelControl" aria-selected="false">Control</button>
  <button type="button" class="tabBtn" role="tab" id="tabBoiler" aria-controls="panelBoiler" aria-selected="false">Boiler</button>
+ <button type="button" class="tabBtn" role="tab" id="tabLearn" aria-controls="panelLearn" aria-selected="false">Learning</button>
  <button type="button" class="tabBtn" role="tab" id="tabDiag" aria-controls="panelDiag" aria-selected="false">Diagnostics</button>
 </nav>
 
@@ -350,6 +376,7 @@ footer{font-size:12px;color:var(--muted);padding:10px 2px 4px;display:flex;justi
    <div class="fTile"><small id="lblFc3">In 3 h</small><b id="fc3">—</b><span class="band" id="fc3b"></span></div>
    <div class="fTile"><small id="lblFc6">In 6 h</small><b id="fc6">—</b><span class="band" id="fc6b"></span></div>
   </div>
+  <small class="forecastNote" id="fcNote"></small>
  </article>
 
  <article>
@@ -370,7 +397,7 @@ footer{font-size:12px;color:var(--muted);padding:10px 2px 4px;display:flex;justi
     </div>
    </div>
   </div>
-  <div class="legend"><span id="legRoom">Room</span><span class="set" id="legSet">Setpoint</span><span class="past" id="legPast">Past forecast</span><span class="future" id="legFuture">New forecast</span></div>
+  <div class="legend"><span id="legRoom">Room</span><span class="set" id="legSet">Setpoint</span><span class="past" id="legPast">Past forecast</span><span class="future" id="legFuture">New forecast</span><span class="rl" id="legRl" hidden>With RL</span><span class="noheat" id="legNoHeat" hidden>No heat (off)</span></div>
   <div id="graph" tabindex="0" aria-label="Room temperature and forecast chart"></div>
   <div id="readout" aria-live="polite"></div>
   <div class="scores"><span id="summary"></span><strong id="mae"></strong></div>
@@ -486,7 +513,84 @@ footer{font-size:12px;color:var(--muted);padding:10px 2px 4px;display:flex;justi
  </article>
 </div>
 
-<!-- TAB 4: DIAGNOSTICS -->
+<!-- TAB 4: LIVE LEARNING & RETRAINING -->
+<div class="tabPanel" id="panelLearn" role="tabpanel" aria-labelledby="tabLearn" hidden>
+ <article id="learnRlsCard" style="margin-bottom:14px">
+  <div class="cardHead">
+   <span class="titleWithTip"><h2 id="learnRlsTitle">Live Online RL Adaptation (1h RLS)</h2> <button type="button" class="tipBtn" data-tip="learnRls" aria-label="Info" aria-expanded="false">i</button></span>
+   <span class="pill" id="learnRlsPill">—</span>
+  </div>
+  <div class="boilerGrid" style="margin-bottom:10px">
+   <div class="bTile"><small id="lblLearnGain">Heating gain</small><b id="learnGain">—</b></div>
+   <div class="bTile"><small id="lblLearnBias">Thermal drift</small><b id="learnBias">—</b></div>
+   <div class="bTile"><small id="lblLearnHours">Clean hours</small><b id="learnHours">—</b></div>
+   <div class="bTile"><small id="lblLearnMae">24h tracking MAE</small><b id="learnMae24">—</b></div>
+  </div>
+  <div class="rlsLegend"><span id="legRlsGain">Heating gain (×1.00 = nominal)</span><span class="bias" id="legRlsBias">Thermal drift (°C/h)</span></div>
+  <div id="rlsGraph" tabindex="0" aria-label="Online RL adaptation history chart"></div>
+  <div id="rlsReadout" aria-live="polite"></div>
+  <small id="learnRlsMeta">—</small>
+ </article>
+
+ <div class="grid2">
+  <article id="learnNlmsCard">
+   <div class="cardHead">
+    <span class="titleWithTip"><h2 id="learnNlmsTitle">Inertia Calibration (Online NLMS)</h2> <button type="button" class="tipBtn" data-tip="learnNlms" aria-label="Info" aria-expanded="false">i</button></span>
+    <span class="pill" id="nlmsBadge">—</span>
+   </div>
+   <div style="overflow:auto">
+    <table class="plainTable">
+     <thead><tr><th id="thNlmsH">Horizon</th><th id="thNlmsN">Matches</th><th id="thNlmsBase">Base MAE</th><th id="thNlmsInert">Inertia MAE</th></tr></thead>
+     <tbody id="nlmsScoreRows"></tbody>
+    </table>
+   </div>
+   <div class="wList" id="nlmsWeights"></div>
+   <small id="nlmsMeta" style="display:block;margin-top:8px"></small>
+  </article>
+
+  <article id="learnRetrainCard">
+   <div class="cardHead">
+    <span class="titleWithTip"><h2 id="learnRetrainTitle">Full Policy Retraining</h2> <button type="button" class="tipBtn" data-tip="learnRetrain" aria-label="Info" aria-expanded="false">i</button></span>
+    <span class="pill" id="retrainReadyPill">—</span>
+   </div>
+   <div class="memWrap" id="archiveWrap" style="margin:0 0 10px">
+    <div class="flex">
+     <strong id="lblArchiveCov">30-day weather archive</strong>
+     <strong id="archivePct">—</strong>
+    </div>
+    <div class="memTrack"><div class="memFill" id="archiveFill" style="width:0%"></div></div>
+    <small id="archiveText" style="display:block;margin-top:5px"></small>
+   </div>
+   <div style="overflow:auto">
+    <table class="plainTable">
+     <thead><tr><th id="thRetDate">Date</th><th id="thRetWeather">Weather</th><th id="thRetMae">MAE (old → new)</th><th id="thRetStatus">Result</th></tr></thead>
+     <tbody id="retrainRows"></tbody>
+    </table>
+   </div>
+  </article>
+ </div>
+
+ <article id="learnWeightsCard">
+  <div class="subHead" style="margin-top:0">
+   <button type="button" class="tipBtn subTip" data-tip="learnWeights" aria-label="Info" aria-expanded="false">i</button>
+   <details class="subDetails" id="weightsDetails">
+    <summary>
+     <span id="weightsSummary">Inspect active policy weights &amp; thermal physics</span>
+     <small id="weightsArrow">▾</small>
+    </summary>
+    <div class="coefGrid" id="policyCoefGrid"></div>
+    <div style="overflow:auto">
+     <table class="plainTable">
+      <thead><tr><th id="thWFeat">Input feature</th><th id="thWAsk">Heat decision weight</th><th id="thWCap">Supply °C weight</th></tr></thead>
+      <tbody id="policyWeightRows"></tbody>
+     </table>
+    </div>
+   </details>
+  </div>
+ </article>
+</div>
+
+<!-- TAB 5: DIAGNOSTICS -->
 <div class="tabPanel" id="panelDiag" role="tabpanel" aria-labelledby="tabDiag" hidden>
  <div class="grid2">
   <article class="diagCard">
@@ -551,7 +655,7 @@ const GAP_WARNING_EN="Gaps in the last 25 hours. Forecast paused.";
 const I18N={
  en:{
   title:"ml-climate · Heating Dashboard",
-  tabOverview:"Overview", tabControl:"Control", tabBoiler:"Boiler", tabDiag:"Diagnostics",
+  tabOverview:"Overview", tabControl:"Control", tabBoiler:"Boiler", tabLearn:"Learning", tabDiag:"Diagnostics",
   heroTitle:"Room", lblTarget:"Setpoint", lblOutside:"Outside", lblBoilerRoom:"Boiler room",
   lblFlow:"Supply", lblBoilerFlow:"Supply", lblReq:"Target", lblFlame:"Flame", lblBoilerFlame:"Flame", lblMode:"State",
   lblOwner:"Authority", lblLayer:"Active layer", lblMaster:"Master switch", lblFlashMem:"Controller Flash Memory",
@@ -561,7 +665,43 @@ const I18N={
   chartTitle:"Temperature & Forecast", csvLink:"Download CSV",
   optM0:"Following schedule", optM1:"Constant current setpoint", optM2:"Thermal physics model", optM3:"4-store inertia model",
   lblHorizon:"Horizon", h:["1 h","3 h","6 h"],
-  legRoom:"Room", legSet:"Setpoint", legPast:"Past forecast", legFuture:"New forecast",
+  legRoom:"Room", legSet:"Setpoint", legPast:"Past forecast", legFuture:"New forecast", legNative:"Native ZONT", legRl:"With RL", legNoHeat:"No heat (off)",
+  fcSub:(nat,off)=>`ZONT ${nat} · off ${off}`,
+  fcHeatNote:(rlM,natM)=>`Next 6 h planned heat: RL ~${rlM} min · ZONT ~${natM} min`,
+  fcSchedDrop:(v,t)=>` · target drops to ${v} at ${t}`,
+  fcSchedRise:(v,t)=>` · target rises to ${v} at ${t}`,
+  rdRl:"With RL ", rdNat:"ZONT ", rdOff:"No heat ",
+  learnRlsTitle:"Live Online RL Adaptation (1h RLS)",
+  lblLearnGain:"Heating gain", lblLearnBias:"Thermal drift", lblLearnHours:"Clean hours", lblLearnMae:"24h tracking MAE",
+  legRlsGain:"Heating gain (×1.00 = nominal)", legRlsBias:"Thermal drift (°C/h)",
+  rlsEmpty:"Collecting first clean 1-hour intervals (without DHW or data gaps) — chart appears after hour 1.",
+  rlsKindHeat:"heat", rlsKindIdle:"idle",
+  rlsRd:(ts,kind,g,b,inn,gas)=>`${ts} · ${kind} · gain ×${g} · drift ${b} °C/h · residual ${inn}° · 24h gas ${gas}`,
+  learnNlmsTitle:"Inertia Calibration (Online NLMS)",
+  thNlmsH:"Horizon", thNlmsN:"Matches", thNlmsBase:"Base MAE", thNlmsInert:"Inertia MAE",
+  nlmsBadgeTxt:n=>`${n} updates`, nlmsNoData:"Waiting for 1h/3h/6h forecast matches.",
+  nlmsWeightNames:["Offset","Weather/wind","Fast 0.5h","Slab 2h","Walls 6h","Mass 12h"],
+  nlmsMetaTxt:(u,s,ts)=>`Live weight nudges (clamped ±0.12): ${u} applied · ${s} skipped${ts?" · updated "+ts:""}`,
+  learnRetrainTitle:"Full Policy Retraining",
+  lblArchiveCov:"30-day weather archive",
+  retReady:"Ready (≥75%)", retCollecting:"Collecting archive",
+  archiveLine:(h,w,p,ok)=>`${h} / ${w} h archived (${p}%) — ${ok?"ready for gated ml-climate retrain --promote":"auto-promote gate requires ≥ 75% weather coverage"}`,
+  thRetDate:"Date", thRetWeather:"Weather", thRetMae:"MAE (old → new)", thRetStatus:"Result",
+  retEmpty:"No retrain runs recorded yet. Run ml-climate retrain to evaluate a fresh candidate against live history.",
+  retPromoted:"Installed", retPassed:"Passed (dry-run)", retRejected:"Kept current",
+  weightsSummary:"Inspect active policy weights & thermal physics",
+  thWFeat:"Input feature", thWAsk:"Heat weight (ask)", thWCap:"Supply °C weight (cap)",
+  coefNames:["base","loss","wind","fast","slow","sunSE","sunNW"],
+  featNames:{
+   offset:"Baseline offset", error:"Room − target now", rate:"1h room trend", fast:"Fast slab heat (1h)", slow:"Slow wall heat (4h)",
+   cold:"Outdoor coldness", wind:"Wind cooling", sun:"Solar gain", on:"Boiler already ON",
+   residual:"Residual heat drift", next_hour:"Target change +1h", hours_1_3:"Target change +1–3h", hours_3_5:"Target change +3–5h", hours_5_6:"Target change +5–6h",
+   weather_trend:"4h outdoor trend", se_forecast:"4h SE solar forecast", nw_forecast:"4h NW solar forecast",
+   water_excess:"Boiler water excess", stored_gradient:"Slab vs wall gradient",
+   gain_inv_delta:"Live RLS heating gain", rls_bias:"Live RLS thermal drift",
+   pza_headroom:"PZA supply headroom", err_quad:"Quadratic tracking error", preheat_deficit:"Gain-aware preheat"
+  },
+  learnOffline:"Learning metrics unavailable (server offline).",
   permTitle:"Automation Permissions",
   lblAllowBoth:"Allow automation commands", lblAllowHeat:"Allow heating pulses", lblAllowPause:"Allow stopping heat early",
   lblBand:"Extra 1-hour forecast deadband", optBand0:"No extra deadband",
@@ -598,7 +738,11 @@ const I18N={
    stepMl:"Step 1 — Physics check (ML). Predicts room temperature and radiator peak heat. Blocks heating if the room would overheat, and blocks shutoff if it would get too cold. During a history gap it checks all 4 worst-case corners.",
    stepRl:"Step 2 — Smart model (RL v2 / v3). Chooses whether to heat now (and at what water temperature) or skip heating to stay close to target without wasting burner starts; RL v3 also adapts to live 1-hour RLS heating gain and drift.",
    stepOut:"Step 3 — Final action sent to the boiler. Picks the nearest verified water preset (36–56 °C) within the weather limit (PZA), or sends nothing if the boiler is already doing the right thing.",
-   chart:"Last 24 hours of actual room temperature (green) and schedule target (orange), compared with past forecasts (dashed blue) and the next 6-hour forecast (solid blue). Hover or tap any point to compare.",
+   chart:"Last 24 hours of actual room temperature (green) and schedule target (orange). On the right (next 6 hours): solid green = with RL control, dashed blue = native ZONT schedule, dotted brown = passive cooling if boiler stays OFF. Hover or tap any point to compare.",
+   learnRls:"Live 1-hour online RLS tracker. During heating hours it tracks real boiler/floor gain (×1.00 = nominal); during idle hours it tracks unmodeled drift (°C/h). Hot water (DHW) and sensor gaps are skipped automatically.",
+   learnNlms:"Online NLMS weight calibration for the 4-store inertia forecast. Compares baseline vs inertia error over 1h, 3h, and 6h and gently nudges 6 bounded weights (±0.12) after each matched hour.",
+   learnRetrain:"Gated offline-to-online full retraining (ml-climate retrain). Requires ≥ 75% 30-day archived weather coverage and strict holdout checks (lower error, zero frost overheating, bounded starts/day) before replacing active weights.",
+   learnWeights:"Active RL policy weights and 7 fitted house thermal-physics coefficients currently loaded on the server.",
    permissions:"Safety toggles checked before every command. You can allow heating only, early shutoff only, both, or observe-only.",
    allowBoth:"Quick switch to allow or block both heating pulses and early-shutoff commands together.",
    allowHeat:"Allows turning the boiler on at a chosen water temperature preset (within your weather curve limit).",
@@ -712,7 +856,7 @@ const I18N={
  },
  ru:{
   title:"ml-climate · Панель отопления",
-  tabOverview:"Обзор", tabControl:"Управление", tabBoiler:"Котёл", tabDiag:"Диагностика",
+  tabOverview:"Обзор", tabControl:"Управление", tabBoiler:"Котёл", tabLearn:"Обучение", tabDiag:"Диагностика",
   heroTitle:"Комната", lblTarget:"Цель (расписание)", lblOutside:"Улица", lblBoilerRoom:"Котельная",
   lblFlow:"Вода котла", lblBoilerFlow:"Подача воды", lblReq:"Задание котлу", lblFlame:"Горелка", lblBoilerFlame:"Горелка", lblMode:"Котёл",
   lblOwner:"Кто управляет", lblLayer:"Режим работы", lblMaster:"Общий рубильник", lblFlashMem:"Память ZONT",
@@ -722,7 +866,43 @@ const I18N={
   chartTitle:"Температура и прогноз", csvLink:"Скачать CSV",
   optM0:"По расписанию", optM1:"При текущей уставке", optM2:"Тепловая модель", optM3:"Модель инерции (4 накопителя)",
   lblHorizon:"Горизонт", h:["1 ч","3 ч","6 ч"],
-  legRoom:"Комната", legSet:"Цель", legPast:"Прошлый прогноз", legFuture:"Новый прогноз",
+  legRoom:"Комната", legSet:"Цель", legPast:"Прошлый прогноз", legFuture:"Новый прогноз", legNative:"Штатный ZONT", legRl:"С моделью RL", legNoHeat:"Без нагрева (выкл)",
+  fcSub:(nat,off)=>`ZONT ${nat} · выкл ${off}`,
+  fcHeatNote:(rlM,natM)=>`За 6 ч: с RL ~${rlM} мин нагрева · ZONT ~${natM} мин`,
+  fcSchedDrop:(v,t)=>` · в ${t} цель снижается до ${v}`,
+  fcSchedRise:(v,t)=>` · в ${t} цель растёт до ${v}`,
+  rdRl:"С RL ", rdNat:"ZONT ", rdOff:"Без котла ",
+  learnRlsTitle:"Живая онлайн-адаптация RL (1-часовой RLS)",
+  lblLearnGain:"Отдача нагрева", lblLearnBias:"Сдвиг теплопотерь", lblLearnHours:"Чистых часов", lblLearnMae:"Ошибка за 24 ч (MAE)",
+  legRlsGain:"Отдача нагрева (×1,00 = норма)", legRlsBias:"Сдвиг теплопотерь (°C/ч)",
+  rlsEmpty:"Копим первые чистые часовые циклы без ГВС и пропусков — график появится после 1-го чистого часа.",
+  rlsKindHeat:"нагрев", rlsKindIdle:"простой",
+  rlsRd:(ts,kind,g,b,inn,gas)=>`${ts} · ${kind} · отдача ×${g} · сдвиг ${b} °C/ч · невязка ${inn}° · газ 24ч ${gas}`,
+  learnNlmsTitle:"Калибровка инерции (онлайн NLMS)",
+  thNlmsH:"Горизонт", thNlmsN:"Сравнений", thNlmsBase:"Базовая MAE", thNlmsInert:"Инерция MAE",
+  nlmsBadgeTxt:n=>`Обновлений: ${n}`, nlmsNoData:"Ждём совпавшие прогнозы на 1 / 3 / 6 ч.",
+  nlmsWeightNames:["Смещение","Погода/ветер","Быстр. 0,5ч","Пол 2ч","Стены 6ч","Масса 12ч"],
+  nlmsMetaTxt:(u,s,ts)=>`Живые поправки весов (рамки ±0,12): применено ${u} · пропущено ${s}${ts?" · обн. "+ts:""}`,
+  learnRetrainTitle:"Полное переобучение весов (retrain)",
+  lblArchiveCov:"Архив погоды за 30 дней",
+  retReady:"Готов (≥75 %)", retCollecting:"Копим архив",
+  archiveLine:(h,w,p,ok)=>`Собрано ${h} из ${w} ч (${p} %) — ${ok?"можно запускать ml-climate retrain --promote":"для авто-обновления нужно ≥ 75 % архива погоды"}`,
+  thRetDate:"Дата", thRetWeather:"Погода", thRetMae:"MAE (было → стало)", thRetStatus:"Итог",
+  retEmpty:"Запусков переобучения пока нет. Команда ml-climate retrain проверит нового кандидата на живой истории.",
+  retPromoted:"Установлена", retPassed:"Прошла тест (прогон)", retRejected:"Оставили текущую",
+  weightsSummary:"Посмотреть активные веса модели и физику дома",
+  thWFeat:"Признак (вход модели)", thWAsk:"Вес включения (ask)", thWCap:"Вес подачи °C (cap)",
+  coefNames:["база","потери","ветер","пол","стены","солнце ЮВ","солнце СЗ"],
+  featNames:{
+   offset:"Базовое смещение", error:"Отклонение от цели сейчас", rate:"Тренд комнаты за 1 ч", fast:"Запас тепла в полу (1 ч)", slow:"Запас тепла в стенах (4 ч)",
+   cold:"Мороз на улице", wind:"Охлаждение ветром", sun:"Солнечный нагрев", on:"Котёл уже грел",
+   residual:"Остаточный сдвиг физики", next_hour:"Смена цели через 1 ч", hours_1_3:"Смена цели 1–3 ч", hours_3_5:"Смена цели 3–5 ч", hours_5_6:"Смена цели 5–6 ч",
+   weather_trend:"Тренд погоды на 4 ч", se_forecast:"Прогноз солнца ЮВ (4 ч)", nw_forecast:"Прогноз солнца СЗ (4 ч)",
+   water_excess:"Запас тепла воды котла", stored_gradient:"Разница пол / стены",
+   gain_inv_delta:"Живая отдача RLS", rls_bias:"Живой сдвиг RLS",
+   pza_headroom:"Запас до потолка ПЗА", err_quad:"Квадрат отклонения", preheat_deficit:"Предпрогрев с учётом RLS"
+  },
+  learnOffline:"Данные обучения недоступны (нет связи с сервером).",
   permTitle:"Что разрешено автоматике",
   lblAllowBoth:"Разрешить команды котлу", lblAllowHeat:"Разрешить включать нагрев", lblAllowPause:"Разрешить приглушать котёл",
   lblBand:"Доп. запас по прогнозу через 1 ч", optBand0:"Без дополнительного запаса",
@@ -759,7 +939,11 @@ const I18N={
    stepMl:"Шаг 1 — проверка по физике дома (тепловая защита). Следит, чтобы дом не перегрелся и не остыл. Если недавно был пропуск связи с датчиком, проверяет сразу 4 крайних варианта («если за время пропуска остыло сильнее / теплее»). «0 из 4 за нагрев» = все 4 варианта говорят «сейчас греть не надо».",
    stepRl:"Шаг 2 — совет умной модели (RL v2 / v3). Решает, нужно ли сейчас включить нагрев (и до какой температуры воды: 36–56 °C) или лучше не греть, чтобы точно держаться у цели без лишних пусков котла. RL v3 дополнительно подстраивается по живому часовому RLS. «0 из 2 за нагрев» = при любом варианте пропуска греть не нужно.",
    stepOut:"Шаг 3 — итоговое действие с котлом. Если котёл уже выключен, а модель говорит «Не греть», сервер ничего лишнего в ZONT не отправляет. Если котёл греет лишнее — приглушает его на 10 мин. Если нужно подогреть — включает нужную ступень воды на 10 мин (не выше предела ПЗА).",
-   chart:"Последние 24 часа: зелёная линия — реальная температура комнаты, оранжевая — цель по расписанию, синий пунктир — прошлые прогнозы модели, сплошная синяя справа — прогноз на 6 часов вперёд. Наведите или нажмите на график для точных цифр.",
+   chart:"Последние 24 часа: зелёная линия — реальная температура комнаты, оранжевая — цель по расписанию. Справа на 6 часов вперёд: сплошная зелёная — прогноз С моделью RL, синий пунктир — штатный ZONT, коричневые точки — как остынет дом, если вообще не греть (котёл выкл). Наведите или нажмите для точных цифр.",
+   learnRls:"Живой часовой RLS-адаптер. В часы нагрева уточняет реальную отдачу тёплого пола (×1,00 = норма), в часы простоя — сдвиг теплопотерь (°C/ч). Горячая вода (ГВС) и пропуски отбрасываются автоматически.",
+   learnNlms:"Онлайн-калибровка 4-накопительной модели инерции. Каждый час сравнивает прошлый прогноз с фактом (на 1 ч / 3 ч / 6 ч) и плавно подкручивает 6 весов в жёстких рамках ±0,12.",
+   learnRetrain:"Полное переобучение весов на архиве дома (ml-climate retrain). Автоматическая замена модели разрешена только при ≥ 75 % архива погоды за 30 дней и строгом прохождении проверки (меньше ошибка, нет перегрева в мороз, умеренные пуски).",
+   learnWeights:"Активные веса политики RL и 7 коэффициентов тепловой физики дома, которые сейчас загружены на сервере.",
    permissions:"Ограничения для автоматики: можно разрешить только подогрев, только раннюю остановку (чтобы не перегреть), оба варианта сразу или перевести в режим «только смотреть».",
    allowBoth:"Общий переключатель: разрешает или запрещает сразу и включение нагрева, и приглушение котла.",
    allowHeat:"Разрешает автоматике запускать нагрев на 10 минут и выбирать нужную температуру воды (ступень 36–56 °C, не выше погодной кривой ПЗА).",
@@ -887,11 +1071,12 @@ function detectLang(){
  return "en";
 }
 
-const TAB_KEYS=["overview","control","boiler","diag"];
+const TAB_KEYS=["overview","control","boiler","learn","diag"];
 const TAB_MAP={
  overview:["tabOverview","panelOverview"],
  control:["tabControl","panelControl"],
  boiler:["tabBoiler","panelBoiler"],
+ learn:["tabLearn","panelLearn"],
  diag:["tabDiag","panelDiag"]
 };
 function detectTab(){
@@ -912,12 +1097,13 @@ let lang=detectLang();
 let activeTab=detectTab();
 let tzOffsetHours=0;
 const tr=()=>I18N[lang];
-const numStr=(x,d=1)=>lang==="ru"?x.toFixed(d).replace(".",","):x.toFixed(d);
+const numStr=(x,d=1)=>Number.isFinite(x)?(lang==="ru"?x.toFixed(d).replace(".",","):x.toFixed(d)):"—";
 const fmt=x=>Number.isFinite(x)?numStr(x,1)+"°":"—";
 const fmt2=x=>Number.isFinite(x)?numStr(x,2)+"°":"—";
 const tzName=off=>off===0?"UTC":`UTC${off>0?"+":""}${off}`;
-const clock=t=>new Date((t+tzOffsetHours*3600)*1000).toISOString().slice(11,16);
+const clock=t=>Number.isFinite(t)?new Date((t+tzOffsetHours*3600)*1000).toISOString().slice(11,16):"—";
 const stampShort=t=>{
+ if(!Number.isFinite(t))return "—";
  const iso=new Date((t+tzOffsetHours*3600)*1000).toISOString();
  return `${iso.slice(8,10)}.${iso.slice(5,7)} ${iso.slice(11,16)}`;
 };
@@ -944,6 +1130,7 @@ const RU_TO_EN={
  "Проверяю возврат расписания":"Verifying return to native schedule",
  "Нагрев запрещён настройками":"Heating disabled in permissions",
  "Пауза запрещена настройками":"Early shutoff disabled in permissions",
+ "Задание на шине (котёл в паузе/антицикле)":"Setpoint confirmed on bus (boiler anti-cycling standby)",
  "Ошибка чтения native.json":"Error reading native.json",
 };
 const HUMAN_RU={
@@ -957,7 +1144,9 @@ const HUMAN_RU={
  "Защита ML: риск перегрева. Работает расписание":"Защита отменила нагрев (риск перегрева) — работает ZONT",
  "Защита ML: риск переохлаждения. Работает расписание":"Защита отменила остановку (риск остыть) — работает ZONT",
  "Проверяю таймер ZONT":"Проверяем, что ZONT принял команду на 10 мин",
+ "Задание на шине (котёл в паузе/антицикле)":"Котёл подтвердил уставку на шине (пауза горелки / антицикл)",
 };
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const trBackend=msg=>typeof msg!=="string"?msg:(lang==="en"?(RU_TO_EN[msg]||msg):(HUMAN_RU[msg]||msg));
 
 // Interactive (i) info tooltip popover (hover + focus + mobile click)
@@ -1024,7 +1213,7 @@ function wireTooltips(){
  }
 }
 
-// 4-tab controller
+// 5-tab controller
 function setTab(next,save=true){
  const target=TAB_KEYS.includes(next)?next:"overview";
  activeTab=target;
@@ -1037,6 +1226,7 @@ function setTab(next,save=true){
  }
  if(save){try{if(typeof localStorage!=="undefined")localStorage.setItem("ml_climate_tab",target)}catch{}}
  if(target==="overview")renderGraph();
+ if(target==="learn"){renderLearning();if(!learningData)void loadLearning()}
 }
 for(const key of TAB_KEYS){
  const btn=$(TAB_MAP[key][0]);
@@ -1069,18 +1259,24 @@ function applyStaticI18n(){
  $("langEn").setAttribute("aria-pressed",String(lang==="en"));
  $("langRu").setAttribute("aria-pressed",String(lang==="ru"));
  const map={
-  tabOverview:s.tabOverview,tabControl:s.tabControl,tabBoiler:s.tabBoiler,tabDiag:s.tabDiag,
+  tabOverview:s.tabOverview,tabControl:s.tabControl,tabBoiler:s.tabBoiler,tabLearn:s.tabLearn,tabDiag:s.tabDiag,
   heroTitle:s.heroTitle,lblTarget:s.lblTarget,lblOutside:s.lblOutside,lblBoilerRoom:s.lblBoilerRoom,
   lblFlow:s.lblFlow,lblBoilerFlow:s.lblBoilerFlow,lblReq:s.lblReq,lblFlame:s.lblFlame,lblBoilerFlame:s.lblBoilerFlame,lblMode:s.lblMode,
   lblOwner:s.lblOwner,lblLayer:s.lblLayer,lblMaster:s.lblMaster,lblFlashMem:s.lblFlashMem,
   modelTitle:s.modelTitle,lblStep1:s.lblStep1,lblStep2:s.lblStep2,lblStep3:s.lblStep3,
   lblFc1:s.lblFc1,lblFc3:s.lblFc3,lblFc6:s.lblFc6,
   chartTitle:s.chartTitle,csvLink:s.csvLink,optM0:s.optM0,optM1:s.optM1,optM2:s.optM2,optM3:s.optM3,
-  lblHorizon:s.lblHorizon,legRoom:s.legRoom,legSet:s.legSet,legPast:s.legPast,legFuture:s.legFuture,
+  lblHorizon:s.lblHorizon,legRoom:s.legRoom,legSet:s.legSet,legPast:s.legPast,legFuture:s.legFuture,legRl:s.legRl,legNoHeat:s.legNoHeat,
   permTitle:s.permTitle,lblAllowBoth:s.lblAllowBoth,lblAllowHeat:s.lblAllowHeat,lblAllowPause:s.lblAllowPause,
   lblBand:s.lblBand,optBand0:s.optBand0,saveSettings:s.save,schedTitle:s.schedTitle,schedSimLink:s.schedSimLink,
   hystSummary:s.hystSummary,lblAirHyst:s.lblAirHyst,lblBoilerHyst:s.lblBoilerHyst,
   nativeSave:s.nativeSave,nativeReset:s.nativeReset,
+  learnRlsTitle:s.learnRlsTitle,lblLearnGain:s.lblLearnGain,lblLearnBias:s.lblLearnBias,lblLearnHours:s.lblLearnHours,lblLearnMae:s.lblLearnMae,
+  legRlsGain:s.legRlsGain,legRlsBias:s.legRlsBias,
+  learnNlmsTitle:s.learnNlmsTitle,thNlmsH:s.thNlmsH,thNlmsN:s.thNlmsN,thNlmsBase:s.thNlmsBase,thNlmsInert:s.thNlmsInert,
+  learnRetrainTitle:s.learnRetrainTitle,lblArchiveCov:s.lblArchiveCov,
+  thRetDate:s.thRetDate,thRetWeather:s.thRetWeather,thRetMae:s.thRetMae,thRetStatus:s.thRetStatus,
+  weightsSummary:s.weightsSummary,thWFeat:s.thWFeat,thWAsk:s.thWAsk,thWCap:s.thWCap,
   diagThermalTitle:s.diagThermalTitle,diagInertiaTitle:s.diagInertiaTitle,
   diagOnlineRlTitle:s.diagOnlineRlTitle,lblRlPolicy:s.lblRlPolicy,lblRlGain:s.lblRlGain,lblRlBias:s.lblRlBias,lblRlGas:s.lblRlGas,
   benchTitle:s.benchTitle,thCtrl:s.thCtrl,thMae:s.thMae,thBand:s.thBand,thHot:s.thHot,
@@ -1101,10 +1297,12 @@ function setLang(next){
  applyStaticI18n();
  if(latest)renderStatus(latest);
  renderGraph();
+ renderLearning();
 }
 $("langEn").onclick=()=>setLang("en");
 $("langRu").onclick=()=>setLang("ru");
 if($("hystDetails"))$("hystDetails").ontoggle=()=>{if($("hystArrow"))$("hystArrow").textContent=$("hystDetails").open?"▴":"▾"};
+if($("weightsDetails"))$("weightsDetails").ontoggle=()=>{if($("weightsArrow"))$("weightsArrow").textContent=$("weightsDetails").open?"▴":"▾"};
 
 let enabled=false,sending=false,serial=0;
 let nativeState=null,nativeDraft=null,nativeReady=false,directReady=false;
@@ -1470,10 +1668,18 @@ function drawModel(x,a,stale,ot,passive=false){
   $("decisionMeta").textContent=d?.at?T.lastEval+clock(d.at)+(d.reason?" · "+trBackend(d.reason):""):"";
  }
 
+ const sc=x.forecast_scenarios;
+ const validSc=!x.stale&&sc&&Array.isArray(sc.rl)&&sc.rl.length===6&&sc.rl.every(Number.isFinite)
+  &&Array.isArray(sc.native)&&sc.native.length===6&&sc.native.every(Number.isFinite)
+  &&Array.isArray(sc.no_heat)&&sc.no_heat.length===6&&sc.no_heat.every(Number.isFinite);
  for(const hr of [1,3,6]){
   const full=x.transition_v1?.[hr]?.profile??x.transition_v1?.[hr]?.hold;
   const band=rec?.forecast?.[hr];
-  if(Number.isFinite(full)&&!x.stale){
+  if(validSc){
+   const idx=hr-1;
+   $("fc"+hr).textContent=fmt(sc.rl[idx]);
+   $("fc"+hr+"b").textContent=T.fcSub(fmt(sc.native[idx]),fmt(sc.no_heat[idx]));
+  }else if(Number.isFinite(full)&&!x.stale){
    $("fc"+hr).textContent=fmt(full);
    $("fc"+hr+"b").textContent=T.fullModelTag;
   }else if(Array.isArray(band)&&band.length===2&&band.every(Number.isFinite)){
@@ -1484,6 +1690,26 @@ function drawModel(x,a,stale,ot,passive=false){
    $("fc"+hr).textContent="—";
    $("fc"+hr+"b").textContent="";
   }
+ }
+ if($("fcNote")){
+  let note="";
+  if(validSc){
+   note=T.fcHeatNote(sc.rl_heat_min_6h||0,sc.native_heat_min_6h||0);
+  }
+  const sched=Array.isArray(x.schedule)&&x.schedule.length===24?x.schedule:null;
+  const originTs=typeof x.origin==="string"?Date.parse(x.origin)/1000:NaN;
+  if(sched&&Number.isFinite(originTs)&&!x.stale){
+   const curH=((Math.floor(originTs/3600+tzOffsetHours)%24)+24)%24;
+   for(let k=1;k<=6;k++){
+    const nh=(curH+k)%24;
+    if(Number.isFinite(sched[nh])&&Number.isFinite(sched[curH])&&sched[nh]!==sched[curH]){
+     const hhStr=String(nh).padStart(2,"0")+":00";
+     note+=(sched[nh]<sched[curH]?T.fcSchedDrop(fmt(sched[nh]),hhStr):T.fcSchedRise(fmt(sched[nh]),hhStr));
+     break;
+    }
+   }
+  }
+  $("fcNote").textContent=note;
  }
 }
 
@@ -1643,9 +1869,10 @@ async function refresh(){
   if(seq!==serial)return;
   const T=tr();
   latest=null;
-  for(const id of ["room","outside","target","boiler","time","otFlow","otReq","otFlame","otMode","deltaBadge","schedNext","boilerOtFlow","boilerOtReq","boilerOtFlame","boilerOtMode","rlVerVal","rlGainVal","rlBiasVal","rlGasVal"]){
+  for(const id of ["room","outside","target","boiler","time","otFlow","otReq","otFlame","otMode","deltaBadge","schedNext","boilerOtFlow","boilerOtReq","boilerOtFlame","boilerOtMode","rlVerVal","rlGainVal","rlBiasVal","rlGasVal","fc1","fc3","fc6"]){
    const el=$(id);if(el)el.textContent="—";
   }
+  for(const id of ["fc1b","fc3b","fc6b","fcNote"]){const el=$(id);if(el)el.textContent=""}
   if($("onlineRlMeta"))$("onlineRlMeta").textContent="—";
   setPill("onlineRlPill",T.noConn,"bad");
   $("goalBadge").textContent=T.goalPrefix+"—";
@@ -1677,8 +1904,15 @@ $("switch").onclick=async()=>{
 
 const horizons=[1,3,6],hour=3600,step=600;
 let horizon=1,modelId=0,latest=null,points=[],archive=null,loading=false,selected=null;
+let learningData=null,learningFailed=false,rlsSelected=null,learningSeq=0;
 const diff=v=>(v>0?"+":"")+fmt2(v);
 
+function validScenarios(x){
+ const sc=x?.forecast_scenarios;
+ return !!(sc&&Array.isArray(sc.rl)&&sc.rl.length===6&&sc.rl.every(Number.isFinite)
+  &&Array.isArray(sc.native)&&sc.native.length===6&&sc.native.every(Number.isFinite)
+  &&Array.isArray(sc.no_heat)&&sc.no_heat.length===6&&sc.no_heat.every(Number.isFinite));
+}
 function predicted(x,h){
  const a=x?.transition_v1?.[h],b=x?.heat_shadow;
  return [a?.profile,a?.hold,b?.prediction?.[h]?.hold,b?.inertia?.hold?.[h]][modelId];
@@ -1696,23 +1930,66 @@ function renderGraph(){
  const rows=compare(points,archive,horizon,modelId);
  const valid=rows.filter(r=>r.err!==null);
  const now=latest&&!latest.stale&&Date.parse(latest.origin)/1000===end?latest:null;
- let future=horizons.map(h=>({t:end+h*hour,p:predicted(now,h)})).filter(r=>Number.isFinite(r.p));
+ const hasSc=validScenarios(now)&&modelId===0;
+ const sc=hasSc?now.forecast_scenarios:null;
+ if($("legFuture"))$("legFuture").textContent=hasSc?T.legNative:T.legFuture;
+ if($("legRl"))$("legRl").hidden=!hasSc;
+ if($("legNoHeat"))$("legNoHeat").hidden=!hasSc;
+ const schedArr=Array.isArray(now?.schedule)&&now.schedule.length===24?now.schedule:null;
+ const goalAtTs=ts=>{
+  if(!schedArr)return null;
+  const hr=((Math.floor(ts/3600+tzOffsetHours)%24)+24)%24;
+  return Number.isFinite(schedArr[hr])?schedArr[hr]:null;
+ };
+ let future=[];
  let usingRecovery=false;
- if(!future.length&&now?.recovery?.forecast){
-  future=horizons.map(h=>{
-   const band=now.recovery.forecast[h];
-   return Array.isArray(band)&&band.length===2&&band.every(Number.isFinite)
-    ?{t:end+h*hour,p:(band[0]+band[1])/2,lo:band[0],hi:band[1]}:null;
-  }).filter(Boolean);
-  usingRecovery=future.length>0;
+ if(hasSc){
+  future=[1,2,3,4,5,6].map((h,i)=>({
+   t:end+h*hour,
+   p:sc.native[i],
+   rl:sc.rl[i],
+   nat:sc.native[i],
+   off:sc.no_heat[i],
+   set:goalAtTs(end+h*hour)
+  }));
+  if(!now?.transition_v1&&now?.recovery?.forecast){
+   for(const h of horizons){
+    const band=now.recovery.forecast[h];
+    const row=future[h-1];
+    if(row&&Array.isArray(band)&&band.length===2&&band.every(Number.isFinite)){
+     row.lo=band[0];row.hi=band[1];usingRecovery=true;
+    }
+   }
+  }
+ }else{
+  future=horizons.map(h=>({t:end+h*hour,p:predicted(now,h),set:goalAtTs(end+h*hour)})).filter(r=>Number.isFinite(r.p));
+  if(!future.length&&now?.recovery?.forecast){
+   future=horizons.map(h=>{
+    const band=now.recovery.forecast[h];
+    return Array.isArray(band)&&band.length===2&&band.every(Number.isFinite)
+     ?{t:end+h*hour,p:(band[0]+band[1])/2,lo:band[0],hi:band[1],set:goalAtTs(end+h*hour)}:null;
+   }).filter(Boolean);
+   usingRecovery=future.length>0;
+  }
  }
- const vals=rows.flatMap(r=>[r.room,r.set,r.p]).concat(future.flatMap(r=>[r.p,r.lo,r.hi])).filter(Number.isFinite);
+ const futureSched=[];
+ if(schedArr){
+  for(let m=0;m<=36;m++){
+   const ts=end+m*step;
+   const g=goalAtTs(ts);
+   if(Number.isFinite(g))futureSched.push({t:ts,set:g});
+  }
+ }
+ const vals=rows.flatMap(r=>[r.room,r.set,r.p])
+  .concat(future.flatMap(r=>[r.p,r.lo,r.hi,r.rl,r.nat,r.off,r.set]))
+  .concat(futureSched.map(r=>r.set))
+  .filter(Number.isFinite);
  if(!vals.length){$("graph").innerHTML=T.chartNoData;return}
  const lo=Math.floor((Math.min(...vals)-.15)*2)/2,hi=Math.ceil((Math.max(...vals)+.15)*2)/2;
  const graph=$("graph"),width=Math.max(290,graph.clientWidth||880),mobile=width<540;
  const left=43,right=width-20,top=29,bottom=222,span=right-left;
  const X=t=>left+span*(t-begin)/(30*hour),Y=v=>top+(bottom-top)*(hi-v)/(hi-lo);
- const blue="#455cc2",green="#096e5c";
+ const blue="#455cc2",green="#096e5c",rlGreen="#0e7258",brown="#9c6a43";
  const label=(x,y,s,anchor="middle",color="#52695f")=>`<text x="${x}" y="${y}" text-anchor="${anchor}" fill="${color}">${s}</text>`;
  const dot=(t,v,col,rad=4)=>`<circle cx="${X(t)}" cy="${Y(v)}" r="${rad}" fill="${col}" stroke="white" stroke-width="1.5"/>`;
  let svg=`<rect x="${X(end)}" y="${top}" width="${right-X(end)}" height="${bottom-top}" fill="#eff3ff"/>`;
@@ -1738,16 +2015,40 @@ function renderGraph(){
   return `<path d="${path}" fill="none" stroke="${color}" stroke-width="${key==="set"?1.9:2.6}" stroke-linecap="round" stroke-linejoin="round" ${dashed?'stroke-dasharray="5 5"':''}/>`;
  }
  svg+=line(rows,"set","#cf7926")+line(rows,"room",green)+line(rows,"p",blue,true);
+ if(futureSched.length>1){
+  let fPath="";
+  for(let i=0;i<futureSched.length;i++){
+   const x=X(futureSched[i].t),y=Y(futureSched[i].set);
+   fPath+=i===0?`M${x} ${y}`:`H${x}V${y}`;
+  }
+  svg+=`<path d="${fPath}" fill="none" stroke="#cf7926" stroke-width="1.6" stroke-dasharray="4 4" opacity="0.72"/>`;
+ }
  const last=rows.at(-1);
  if(future.length){
   if(usingRecovery&&Number.isFinite(last.room)){
-   const upper=[{t:end,v:last.room},...future.map(r=>({t:r.t,v:r.hi}))];
-   const lower=[...future.map(r=>({t:r.t,v:r.lo})).reverse(),{t:end,v:last.room}];
-   svg+=`<polygon points="${upper.concat(lower).map(r=>X(r.t)+","+Y(r.v)).join(" ")}" fill="#455cc224"/>`;
+   const recPts=future.filter(r=>Number.isFinite(r.lo)&&Number.isFinite(r.hi));
+   if(recPts.length){
+    const upper=[{t:end,v:last.room},...recPts.map(r=>({t:r.t,v:r.hi}))];
+    const lower=[...recPts.map(r=>({t:r.t,v:r.lo})).reverse(),{t:end,v:last.room}];
+    svg+=`<polygon points="${upper.concat(lower).map(r=>X(r.t)+","+Y(r.v)).join(" ")}" fill="#455cc224"/>`;
+   }
   }
-  const trace=Number.isFinite(last.room)?[{t:end,p:last.room},...future]:future;
-  svg+=`<polyline points="${trace.map(r=>X(r.t)+","+Y(r.p)).join(" ")}" stroke="${blue}" stroke-width="2.5" fill="none"/>`;
-  for(const r of future)svg+=dot(r.t,r.p,blue);
+  if(hasSc){
+   const startPt=Number.isFinite(last.room)?{t:end,rl:last.room,nat:last.room,off:last.room}:null;
+   const trOff=startPt?[startPt,...future]:future;
+   svg+=`<polyline points="${trOff.map(r=>X(r.t)+","+Y(r.off)).join(" ")}" stroke="${brown}" stroke-width="2" stroke-dasharray="3 4" fill="none"/>`;
+   svg+=`<polyline points="${trOff.map(r=>X(r.t)+","+Y(r.nat)).join(" ")}" stroke="${blue}" stroke-width="2.1" stroke-dasharray="6 4" fill="none"/>`;
+   svg+=`<polyline points="${trOff.map(r=>X(r.t)+","+Y(r.rl)).join(" ")}" stroke="${rlGreen}" stroke-width="2.7" fill="none"/>`;
+   for(const r of future){
+    if(r.t===end+hour||r.t===end+3*hour||r.t===end+6*hour){
+     svg+=dot(r.t,r.off,brown,3)+dot(r.t,r.nat,blue,3.2)+dot(r.t,r.rl,rlGreen,4);
+    }
+   }
+  }else{
+   const trace=Number.isFinite(last.room)?[{t:end,p:last.room},...future]:future;
+   svg+=`<polyline points="${trace.map(r=>X(r.t)+","+Y(r.p)).join(" ")}" stroke="${blue}" stroke-width="2.5" fill="none"/>`;
+   for(const r of future)svg+=dot(r.t,r.p,blue);
+  }
  }
  if(Number.isFinite(last.room))svg+=dot(end,last.room,green);
  graph.innerHTML=`<svg viewBox="0 0 ${width} 257" font-size="${mobile?11:12}" role="img" aria-label="${T.chartTitle}">${svg}<g id="cursor"></g></svg>`;
@@ -1755,9 +2056,10 @@ function renderGraph(){
  $("summary").textContent=rooms.length?T.sumRange(fmt(Math.min(...rooms)),fmt(Math.max(...rooms))):T.chartNoData;
  $("mae").textContent=valid.length?T.maeText(fmt2(valid.reduce((s,r)=>s+Math.abs(r.err),0)/valid.length),valid.length)
   :archive?T.maeNone:T.maeUnavail;
+ const keyFuture=hasSc?future.filter((_,i)=>i===0||i===2||i===5):future;
  $("caveat").textContent=(usingRecovery?T.cavRec:(modelId===0?T.cavSched:T.cavHold))
   +tzName(tzOffsetHours)+". "
-  +(future.length?T.cavRight+future.map(r=>clock(r.t)+" — "+(Number.isFinite(r.lo)?fmt2(r.lo)+"…"+fmt2(r.hi):fmt(r.p))).join(", ")+".":T.cavNoFresh);
+  +(keyFuture.length?T.cavRight+keyFuture.map(r=>clock(r.t)+" — "+(hasSc?`${T.rdRl}${fmt(r.rl)} / ${T.rdNat}${fmt(r.nat)} / ${T.rdOff}${fmt(r.off)}`:(Number.isFinite(r.lo)?fmt2(r.lo)+"…"+fmt2(r.hi):fmt(r.p)))).join("; ")+".":T.cavNoFresh);
  const all=rows.concat(future);
  function show(r){
   const historic=r.t<=end;
@@ -1766,13 +2068,23 @@ function renderGraph(){
   if(historic){
    text+=" · "+T.rdFact+fmt2(r.room);
    if(Number.isFinite(r.room))marks+=dot(r.t,r.room,green);
+   if(Number.isFinite(r.p)){
+    marks+=dot(r.t,r.p,blue);
+    text+=" · "+T.rdFrom(clock(r.issued))+fmt2(r.p);
+    if(r.err!==null)text+=" · "+T.rdErr+diff(r.err);
+   }else text+=" · "+T.rdNoFc(horizon);
+   text+=" · "+T.rdSet+fmt(r.set);
+  }else if(hasSc&&Number.isFinite(r.rl)){
+   marks+=dot(r.t,r.off,brown,3.5)+dot(r.t,r.nat,blue,3.8)+dot(r.t,r.rl,rlGreen,4.5);
+   text+=" · "+T.rdRl+fmt2(r.rl)+" · "+T.rdNat+fmt2(r.nat)+" · "+T.rdOff+fmt2(r.off);
+   if(Number.isFinite(r.lo)&&Number.isFinite(r.hi))text+=" · "+T.rdBand+fmt2(r.lo)+"…"+fmt2(r.hi);
+   if(Number.isFinite(r.set))text+=" · "+T.rdSet+fmt(r.set);
+  }else{
+   if(Number.isFinite(r.p)){
+    marks+=dot(r.t,r.p,blue);
+    text+=Number.isFinite(r.lo)?" · "+T.rdBand+fmt2(r.lo)+"…"+fmt2(r.hi):" · "+T.rdFrom(clock(end))+fmt2(r.p);
+   }else text+=" · "+T.rdNoFc(horizon);
   }
-  if(Number.isFinite(r.p)){
-   marks+=dot(r.t,r.p,blue);
-   text+=Number.isFinite(r.lo)?" · "+T.rdBand+fmt2(r.lo)+"…"+fmt2(r.hi):" · "+T.rdFrom(clock(historic?r.issued:end))+fmt2(r.p);
-   if(historic&&r.err!==null)text+=" · "+T.rdErr+diff(r.err);
-  }else text+=" · "+T.rdNoFc(horizon);
-  if(historic)text+=" · "+T.rdSet+fmt(r.set);
   $("readout").textContent=text;
   const cursor=$("cursor");if(cursor)cursor.innerHTML=marks;
  }
@@ -1793,13 +2105,239 @@ function renderGraph(){
   selected=r.t;show(r);
  };
 }
+
+function renderRlsGraph(rawHist){
+ const T=tr(), box=$("rlsGraph"), rd=$("rlsReadout");
+ if(!box||!rd)return;
+ const hist=Array.isArray(rawHist)?rawHist.filter(h=>h&&Number.isFinite(h.stamp)&&Number.isFinite(h.gain_hat)&&Number.isFinite(h.bias_hat)):[];
+ if(!hist.length){
+  box.innerHTML=`<div class="emptyNote">${esc(T.rlsEmpty)}</div>`;
+  rd.textContent="";
+  return;
+ }
+ const width=Math.max(290,box.clientWidth||880), mobile=width<540;
+ const left=48, right=width-50, top=18, bottom=168, span=Math.max(100,right-left);
+ const n=hist.length;
+ const X=i=>n===1?(left+right)/2:left+span*(i/(n-1));
+ const gains=hist.map(h=>h.gain_hat);
+ const biases=hist.map(h=>h.bias_hat);
+ const gLo=Math.min(0.85,...gains)-0.04, gHi=Math.max(1.15,...gains)+0.04;
+ const bAbs=Math.max(0.18,...biases.map(Math.abs))+0.03;
+ const Yg=v=>top+(bottom-top)*(gHi-v)/(gHi-gLo);
+ const Yb=v=>top+(bottom-top)*(bAbs-v)/(2*bAbs);
+ const rlGreen="#0e7258", blue="#2e58b8";
+ let svg=`<rect x="${left}" y="${top}" width="${span}" height="${bottom-top}" fill="#f8fbf9" rx="6"/>`;
+ // Gain horizontal grid + nominal x1.00 reference line
+ for(const gv of [gLo,1.0,gHi]){
+  const y=Yg(gv);
+  const isNom=Math.abs(gv-1.0)<1e-6;
+  svg+=`<path stroke="${isNom?"#96bfb2":"#e2ebe6"}" ${isNom?'stroke-dasharray="4 4"':""} d="M${left} ${y}H${right}"/>`;
+  svg+=`<text x="${left-7}" y="${y+4}" text-anchor="end" fill="${isNom?rlGreen:"#52695f"}">×${numStr(gv,2)}</text>`;
+ }
+ // Bias right-axis ticks
+ for(const bv of [-bAbs,0,bAbs]){
+  const y=Yb(bv);
+  svg+=`<text x="${right+7}" y="${y+4}" text-anchor="start" fill="${bv===0?blue:"#687c99"}">${(bv>0?"+":"")+numStr(bv,2)}</text>`;
+ }
+ // Time labels (first, middle, last)
+ const tickIdx=[...new Set([0,Math.floor((n-1)/2),n-1])];
+ for(const i of tickIdx){
+  svg+=`<text x="${X(i)}" y="186" text-anchor="middle" fill="#52695f">${esc(stampShort(hist[i].stamp))}</text>`;
+ }
+ if(n>1){
+  svg+=`<polyline points="${hist.map((h,i)=>X(i)+","+Yb(h.bias_hat)).join(" ")}" fill="none" stroke="${blue}" stroke-width="2" stroke-dasharray="5 4"/>`;
+  svg+=`<polyline points="${hist.map((h,i)=>X(i)+","+Yg(h.gain_hat)).join(" ")}" fill="none" stroke="${rlGreen}" stroke-width="2.6"/>`;
+ }
+ for(let i=0;i<n;i++){
+  const h=hist[i], isHeat=h.kind==="heat";
+  svg+=`<circle cx="${X(i)}" cy="${Yg(h.gain_hat)}" r="${isHeat?3.6:2.6}" fill="${isHeat?rlGreen:blue}" stroke="white" stroke-width="1.2"/>`;
+ }
+ box.innerHTML=`<svg viewBox="0 0 ${width} 196" font-size="${mobile?10.5:11.5}" role="img" aria-label="${esc(T.learnRlsTitle)}">${svg}<g id="rlsCursor"></g></svg>`;
+ function showIdx(i){
+  const idx=Math.max(0,Math.min(n-1,i));
+  const h=hist[idx];
+  const x=X(idx);
+  const kLbl=h.kind==="heat"?T.rlsKindHeat:T.rlsKindIdle;
+  const bStr=(h.bias_hat>=0?"+":"")+numStr(h.bias_hat,3);
+  const innStr=Number.isFinite(h.innov)?((h.innov>=0?"+":"")+numStr(h.innov,3)):"—";
+  const gasStr=Number.isFinite(h.gas_24h)?numStr(h.gas_24h,1):"—";
+  rd.textContent=T.rlsRd(stampShort(h.stamp),kLbl,numStr(h.gain_hat,3),bStr,innStr,gasStr);
+  const cur=$("rlsCursor");
+  if(cur)cur.innerHTML=`<path stroke="#9baeba" d="M${x} ${top}V${bottom}"/><circle cx="${x}" cy="${Yg(h.gain_hat)}" r="5" fill="${rlGreen}" stroke="white" stroke-width="1.8"/><circle cx="${x}" cy="${Yb(h.bias_hat)}" r="4.2" fill="${blue}" stroke="white" stroke-width="1.6"/>`;
+ }
+ showIdx(rlsSelected!==null?rlsSelected:n-1);
+ box.onpointermove=box.onpointerdown=e=>{
+  const rel=(e.clientX-box.getBoundingClientRect().left-left)/span;
+  const idx=n===1?0:Math.round(Math.max(0,Math.min(1,rel))*(n-1));
+  rlsSelected=idx;showIdx(idx);
+ };
+ box.onpointerleave=e=>{if(e.pointerType==="mouse"){rlsSelected=null;showIdx(n-1)}};
+ box.onkeydown=e=>{
+  if(!["ArrowLeft","ArrowRight"].includes(e.key))return;
+  e.preventDefault();
+  const cur=rlsSelected!==null?rlsSelected:n-1;
+  const idx=Math.max(0,Math.min(n-1,cur+(e.key==="ArrowLeft"?-1:1)));
+  rlsSelected=idx;showIdx(idx);
+ };
+}
+
+function renderLearning(){
+ const T=tr(), d=learningData;
+ if(!d){
+  if(learningFailed){
+   setPill("learnRlsPill",T.noConn,"bad");
+   setPill("nlmsBadge",T.noData,"");
+   setPill("retrainReadyPill",T.noData,"");
+   for(const id of ["learnGain","learnBias","learnHours","learnMae24","archivePct"]){const el=$(id);if(el)el.textContent="—"}
+   if($("learnRlsMeta"))$("learnRlsMeta").textContent=T.learnOffline;
+   if($("rlsGraph"))$("rlsGraph").innerHTML=`<div class="emptyNote">${esc(T.learnOffline)}</div>`;
+   if($("rlsReadout"))$("rlsReadout").textContent="";
+   if($("archiveFill")){$("archiveFill").style.width="0%";$("archiveFill").className="memFill"}
+   for(const id of ["archiveText","nlmsMeta"]){const el=$(id);if(el)el.textContent=""}
+   for(const id of ["nlmsScoreRows","nlmsWeights","retrainRows","policyCoefGrid","policyWeightRows"]){const el=$(id);if(el)el.innerHTML=""}
+  }
+  return;
+ }
+ if(Number.isFinite(d.timezone_offset_hours)&&!latest)tzOffsetHours=d.timezone_offset_hours;
+
+ // 1. Live Online RLS summary + chart
+ const orl=d.online_rl;
+ if(orl){
+  const hh=Number.isFinite(orl.hours_heating)?orl.hours_heating:0;
+  const hi=Number.isFinite(orl.hours_idle)?orl.hours_idle:0;
+  const sk=Number.isFinite(orl.skipped_dirty)?orl.skipped_dirty:0;
+  const st=Number.isFinite(orl.starts_24h)?orl.starts_24h:0;
+  $("learnGain").textContent=Number.isFinite(orl.gain_hat)?"×"+numStr(orl.gain_hat,2):"—";
+  $("learnBias").textContent=Number.isFinite(orl.bias_hat)?((orl.bias_hat>=0?"+":"")+numStr(orl.bias_hat,2)+(lang==="ru"?" °C/ч":" °C/h")):"—";
+  $("learnHours").textContent=`${hh} / ${hi}`;
+  const maeStr=Number.isFinite(orl.mae_24h)?numStr(orl.mae_24h,2)+"°":null;
+  const w05Str=Number.isFinite(orl.within_0_5_24h)?numStr(orl.within_0_5_24h,0):"—";
+  $("learnMae24").textContent=maeStr?`${maeStr} (${w05Str}%)`:"—";
+  if(orl.retrain_recommended)setPill("learnRlsPill",T.rlPillRetrain,"warn");
+  else if(hh+hi===0)setPill("learnRlsPill",T.rlPillWarmup,"info");
+  else setPill("learnRlsPill",T.rlPillNominal,"good");
+  $("learnRlsMeta").textContent=hh+hi>0||maeStr!==null?T.rlMetaLine(hh,hi,sk,maeStr,w05Str,st):T.rlMetaEmpty;
+ }else{
+  setPill("learnRlsPill",T.noData,"");
+  for(const id of ["learnGain","learnBias","learnHours","learnMae24"])$(id).textContent="—";
+  $("learnRlsMeta").textContent=T.rlMetaEmpty;
+ }
+ renderRlsGraph(d.rls_history||[]);
+
+ // 2. NLMS 4-store online calibration
+ const nlms=d.nlms;
+ if(nlms){
+  const learned=Number.isFinite(nlms.learned)?nlms.learned:0;
+  const skipped=Number.isFinite(nlms.skipped)?nlms.skipped:0;
+  setPill("nlmsBadge",T.nlmsBadgeTxt(learned),learned>0?"good":"info");
+  const rows=[1,3,6].map(hr=>{
+   const sc=nlms.scores?.[String(hr)];
+   const n=Number.isFinite(sc?.n)?String(sc.n):"0";
+   const bMae=Array.isArray(sc?.mae)&&Number.isFinite(sc.mae[0])?numStr(sc.mae[0],3)+"°":"—";
+   const iMae=Array.isArray(sc?.mae)&&Number.isFinite(sc.mae[2])?numStr(sc.mae[2],3)+"°":"—";
+   return `<tr><td>${esc(T.inH(hr))}</td><td>${esc(n)}</td><td>${esc(bMae)}</td><td><strong>${esc(iMae)}</strong></td></tr>`;
+  }).join("");
+  if($("nlmsScoreRows"))$("nlmsScoreRows").innerHTML=rows;
+  const w1=nlms.weights?.["1"];
+  if($("nlmsWeights")){
+   if(Array.isArray(w1)&&w1.length===6&&w1.every(Number.isFinite)){
+    $("nlmsWeights").innerHTML=w1.map((v,i)=>{
+     const pct=Math.min(50,Math.abs(v)/0.12*50);
+     const leftPct=v>=0?50:(50-pct);
+     const vStr=(v>=0?"+":"")+numStr(v,3);
+     return `<div class="wRow"><span>${esc(T.nlmsWeightNames[i]||"w"+i)}</span><div class="wTrack"><div class="wMid"></div><div class="wBar${v<0?" neg":""}" style="left:${leftPct.toFixed(1)}%;width:${pct.toFixed(1)}%"></div></div><span class="wVal">${esc(vStr)}</span></div>`;
+    }).join("");
+   }else $("nlmsWeights").innerHTML="";
+  }
+  if($("nlmsMeta"))$("nlmsMeta").textContent=T.nlmsMetaTxt(learned,skipped,Number.isFinite(nlms.at)&&nlms.at>0?stampShort(nlms.at):"");
+ }else{
+  setPill("nlmsBadge",T.noData,"");
+  if($("nlmsScoreRows"))$("nlmsScoreRows").innerHTML=`<tr><td colspan="4" class="muted">${esc(T.nlmsNoData)}</td></tr>`;
+  if($("nlmsWeights"))$("nlmsWeights").innerHTML="";
+  if($("nlmsMeta"))$("nlmsMeta").textContent="";
+ }
+
+ // 3. Weather archive coverage + retrain audit history
+ const wa=d.weather_archive;
+ if(wa&&Number.isFinite(wa.coverage_pct)){
+  const pct=Math.max(0,Math.min(100,wa.coverage_pct));
+  setPill("retrainReadyPill",wa.ready_for_retrain?T.retReady:T.retCollecting,wa.ready_for_retrain?"good":"info");
+  if($("archivePct"))$("archivePct").textContent=numStr(pct,1)+"%";
+  if($("archiveFill")){
+   $("archiveFill").style.width=pct+"%";
+   $("archiveFill").className="memFill"+(wa.ready_for_retrain?"":" warn");
+  }
+  if($("archiveText"))$("archiveText").textContent=T.archiveLine(Number.isFinite(wa.hours_covered)?wa.hours_covered:0,Number.isFinite(wa.window_hours)?wa.window_hours:720,numStr(pct,1),!!wa.ready_for_retrain);
+ }else{
+  setPill("retrainReadyPill",T.noData,"");
+  if($("archivePct"))$("archivePct").textContent="—";
+  if($("archiveFill")){$("archiveFill").style.width="0%";$("archiveFill").className="memFill"}
+  if($("archiveText"))$("archiveText").textContent="";
+ }
+ const rh=Array.isArray(d.retrain_history)?[...d.retrain_history].reverse():[];
+ if($("retrainRows")){
+  if(!rh.length){
+   $("retrainRows").innerHTML=`<tr><td colspan="4" class="muted">${esc(T.retEmpty)}</td></tr>`;
+  }else{
+   $("retrainRows").innerHTML=rh.map(e=>{
+    const cls=e?.promoted?"good":e?.gate_passed?"info":"warn";
+    const lbl=e?.promoted?T.retPromoted:e?.gate_passed?T.retPassed:T.retRejected;
+    const oldM=Number.isFinite(e?.incumbent_mae_c)?numStr(e.incumbent_mae_c,3)+"°":"—";
+    const newM=Number.isFinite(e?.candidate_mae_c)?numStr(e.candidate_mae_c,3)+"°":"—";
+    const covStr=Number.isFinite(e?.weather_coverage_pct)?numStr(e.weather_coverage_pct,1)+"%":"—";
+    return `<tr title="${esc(e?.gate_reason||"")}"><td>${esc(stampShort(e?.at))}</td><td>${esc(covStr)}</td><td>${esc(oldM+" → "+newM)}</td><td><span class="statusTag ${cls}">${esc(lbl)}</span></td></tr>`;
+   }).join("");
+  }
+ }
+
+ // 4. Active policy weights & 7 thermal-physics coefficients
+ const pol=d.active_policy;
+ if(pol&&$("policyCoefGrid")&&$("policyWeightRows")){
+  const coefs=Array.isArray(pol.coef)?pol.coef:[];
+  $("policyCoefGrid").innerHTML=coefs.map((c,i)=>`<span class="coefChip">${esc(T.coefNames[i]||"c"+i)}: <strong>${esc(Number.isFinite(c)?numStr(c,4):"—")}</strong></span>`).join("");
+  const feats=Array.isArray(pol.features)?pol.features:[];
+  const wAsk=Array.isArray(pol.weights?.[0])?pol.weights[0]:[];
+  const wCap=Array.isArray(pol.weights?.[1])?pol.weights[1]:[];
+  $("policyWeightRows").innerHTML=feats.map((f,i)=>{
+   const lbl=T.featNames[f]||f;
+   const aV=Number.isFinite(wAsk[i])?(wAsk[i]>=0?"+":"")+numStr(wAsk[i],3):"—";
+   const cV=Number.isFinite(wCap[i])?(wCap[i]>=0?"+":"")+numStr(wCap[i],2):"—";
+   return `<tr><td>${esc(lbl)} <small class="muted">(${esc(f)})</small></td><td>${esc(aV)}</td><td>${esc(cV)}</td></tr>`;
+  }).join("");
+ }else{
+  if($("policyCoefGrid"))$("policyCoefGrid").innerHTML="";
+  if($("policyWeightRows"))$("policyWeightRows").innerHTML="";
+ }
+}
+
+async function loadLearning(){
+ const seq=++learningSeq;
+ try{
+  const r=await fetch("api/learning",{cache:"no-store",signal:AbortSignal.timeout(9000)});
+  if(!r.ok)throw Error();
+  const data=await r.json();
+  if(seq!==learningSeq)return;
+  learningData=data;
+  learningFailed=false;
+  renderLearning();
+ }catch{
+  if(seq!==learningSeq)return;
+  learningData=null;
+  learningFailed=true;
+  renderLearning();
+ }
+}
+
 for(const h of horizons)$("h"+h).onclick=()=>{
  horizon=h;selected=null;
  for(const k of horizons)$("h"+k).setAttribute("aria-pressed",String(k===h));
  renderGraph();
 };
 $("model").onchange=()=>{modelId=Number($("model").value);selected=null;renderGraph()};
-if(typeof ResizeObserver!=="undefined")new ResizeObserver(()=>renderGraph()).observe($("graph"));
+if(typeof ResizeObserver!=="undefined"){
+ new ResizeObserver(()=>renderGraph()).observe($("graph"));
+ if($("rlsGraph"))new ResizeObserver(()=>{if(activeTab==="learn"&&learningData)renderRlsGraph(learningData.rls_history||[])}).observe($("rlsGraph"));
+}
 
 async function plot(){
  if(loading)return;
@@ -1827,5 +2365,5 @@ async function plot(){
 wireTooltips();
 applyStaticI18n();
 setTab(activeTab,false);
-refresh();plot();setInterval(()=>{if(!sending)refresh()},30000);setInterval(plot,300000);
+refresh();plot();loadLearning();setInterval(()=>{if(!sending)refresh()},30000);setInterval(plot,300000);setInterval(loadLearning,60000);
 </script></html>

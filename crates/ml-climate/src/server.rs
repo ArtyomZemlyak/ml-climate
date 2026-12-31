@@ -3,6 +3,7 @@
 //! Preserves 100% drop-in API compatibility with `/api/status`, `/api/accuracy`, `/api/automation`,
 //! `/api/schedule`, `/10min.csv`, `/replay.js`, `/`, and `/schedule.html`.
 use crate::observer::{chart_forecasts, stale_frame};
+use backend_sim::default_sim_actor;
 use backend_zont::native::{submit_request, NativeState};
 use backend_zont::supervisor::{
     automation_status_with_assets, can_enable_with_assets, read_schedule,
@@ -12,6 +13,12 @@ use climate_core::config::{
     ClimateError, ControllerLock, ControllerLockError, Result, SiteConfig, HISTORY_GAP_WARNING,
 };
 use climate_core::controls::HeatControls;
+use climate_core::models::direct_actor::{is_valid_v2_model, ActorModel};
+use climate_core::models::inertia::read_nlms_snapshot;
+use climate_core::models::online_rl::{
+    is_valid_v3_model, load_retrain_history, OnlinePlantRls,
+};
+use climate_core::weather::weather_archive_stats;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -159,6 +166,67 @@ fn respond_json(stream: &mut TcpStream, val: &Value, code: u16) {
             respond_bytes(stream, b"{}", "application/json", 500);
         }
     }
+}
+
+fn load_active_actor_fast(models_dir: Option<&Path>) -> ActorModel {
+    if let Some(mdir) = models_dir {
+        let heat_dir = mdir.join("heat");
+        let base = if heat_dir.is_dir() { &heat_dir } else { mdir };
+        if let Ok(Some(m)) = read_json_opt::<ActorModel>(&base.join("supply-v3.json"))
+            && is_valid_v3_model(&m)
+        {
+            return m;
+        }
+        if let Ok(Some(m)) = read_json_opt::<ActorModel>(&base.join("supply-v2.json"))
+            && is_valid_v2_model(&m)
+        {
+            return m;
+        }
+    }
+    default_sim_actor()
+}
+
+fn build_learning_payload(ctx: &AppContext, now: i64) -> Value {
+    let actor = load_active_actor_fast(ctx.models_dir.as_deref());
+    let (rls_summary, rls_history, nlms, weather_archive) = if let Some(folder) = &ctx.live_folder {
+        let rls = OnlinePlantRls::load_or_default(folder);
+        let summary = rls.summary(actor.version);
+        let hist: Vec<_> = rls.history.into_iter().collect();
+        let nlms = read_nlms_snapshot(folder);
+        let w_stats = weather_archive_stats(folder, now, 30);
+        (Some(summary), hist, nlms, Some(w_stats))
+    } else {
+        (None, Vec::new(), None, None)
+    };
+    let mut retrain_history = Vec::new();
+    if let Some(mdir) = ctx.models_dir.as_deref() {
+        retrain_history.extend(load_retrain_history(mdir));
+    }
+    if let Some(fdir) = ctx.live_folder.as_deref() {
+        retrain_history.extend(load_retrain_history(fdir));
+    }
+    retrain_history.sort_by_key(|e| (e.at, e.train_steps, e.promote_requested));
+    retrain_history.dedup_by_key(|e| (e.at, e.train_steps, e.promote_requested));
+    if retrain_history.len() > 12 {
+        let drop_n = retrain_history.len() - 12;
+        retrain_history.drain(0..drop_n);
+    }
+
+    json!({
+        "at": now,
+        "timezone_offset_hours": ctx.site.timezone_offset_hours,
+        "online_rl": rls_summary,
+        "rls_history": rls_history,
+        "nlms": nlms,
+        "weather_archive": weather_archive,
+        "retrain_history": retrain_history,
+        "active_policy": {
+            "version": actor.version,
+            "features": actor.features,
+            "weights": actor.weights,
+            "coef": actor.coef,
+        }
+    })
 }
 
 fn serve_file(stream: &mut TcpStream, path: &Path, kind: &str) {
@@ -488,6 +556,9 @@ pub fn handle_connection(ctx: &AppContext, mut stream: TcpStream) {
         match path {
             "/api/status" => {
                 respond_json(&mut stream, &ctx.current_status(now), 200);
+            }
+            "/api/learning" => {
+                respond_json(&mut stream, &build_learning_payload(ctx, now), 200);
             }
             "/api/accuracy" => {
                 if query == "series=1" {

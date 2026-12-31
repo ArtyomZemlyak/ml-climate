@@ -81,6 +81,75 @@ function makeHarness({ search = "", storage = {} } = {}) {
     6: { profile: 23.5, hold: 24.0 },
   };
 
+  let learning = {
+    at: origin,
+    timezone_offset_hours: 2,
+    online_rl: {
+      model_version: 3,
+      gain_hat: 1.04,
+      bias_hat: -0.02,
+      hours_heating: 14,
+      hours_idle: 8,
+      skipped_dirty: 1,
+      mae_24h: 0.22,
+      within_0_5_24h: 92.5,
+      gas_index_24h: 64.2,
+      starts_24h: 3,
+      retrain_recommended: false,
+    },
+    rls_history: [
+      { stamp: origin - 7200, gain_hat: 1.0, bias_hat: 0.0, h_1h: 0.42, innov: 0.05, kind: "heat", mae_24h: 0.26, gas_24h: 60.0 },
+      { stamp: origin - 3600, gain_hat: 1.02, bias_hat: -0.01, h_1h: 0.05, innov: -0.02, kind: "idle", mae_24h: 0.24, gas_24h: 62.1 },
+      { stamp: origin, gain_hat: 1.04, bias_hat: -0.02, h_1h: 0.38, innov: 0.03, kind: "heat", mae_24h: 0.22, gas_24h: 64.2 },
+    ],
+    nlms: {
+      at: origin,
+      learned: 19,
+      skipped: 3,
+      weights: { "1": [0.02, -0.015, 0.04, 0.01, -0.03, 0.005] },
+      scores: {
+        "1": { n: 19, mae: [0.312, 0.26, 0.214] },
+        "3": { n: 17, mae: [0.49, 0.41, 0.34] },
+        "6": { n: 14, mae: [0.68, 0.59, 0.47] },
+      },
+    },
+    weather_archive: {
+      files: 65,
+      hours_covered: 560,
+      window_hours: 720,
+      coverage_pct: 77.8,
+      ready_for_retrain: true,
+    },
+    retrain_history: [
+      {
+        at: origin - 86400,
+        promoted: false,
+        gate_passed: true,
+        promote_requested: false,
+        weather_coverage_pct: 77.8,
+        train_steps: 2800,
+        val_days: 7,
+        incumbent_mae_c: 0.312,
+        candidate_mae_c: 0.278,
+        incumbent_w05_pct: 84.0,
+        candidate_w05_pct: 89.5,
+        candidate_frost_over25_pct: 0.0,
+        candidate_max_starts_day: 4.2,
+        improvement_pct: 3.1,
+        gate_reason: "Passed <script>alert(1)</script> dry-run",
+      },
+    ],
+    active_policy: {
+      version: 3,
+      features: ["offset", "error", "gain_inv_delta", "pza_headroom"],
+      weights: [
+        [-0.12, -1.8, -0.35, 0.14],
+        [45.0, -7.5, -3.2, 2.1],
+      ],
+      coef: [0.002, 0.036, 0.004, 0.014, 0.015, 0.012, 0.005],
+    },
+  };
+
   const requests = [];
   const nativeRequests = [];
   let approved = false;
@@ -106,6 +175,7 @@ function makeHarness({ search = "", storage = {} } = {}) {
     alert: () => {},
     fetch: async (path, opts = {}) => {
       if (path === "api/accuracy?series=1") return { ok: !!series, json: async () => ({ series }) };
+      if (path === "api/learning") return { ok: !!learning, json: async () => learning };
       if (path === "10min.csv") {
         return {
           ok: true,
@@ -147,6 +217,9 @@ function makeHarness({ search = "", storage = {} } = {}) {
     store,
     setSeries: s => {
       series = s;
+    },
+    setLearning: l => {
+      learning = l;
     },
     setApproved: v => {
       approved = v;
@@ -420,7 +493,7 @@ function makeHarness({ search = "", storage = {} } = {}) {
   assert.equal(hRu.elements.get("panelOverview").hidden, true);
   assert.equal(hRu.elements.get("tabBoiler")["aria-selected"], "true");
 
-  // 3b. Verify 4-tab switching, keyboard navigation, KPI badges, flash bar, and (i) tooltips in EN + RU
+  // 3b. Verify 5-tab switching, keyboard navigation, KPI badges, flash bar, and (i) tooltips in EN + RU
   {
     const hUi = makeHarness();
     const { elements: el, device: dev, context: ctx, content: txt, store } = hUi;
@@ -616,6 +689,123 @@ function makeHarness({ search = "", storage = {} } = {}) {
     assert.equal(txt("rlBiasVal"), "-0,05 °C/ч");
     assert.match(txt("onlineRlPill"), /В норме/);
     assert.match(el.get("onlineRlPill").className, /\bgood\b/);
+  }
+
+  // 6. Verify 3-scenario forecast strip + chart (RL vs Native ZONT vs No heat) + schedule transition note
+  {
+    const hSc = makeHarness();
+    const { elements: el, device: dev, origin: org, context: ctx, content: txt } = hSc;
+    // Set origin to 20:00+02:00 so target drops 24 -> 23 at 21:00 within next 6h!
+    dev.origin = "2026-01-15T20:00+02:00";
+    dev.forecast_scenarios = {
+      at: Date.parse(dev.origin) / 1000,
+      model_version: 3,
+      hours: [1, 2, 3, 4, 5, 6],
+      rl: [23.6, 23.4, 23.2, 23.1, 23.0, 23.0],
+      native: [23.7, 23.5, 23.3, 23.0, 22.8, 22.9],
+      no_heat: [23.2, 22.7, 22.2, 21.8, 21.4, 21.0],
+      rl_heat_min_6h: 40,
+      native_heat_min_6h: 70,
+      rl_next_supply: 44.0,
+    };
+    await vm.runInContext("refresh()", ctx);
+    await vm.runInContext("plot()", ctx);
+    assert.equal(txt("fc1"), "23.6°");
+    assert.equal(txt("fc1b"), "ZONT 23.7° · off 23.2°");
+    assert.equal(txt("fc6"), "23.0°");
+    assert.equal(txt("fc6b"), "ZONT 22.9° · off 21.0°");
+    assert.match(txt("fcNote"), /RL ~40 min · ZONT ~70 min.*drops to 23\.0° at 21:00/);
+    // Also verify chart renders all 3 future trajectories when CSV end matches origin
+    dev.origin = "2026-01-15T23:00+02:00";
+    dev.forecast_scenarios.at = org;
+    await vm.runInContext("refresh()", ctx);
+    await vm.runInContext("plot()", ctx);
+    assert.equal(el.get("legRl").hidden, false);
+    assert.equal(el.get("legNoHeat").hidden, false);
+    assert.equal(txt("legFuture"), "Native ZONT");
+    assert.match(txt("caveat"), /With RL 23\.6° \/ ZONT 23\.7° \/ No heat 23\.2°/);
+    assert.doesNotMatch(el.get("graph").innerHTML, /NaN|undefined/);
+
+    // Switching model selector to modelId=1 hides RL/No-heat legend and restores "New forecast"
+    el.get("model").value = "1";
+    el.get("model").onchange();
+    assert.equal(el.get("legRl").hidden, true);
+    assert.equal(txt("legFuture"), "New forecast");
+    el.get("model").value = "0";
+    el.get("model").onchange();
+    assert.equal(txt("legFuture"), "Native ZONT");
+
+    // Switch to RU and verify scenario labels + anti-cycling backend translation
+    el.get("langRu").onclick();
+    assert.equal(txt("fc1b"), "ZONT 23,7° · выкл 23,2°");
+    assert.match(txt("fcNote"), /с RL ~40 мин нагрева · ZONT ~70 мин/);
+    assert.match(
+      vm.runInContext(`trBackend("Задание на шине (котёл в паузе/антицикле)")`, ctx),
+      /антицикл/
+    );
+  }
+
+  // 7. Verify 5th Learning tab (GET /api/learning -> RLS chart, NLMS table/bars, retrain progress/audit, policy weights, XSS escape, offline clear)
+  {
+    const hL = makeHarness({ search: "?tab=learn" });
+    const { elements: el, context: ctx, content: txt, setLearning } = hL;
+    await vm.runInContext("loadLearning()", ctx);
+    assert.equal(el.get("panelLearn").hidden, false);
+    assert.equal(el.get("tabLearn")["aria-selected"], "true");
+    assert.equal(txt("learnGain"), "×1.04");
+    assert.equal(txt("learnBias"), "-0.02 °C/h");
+    assert.equal(txt("learnHours"), "14 / 8");
+    assert.equal(txt("learnMae24"), "0.22° (93%)");
+    assert.match(el.get("rlsGraph").innerHTML, /<svg/);
+    assert.doesNotMatch(el.get("rlsGraph").innerHTML, /NaN|undefined/);
+    assert.match(txt("rlsReadout"), /gain ×1\.040 · drift -0\.020/);
+    assert.match(txt("nlmsBadge"), /19 updates/);
+    assert.match(el.get("nlmsScoreRows").innerHTML, /0\.214°/);
+    assert.match(el.get("nlmsWeights").innerHTML, /Slab 2h/);
+    assert.equal(txt("archivePct"), "77.8%");
+    assert.match(txt("retrainReadyPill"), /Ready/);
+    assert.match(el.get("retrainRows").innerHTML, /Passed \(dry-run\)/);
+    assert.doesNotMatch(el.get("retrainRows").innerHTML, /<script>/, "gate_reason must be HTML-escaped");
+    assert.match(el.get("policyWeightRows").innerHTML, /Live RLS heating gain/);
+
+    // Switch to RU
+    el.get("langRu").onclick();
+    assert.equal(txt("tabLearn"), "Обучение");
+    assert.equal(txt("learnBias"), "-0,02 °C/ч");
+    assert.match(txt("nlmsBadge"), /Обновлений: 19/);
+    assert.match(el.get("retrainRows").innerHTML, /Прошла тест/);
+    assert.match(el.get("policyWeightRows").innerHTML, /Живая отдача RLS/);
+
+    // Offline / failed api/learning clears ALL Learning tab cards cleanly (zero stale rows/bars)
+    setLearning(null);
+    await vm.runInContext("loadLearning()", ctx);
+    assert.equal(txt("learnGain"), "—");
+    assert.match(txt("learnRlsPill"), /Нет связи/);
+    assert.match(el.get("rlsGraph").innerHTML, /недоступны/);
+    assert.equal(el.get("archiveFill").style.width, "0%");
+    assert.equal(txt("archiveText"), "");
+    assert.equal(el.get("nlmsScoreRows").innerHTML, "");
+    assert.equal(el.get("nlmsWeights").innerHTML, "");
+    assert.equal(el.get("retrainRows").innerHTML, "");
+    assert.equal(el.get("policyWeightRows").innerHTML, "");
+
+    // Corrupt / partially null /api/learning fields must NOT throw or emit NaN into SVG
+    setLearning({
+      at: null,
+      online_rl: { gain_hat: null, bias_hat: NaN, hours_heating: null, hours_idle: 0 },
+      rls_history: [
+        { stamp: null, gain_hat: NaN, bias_hat: 0.0, kind: "heat" },
+        { stamp: origin, gain_hat: 1.01, bias_hat: 0.0, innov: null, gas_24h: null, kind: "idle" },
+      ],
+      nlms: { at: null, learned: null, skipped: null, scores: { "1": { n: "<b>1</b>", mae: [null, 0.2, NaN] } } },
+      weather_archive: { coverage_pct: null },
+      retrain_history: [{ at: null, incumbent_mae_c: null, candidate_mae_c: NaN, weather_coverage_pct: null }],
+      active_policy: { version: 3, features: ["offset"], weights: [[null], [NaN]], coef: [null, 0.03] },
+    });
+    await vm.runInContext("loadLearning()", ctx);
+    assert.match(el.get("rlsGraph").innerHTML, /<svg/);
+    assert.doesNotMatch(el.get("rlsGraph").innerHTML, /NaN|undefined/);
+    assert.doesNotMatch(el.get("nlmsScoreRows").innerHTML, /<b>/);
   }
 
   console.log("All ml-climate web portal & simulator tests passed (EN + RU)");

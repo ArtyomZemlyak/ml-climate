@@ -12,11 +12,14 @@ use climate_core::config::{
     SiteConfig,
 };
 use climate_core::models::climate::{estimate, short_forecast, EstimateOutput};
-use climate_core::models::direct_actor::recommend_with_rls as actor_recommend_with_rls;
+use climate_core::models::direct_actor::{
+    observer_update, recommend_with_rls as actor_recommend_with_rls, ActorModel,
+};
 use climate_core::models::dispatch::{project as dispatch_project, DispatchOutput};
-use climate_core::models::heat::{coverage, load_measurements};
+use climate_core::models::heat::{coverage, load_measurements, ThermalGrid};
+use climate_core::models::heat_plan::state_at;
 use climate_core::models::inertia::project_inertia_plan;
-use climate_core::models::online_rl::OnlinePlantRls;
+use climate_core::models::online_rl::{forecast_scenarios, ForecastScenarios, OnlinePlantRls};
 use climate_core::models::recovery;
 use climate_core::models::transfer::{
     planner_shadow, transfer_shadow, transition_scenarios, TransitionRow,
@@ -329,10 +332,26 @@ pub fn evaluate_local_snapshot(
         && (models.direct.is_some()
             || (models.inertia.is_some() && models.active_actor().is_some()))
     {
-        let water_path = folder
-            .parent()
-            .and_then(|p| NativeState::read(p).ok())
-            .and_then(|s| s.layout.map(|l| ZontConfig::water_status_path(l.wid)));
+        let native_state = folder.parent().and_then(|p| NativeState::read(p).ok());
+        let water_path = native_state
+            .as_ref()
+            .and_then(|s| s.layout.as_ref().map(|l| ZontConfig::water_status_path(l.wid)));
+        let active_presets: Vec<f64> = native_state
+            .as_ref()
+            .and_then(|s| s.layout.as_ref())
+            .map(|l| {
+                let mut temps: Vec<f64> = l
+                    .ids
+                    .keys()
+                    .filter_map(|k| k.parse::<i64>().ok())
+                    .filter(|&v| v > 0)
+                    .map(|v| v as f64)
+                    .collect();
+                temps.sort_by(|a, b| a.total_cmp(b));
+                temps
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| zont.supply_presets_c.iter().map(|&v| v as f64).collect());
         match load_measurements(
             folder,
             last_ts,
@@ -348,20 +367,22 @@ pub fn evaluate_local_snapshot(
                 let has_transition = result.get("transition_v1").and_then(|v| {
                     serde_json::from_value::<BTreeMap<String, TransitionRow>>(v.clone()).ok()
                 });
+                let weather_pair = weather_grid_from_docs(&weather_docs, last_ts, &stamps);
+                let mut latest_rls: Option<OnlinePlantRls> = None;
                 if let Some(trans) = has_transition
                     && complete == 216
                     && models.direct.is_some()
                     && models.plant_coef.is_some()
                 {
-                    match weather_grid_from_docs(&weather_docs, last_ts, &stamps) {
+                    match &weather_pair {
                         Ok((w_grid, w_ts)) => {
                             match heat_shadow_snapshot(
                                 folder,
                                 last_ts,
                                 &stamps,
                                 &z,
-                                &w_grid,
-                                &w_ts,
+                                w_grid,
+                                w_ts,
                                 &trans,
                                 models,
                                 air_band,
@@ -395,14 +416,14 @@ pub fn evaluate_local_snapshot(
                     && weather_lag == 0
                     && let (Some(im), Some(actor)) = (&models.inertia, models.active_actor())
                 {
-                    match weather_grid_from_docs(&weather_docs, last_ts, &stamps) {
+                    match &weather_pair {
                         Ok((w_grid, _)) => {
                             let mut rls = OnlinePlantRls::load_or_default(folder);
                             if let Some(coef) = models.rls_coef() {
                                 rls.advance_from_grid(
                                     &stamps,
                                     &z,
-                                    &w_grid,
+                                    w_grid,
                                     &sched,
                                     site.timezone_offset_hours,
                                     &coef,
@@ -418,7 +439,7 @@ pub fn evaluate_local_snapshot(
                             if let Some(rec) = recovery::calculate_with_rls(
                                 &stamps,
                                 &z,
-                                &w_grid,
+                                w_grid,
                                 &im.plant,
                                 actor,
                                 air_band,
@@ -430,6 +451,7 @@ pub fn evaluate_local_snapshot(
                             ) {
                                 result.insert("recovery".into(), serde_json::to_value(&rec)?);
                             }
+                            latest_rls = Some(rls);
                         }
                         Err(e) => {
                             eprintln!(
@@ -445,12 +467,11 @@ pub fn evaluate_local_snapshot(
                     && let Some(coef) = models.rls_coef()
                 {
                     let mut rls = OnlinePlantRls::load_or_default(folder);
-                    if let Ok((w_grid, _)) = weather_grid_from_docs(&weather_docs, last_ts, &stamps)
-                    {
+                    if let Ok((w_grid, _)) = &weather_pair {
                         rls.advance_from_grid(
                             &stamps,
                             &z,
-                            &w_grid,
+                            w_grid,
                             &sched,
                             site.timezone_offset_hours,
                             &coef,
@@ -461,6 +482,42 @@ pub fn evaluate_local_snapshot(
                     }
                     let ver = models.active_actor().map(|a| a.version).unwrap_or(2);
                     result.insert("online_rl".into(), serde_json::to_value(rls.summary(ver))?);
+                    latest_rls = Some(rls);
+                }
+
+                // Compute 6-hour side-by-side scenarios: RL control vs Native ZONT relay vs Passive (boiler OFF)
+                if let (Some(actor), Some(coef)) = (models.active_actor(), models.rls_coef())
+                    && let Ok((w_grid, _)) = &weather_pair
+                {
+                    let rls = latest_rls.unwrap_or_else(|| {
+                        let mut r = OnlinePlantRls::load_or_default(folder);
+                        if !persist_state {
+                            r.advance_from_grid(
+                                &stamps,
+                                &z,
+                                w_grid,
+                                &sched,
+                                site.timezone_offset_hours,
+                                &coef,
+                            );
+                        }
+                        r
+                    });
+                    if let Some(sc) = build_live_forecast_scenarios(
+                        last_ts,
+                        &z,
+                        w_grid,
+                        actor,
+                        &coef,
+                        &rls,
+                        air_band,
+                        &sched,
+                        site.timezone_offset_hours,
+                        &site.pza_curve,
+                        &active_presets,
+                    ) {
+                        result.insert("forecast_scenarios".into(), serde_json::to_value(&sc)?);
+                    }
                 }
             }
             Err(e) => {
@@ -578,9 +635,34 @@ pub fn evaluate_sim_snapshot(
         )?;
     }
 
+    let scenarios_val = <[f64; 7]>::try_from(actor.coef.as_slice())
+        .ok()
+        .and_then(|coef| {
+            let presets: Vec<f64> = sim
+                .sim_config()
+                .supply_presets_c
+                .iter()
+                .map(|&v| v as f64)
+                .collect();
+            build_live_forecast_scenarios(
+                stamp,
+                &z,
+                &w_grid,
+                actor,
+                &coef,
+                &rls,
+                band,
+                sched,
+                site.timezone_offset_hours,
+                &site.pza_curve,
+                &presets,
+            )
+        })
+        .and_then(|sc| serde_json::to_value(sc).ok());
+
     let end_idx = z.len() - 1;
     let origin = site.format_local_minute(stamp);
-    Ok(json!({
+    let mut out = json!({
         "mode": "live",
         "backend": "sim",
         "site_name": site.site_name,
@@ -650,7 +732,129 @@ pub fn evaluate_sim_snapshot(
             "online_rl": online_rl_summary
         },
         "online_rl": online_rl_summary
-    }))
+    });
+    if let (Some(obj), Some(sc)) = (out.as_object_mut(), scenarios_val) {
+        obj.insert("forecast_scenarios".into(), sc);
+    }
+    Ok(out)
+}
+
+/// Build side-by-side 6-hour closed-loop trajectories (`RL` vs `Native relay` vs `No heat`)
+/// from full or partially recovered 10-minute telemetry.
+#[allow(clippy::too_many_arguments)]
+fn build_live_forecast_scenarios(
+    stamp: i64,
+    z: &ThermalGrid,
+    w_grid: &[[f64; 5]],
+    actor: &ActorModel,
+    coef: &[f64; 7],
+    rls: &OnlinePlantRls,
+    air_band: f64,
+    schedule: &[f64; 24],
+    tz_offset_hours: i32,
+    pza_curve: &climate_core::config::PzaCurve,
+    presets: &[f64],
+) -> Option<ForecastScenarios> {
+    let n = z.len();
+    if n < 7 || !z.is_well_formed(n) || w_grid.len() < n + 36 {
+        return None;
+    }
+    let end = n - 1;
+    let r_now = z.r[end];
+    let st_now = z.status[end];
+    let wt_now = z.water[end];
+    if !r_now.is_finite() || !st_now.is_finite() || !wt_now.is_finite() {
+        return None;
+    }
+
+    // Use exact 2-store state when 12h dose wash-in is clean; otherwise estimate bounded tail stores
+    let s0 = {
+        let exact = state_at(z, end);
+        if exact.iter().all(|v| v.is_finite()) {
+            exact
+        } else {
+            let mut fast = 0.0;
+            let mut slow = 0.0;
+            let mut w_f = 0.0;
+            let mut w_s = 0.0;
+            let d_f = (-1.0f64 / 6.0).exp();
+            let d_s = (-1.0f64 / 24.0).exp();
+            let mut wf = 1.0;
+            let mut ws = 1.0;
+            for k in 0..72.min(n) {
+                let d = z.dose[end - k];
+                if d.is_finite() {
+                    fast += wf * d;
+                    slow += ws * d;
+                    w_f += wf;
+                    w_s += ws;
+                }
+                wf *= d_f;
+                ws *= d_s;
+            }
+            let f_est = if w_f > 0.0 { (fast / w_f).clamp(0.0, 40.0) } else { 0.0 };
+            let s_est = if w_s > 0.0 { (slow / w_s).clamp(0.0, 40.0) } else { 0.0 };
+            [r_now, f_est, s_est, st_now, wt_now]
+        }
+    };
+
+    let mut lag_ring = [r_now; 6];
+    for k in 0..6 {
+        let v = z.r[end.saturating_sub(6 - k)];
+        lag_ring[k] = if v.is_finite() { v } else { r_now };
+    }
+
+    // Estimate recent causal residual observer over clean non-DHW contiguous tail (up to 36 bins)
+    let mut obs0 = 0.0;
+    let tail_start = n.saturating_sub(36).max(1);
+    for i in tail_start..n {
+        let sb = state_at(z, i - 1);
+        let ra = z.r[i];
+        let met = w_grid[i];
+        if sb.iter().all(|v| v.is_finite())
+            && ra.is_finite()
+            && met.iter().all(|v| v.is_finite())
+            && z.dhw[i - 1] == 0.0
+            && z.dhw[i] == 0.0
+            && (ra - sb[0]).abs() <= 0.6
+        {
+            obs0 = observer_update(obs0, sb[0], sb[1], sb[2], ra, met, coef);
+        }
+    }
+
+    let was = s0[3];
+    let last_change = z.status.iter().rposition(|&v| v.is_finite() && v != was);
+    let dwell0 = match last_change {
+        Some(idx) => end - idx,
+        None => 3,
+    };
+    let prev_cap0 = if was > 0.5 {
+        if z.cs[end].is_finite() {
+            z.cs[end].clamp(30.0, 70.0)
+        } else {
+            wt_now.clamp(30.0, 70.0)
+        }
+    } else {
+        0.0
+    };
+
+    forecast_scenarios(
+        stamp,
+        s0,
+        lag_ring,
+        &w_grid[end..end + 37],
+        actor,
+        coef,
+        Some(rls),
+        obs0,
+        prev_cap0,
+        dwell0,
+        air_band,
+        schedule,
+        tz_offset_hours,
+        pza_curve,
+        presets,
+    )
 }
 
 /// Produce `control` preview record for portal compatibility.

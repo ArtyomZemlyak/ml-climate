@@ -1922,26 +1922,27 @@ pub fn inspect_lease<T: ZontTransport>(
         let w_active = w.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
         let b_tgt = b.get("target_temp").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let tf = target as f64;
-        if (target != 0
-            && w_active
-            && device.ch
-            && (device.bus - tf).abs() <= 1.0
-            && (b_tgt - tf).abs() <= 1.0)
-            || (target == 0 && !device.ch)
-        {
+        let bus_matches = (device.bus - tf).abs() <= 1.0 && (b_tgt - tf).abs() <= 1.0;
+        let standby_margin = (s.boiler.filter(|v| v.is_finite()).unwrap_or(5.0) * 0.5 + 0.5)
+            .clamp(2.0, 5.5);
+        if (target != 0 && w_active && device.ch && bus_matches) || (target == 0 && !device.ch) {
             s.confirmed = Some(device.bus_at);
             s.message = if target != 0 {
                 "Задание подтверждено по шине".into()
             } else {
                 "Пауза подтверждена по шине".into()
             };
-        } else if target != 0 && !device.ch && !w_active && device.water >= tf - 2.0 {
+        } else if target != 0 && w_active && !device.ch && bus_matches {
+            // OpenTherm bus and boiler circuit already hold our exact preset; boiler is in normal
+            // burner anti-cycling / ignition standby (not a bus mismatch).
+            s.confirmed = Some(device.bus_at);
+            s.standby = Some(true);
+            s.message = "Задание на шине (котёл в паузе/антицикле)".into();
+        } else if target != 0 && !device.ch && !w_active && device.water >= tf - standby_margin {
             s.standby = Some(true);
             s.message = "Вода уже достаточно тёплая. Запрос нагрева снят".into();
         } else {
-            let mm = *s
-                .mismatch
-                .get_or_insert(if s.confirmed.is_some() { now } else { sent });
+            let mm = *s.mismatch.get_or_insert(now);
             if now.saturating_sub(mm) >= 120
                 || (s.confirmed.is_none() && now.saturating_sub(sent) >= 180)
             {

@@ -24,7 +24,9 @@ use climate_core::models::heat::{
 };
 use climate_core::models::heat_plan::{compare as heat_compare, relay, state_at};
 use climate_core::models::inertia::{plant_step, project_inertia_plan};
-use climate_core::models::online_rl::{retrain_policy_v3, RetrainConfig};
+use climate_core::models::online_rl::{
+    append_retrain_history_atomic, retrain_policy_v3, RetrainConfig, RetrainHistoryEntry,
+};
 use climate_core::models::recovery;
 use climate_core::models::ModelBundle;
 use climate_core::weather::load_archived_weather_grid;
@@ -948,9 +950,9 @@ fn cmd_retrain(args: &[String]) {
         presets,
     };
 
-    let (stamps, z, w, weather_coverage_pct) = if synthetic {
+    let (stamps, z, w, weather_coverage_pct, history_fallback_dir) = if synthetic {
         let (s, grid, wg) = synthesize_retrain_archive(&site, days);
-        (s, grid, wg, 100.0)
+        (s, grid, wg, 100.0, None)
     } else {
         if site.backend.kind != "zont" {
             eprintln!(
@@ -992,7 +994,7 @@ fn cmd_retrain(args: &[String]) {
             * 10.0)
             .round()
             / 10.0;
-        (stamps, z, w, cov)
+        (stamps, z, w, cov, Some(folder))
     };
 
     let t0 = Instant::now();
@@ -1041,6 +1043,39 @@ fn cmd_retrain(args: &[String]) {
             std::process::exit(1);
         }
         written_path = Some(target);
+    }
+
+    // Record compact retrain audit entry for the Learning UI when running against real telemetry
+    if !synthetic {
+        let entry = RetrainHistoryEntry {
+            at: unix_now(),
+            promoted: written_path.is_some(),
+            gate_passed: report.promoted,
+            promote_requested: promote,
+            weather_coverage_pct,
+            train_steps: report.train_steps,
+            val_days: report.val_days,
+            incumbent_mae_c: report.incumbent.mean_mae_c,
+            candidate_mae_c: report.candidate.mean_mae_c,
+            incumbent_w05_pct: report.incumbent.mean_within_0_5_pct,
+            candidate_w05_pct: report.candidate.mean_within_0_5_pct,
+            candidate_frost_over25_pct: report.candidate.frost_over25_pct,
+            candidate_max_starts_day: report.candidate.max_starts_per_day,
+            improvement_pct: report.improvement_pct,
+            gate_reason: report.gate_reason.clone(),
+        };
+        let saved_primary = models_dir
+            .as_deref()
+            .is_some_and(|mdir| append_retrain_history_atomic(mdir, entry.clone()).is_ok());
+        if !saved_primary
+            && let Some(ref fdir) = history_fallback_dir
+            && let Err(e) = append_retrain_history_atomic(fdir, entry)
+        {
+            eprintln!(
+                "Warning: could not persist retrain-history.json in {}: {e}",
+                fdir.display()
+            );
+        }
     }
 
     if as_json {

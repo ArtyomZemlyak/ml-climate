@@ -188,6 +188,11 @@ impl<T: ZontTransport> HeatingBackend for ZontBackend<T> {
                     s.sent = Some(current);
                     s.until = Some(current + duration_mins * 60);
                     s.confirmed = None;
+                    s.bus = None;
+                    s.standby = None;
+                    s.mismatch = None;
+                    s.reached = None;
+                    s.diagnostic = None;
                     s.ack = Some(false);
                     s.restored_at = None;
                     s.return_since = None;

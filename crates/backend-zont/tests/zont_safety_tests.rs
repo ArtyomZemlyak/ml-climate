@@ -1588,3 +1588,154 @@ fn select_vote_accepts_actor_v3_and_rejects_unknown_versions() {
         "legacy actor version 1 must be rejected"
     );
 }
+
+#[test]
+fn inspect_lease_confirms_stepdown_anticycle_and_boiler_hysteresis_standby() {
+    let (site, zont) = synthetic_site_and_zont();
+    let sent = 1_767_225_600;
+    let cfg = synthetic_water_config(&site, &zont);
+    let layout = parse_layout(&cfg, &zont)
+        .expect("parse_layout")
+        .expect("layout");
+    let mode_40 = *layout.ids.get("40").expect("preset 40");
+
+    // Step 1 (+21s): residual bus=49 while water=44.4 cools down and w_active=false -> sets mismatch=now (not sent)
+    let v3_cool = synthetic_v3_devices(
+        &zont,
+        mode_40,
+        zont.paired_air_park_temp_c,
+        false,
+        Some(9),
+        mode_40,
+        40.0,
+        false,
+        Some(9),
+        Some(49.0),
+        true,
+        false,
+        23.6,
+        -9.2,
+    );
+    let api1 = MockTransport::new(zont.device_id, sent + 21, move |url, _| {
+        if url == V3_DEVICES {
+            Ok(v3_cool.clone())
+        } else {
+            Ok(json!({"ok": true}))
+        }
+    });
+    let mut dev1 = DeviceSession::new(&api1, &site, &zont, true);
+    dev1.configuration = Some(cfg.clone());
+    dev1.outside = Some(-9.2);
+    dev1.water = 44.4;
+    dev1.water_at = sent + 21;
+    dev1.bus = 49.0;
+    dev1.bus_at = sent + 21;
+    dev1.ch = true;
+
+    let mut st = NativeState {
+        layout: Some(layout.clone()),
+        ack: Some(true),
+        boiler: Some(5.0),
+        sent: Some(sent),
+        until: Some(sent + 600),
+        desired: Some(40),
+        ..Default::default()
+    };
+    let (a1, b1, cs1) = read_circuits(&dev1).expect("read_circuits cool");
+    inspect_lease(&mut st, &dev1, sent + 21, &a1, &b1, &cs1)
+        .expect("initial cooldown mismatch must wait, not alarm immediately");
+    assert_eq!(st.mismatch, Some(sent + 21));
+
+    // Step 2 (+141s, 120s since mismatch): water cooled to 37.3, w_active=true, bus=40.0, b_tgt=40.0,
+    // boiler temporarily ch=false (Mizudo burner anti-cycling) -> MUST confirm and clear mismatch!
+    let v3_anti = synthetic_v3_devices(
+        &zont,
+        mode_40,
+        zont.paired_air_park_temp_c,
+        false,
+        Some(7),
+        mode_40,
+        40.0,
+        true,
+        Some(7),
+        Some(40.0),
+        false,
+        false,
+        23.6,
+        -9.2,
+    );
+    let api2 = MockTransport::new(zont.device_id, sent + 141, move |url, _| {
+        if url == V3_DEVICES {
+            Ok(v3_anti.clone())
+        } else {
+            Ok(json!({"ok": true}))
+        }
+    });
+    let mut dev2 = DeviceSession::new(&api2, &site, &zont, true);
+    dev2.configuration = Some(cfg.clone());
+    dev2.outside = Some(-9.2);
+    dev2.water = 37.3;
+    dev2.water_at = sent + 141;
+    dev2.bus = 40.0;
+    dev2.bus_at = sent + 141;
+    dev2.ch = false;
+
+    let (a2, b2, cs2) = read_circuits(&dev2).expect("read_circuits anticycle");
+    inspect_lease(&mut st, &dev2, sent + 141, &a2, &b2, &cs2)
+        .expect("bus=40 + b_tgt=40 + w_active=true during anti-cycling must confirm");
+    assert_eq!(st.confirmed, Some(sent + 141));
+    assert_eq!(st.standby, Some(true));
+    assert_eq!(st.mismatch, None);
+
+    // Step 3: Hysteresis standby (boiler=5.0 -> margin=3.0 -> 37.3 >= 37.0) with !w_active & !ch must also stay healthy
+    let v3_hyst = synthetic_v3_devices(
+        &zont,
+        mode_40,
+        zont.paired_air_park_temp_c,
+        false,
+        Some(7),
+        mode_40,
+        40.0,
+        false,
+        Some(7),
+        Some(40.0),
+        false,
+        false,
+        23.6,
+        -9.2,
+    );
+    let api3 = MockTransport::new(zont.device_id, sent + 160, move |url, _| {
+        if url == V3_DEVICES {
+            Ok(v3_hyst.clone())
+        } else {
+            Ok(json!({"ok": true}))
+        }
+    });
+    let mut dev3 = DeviceSession::new(&api3, &site, &zont, true);
+    dev3.configuration = Some(cfg);
+    dev3.outside = Some(-9.2);
+    dev3.water = 37.3;
+    dev3.water_at = sent + 160;
+    dev3.bus = 40.0;
+    dev3.bus_at = sent + 160;
+    dev3.ch = false;
+    let (a3, b3, cs3) = read_circuits(&dev3).expect("read_circuits hyst");
+    inspect_lease(&mut st, &dev3, sent + 160, &a3, &b3, &cs3)
+        .expect("water 37.3 within 5C boiler hysteresis below 40C must be standby");
+    assert_eq!(st.standby, Some(true));
+
+    // Step 4: True stuck-high bus=49 persisting >=120s MUST still fail closed with Bus confirmation mismatch!
+    let mut st_bad = NativeState {
+        layout: Some(layout),
+        ack: Some(true),
+        boiler: Some(5.0),
+        sent: Some(sent),
+        until: Some(sent + 600),
+        desired: Some(40),
+        mismatch: Some(sent + 21),
+        ..Default::default()
+    };
+    let err = inspect_lease(&mut st_bad, &dev1, sent + 145, &a1, &b1, &cs1)
+        .expect_err("persistent stuck-high bus mismatch >= 120s must fail closed");
+    assert!(err.to_string().contains("Bus confirmation mismatch"));
+}

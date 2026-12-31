@@ -718,6 +718,60 @@ pub fn load_archived_weather_grid(
     (out, cached_steps)
 }
 
+/// Fast read-only inventory of archived `forecast-*.json.gz` files for the Learning dashboard.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WeatherArchiveStats {
+    pub files: usize,
+    pub hours_covered: usize,
+    pub window_hours: usize,
+    pub coverage_pct: f64,
+    pub ready_for_retrain: bool,
+}
+
+/// Count how many hours in the trailing `window_days` window are covered by archived
+/// `forecast-<hour>.json.gz` filenames (each covers `[h-48..=h]` realized hours; zero decompression).
+pub fn weather_archive_stats(folder: &Path, now_ts: i64, window_days: usize) -> WeatherArchiveStats {
+    let window_hours = window_days.clamp(1, 90) * 24;
+    let end_h = now_ts.div_euclid(3600);
+    let start_h = end_h - (window_hours as i64) + 1;
+    let mut covered = vec![false; window_hours];
+    let mut files = 0usize;
+
+    if let Ok(rd) = fs::read_dir(folder) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(rest) = s
+                .strip_prefix("forecast-")
+                .and_then(|r| r.strip_suffix(".json.gz"))
+                && let Ok(h) = rest.parse::<i64>()
+            {
+                // Each Open-Meteo archive includes past_days=2 realized hours [h - 48 ..= h]
+                let lo = h.saturating_sub(48).max(start_h);
+                let hi = h.min(end_h);
+                if lo <= hi {
+                    files += 1;
+                    for hr in lo..=hi {
+                        let idx = (hr - start_h) as usize;
+                        if idx < window_hours {
+                            covered[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let hours_covered = covered.into_iter().filter(|&b| b).count();
+    let coverage_pct = ((100.0 * (hours_covered as f64) / (window_hours as f64)) * 10.0).round() / 10.0;
+    WeatherArchiveStats {
+        files,
+        hours_covered,
+        window_hours,
+        coverage_pct,
+        ready_for_retrain: coverage_pct >= 75.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,6 +842,38 @@ mod tests {
         assert!((grid[2][0] - (-15.5)).abs() < 1e-9);
         assert!((grid[2][1] - 7.0).abs() < 1e-9);
         assert!((grid[2][3] - 0.0).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weather_archive_stats_counts_30d_coverage_and_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "ml_climate_weather_stats_{}_{}",
+            std::process::id(),
+            crate::config::unix_now()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let now_h = 500_000i64;
+        let now_ts = now_h * 3600 + 123;
+        // 1 file covers 49 realized hours [h-48..=h] out of 720h (< 75%)
+        fs::write(dir.join(format!("forecast-{now_h}.json.gz")), b"").unwrap();
+        let s1 = weather_archive_stats(&dir, now_ts, 30);
+        assert_eq!(s1.files, 1);
+        assert_eq!(s1.hours_covered, 49);
+        assert_eq!(s1.window_hours, 720);
+        assert!(!s1.ready_for_retrain);
+
+        // Add files every 48h across 30 days -> full 100% coverage -> ready_for_retrain = true
+        for step in 1..=16 {
+            let h = now_h - step * 48;
+            fs::write(dir.join(format!("forecast-{h}.json.gz")), b"").unwrap();
+        }
+        // Corrupt/extreme filename must not overflow or panic
+        fs::write(dir.join(format!("forecast-{}.json.gz", i64::MIN)), b"").unwrap();
+        let s2 = weather_archive_stats(&dir, now_ts, 30);
+        assert_eq!(s2.hours_covered, 720);
+        assert!((s2.coverage_pct - 100.0).abs() < 1e-9);
+        assert!(s2.ready_for_retrain);
         let _ = fs::remove_dir_all(&dir);
     }
 }
