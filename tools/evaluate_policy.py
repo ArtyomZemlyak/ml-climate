@@ -119,13 +119,29 @@ def rollout_suite(
     pipe = s[..., 1].copy()
     observed = s
     retention = np.exp(-10.0 / max(lag, 0.001))
+    is_v3 = bank.shape[-1] == len(tp.FEATURES_V3)
+    if is_v3:
+        gain_hat = np.ones_like(obs)
+        p_gain = np.full_like(obs, 0.04)
+        bias_hat = np.zeros_like(obs)
+        p_bias = np.full_like(obs, 0.015)
+        h_acc = np.zeros_like(obs)
+        b_acc = np.zeros_like(obs)
+        r_acc = np.zeros_like(obs)
     rows = []
 
     for j in range(steps):
         t = idx_arr + j
         h = weather_idx + j
         was = s[..., 3]
-        call, cap = tp.eval_policy(bank[:, None], observed, ring[j % 6], w[h], ctx[h], obs, previous, dwell, limits)
+        if is_v3:
+            pza_j = np.floor(tp.pza_curve(w[h, 0], pza_x, pza_y) - 0.1)[None, :]
+            call, cap = tp.eval_policy_v3(
+                bank[:, None], observed, ring[j % 6], w[h], ctx[h], obs, previous, dwell,
+                gain_hat, bias_hat, pza_j, limits,
+            )
+        else:
+            call, cap = tp.eval_policy(bank[:, None], observed, ring[j % 6], w[h], ctx[h], obs, previous, dwell, limits)
         ring[j % 6] = s[..., 0]
 
         if limits_mode == "pza_presets":
@@ -166,13 +182,37 @@ def rollout_suite(
             observed[..., 2] = tp.DECAY_2[1] * before[..., 2] + (1.0 - tp.DECAY_2[1]) * dose_obs
 
         obs = tp.update_observer(obs, before, observed, w[h + 1], coef)
+        if is_v3:
+            air_n, wind_n, _, se_n, nw_n = np.moveaxis(w[h + 1], -1, 0)
+            loss_n = (air_n - before[..., 0]) / 30.0
+            dr_base = (
+                coef[0]
+                + loss_n * (coef[1] + coef[2] * wind_n / 12.0)
+                + coef[5] * se_n / 300.0
+                + coef[6] * nw_n / 150.0
+            ) / 6.0
+            dr_heat = (coef[3] * before[..., 1] + coef[4] * before[..., 2]) / 24.0 / 6.0
+            h_acc += dr_heat
+            b_acc += dr_base
+            r_acc += observed[..., 0] - before[..., 0]
+            if (j + 1) % 6 == 0:
+                gain_hat, p_gain, bias_hat, p_bias = tp.update_rls_vec(
+                    gain_hat, p_gain, bias_hat, p_bias, h_acc, b_acc, r_acc
+                )
+                h_acc.fill(0.0)
+                b_acc.fill(0.0)
+                r_acc.fill(0.0)
+
         err = s[..., 0] - ctx[h, 0]
-        rows.append(np.stack([err, call * (1.0 - was), was * call * np.abs(previous - cap), s[..., 0], cap, s[..., 4]], axis=-1))
+        g_burn = tp.gas_energy_vec(call, s[..., 4], s[..., 0])
+        rows.append(
+            np.stack([err, call * (1.0 - was), was * call * np.abs(previous - cap), s[..., 0], cap, s[..., 4], g_burn], axis=-1)
+        )
         dwell = np.where(was == call, dwell + 1, 1)
         previous = cap
 
-    e, start_ev, change, temp, cap_arr, bt = np.moveaxis(np.asarray(rows), -1, 0)
-    if not np.isfinite(e + start_ev + change + temp + cap_arr + bt).all():
+    e, start_ev, change, temp, cap_arr, bt, g_arr = np.moveaxis(np.asarray(rows), -1, 0)
+    if not np.isfinite(e + start_ev + change + temp + cap_arr + bt + g_arr).all():
         raise ValueError("Non-finite rollout metric encountered")
 
     step_cost = (
@@ -215,6 +255,7 @@ def rollout_suite(
             "max_requested": float(water.max()),
             "max_flow": float(bt[:, i].max()),
             "flow_ge_65_pct": f65,
+            "gas_index": float(g_arr[:, i].mean()),
             "cost": sel_cost,
         }
         out.append({k: round(v, 5) for k, v in metrics.items()})
@@ -432,16 +473,19 @@ def main() -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "supply-results.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    is_v3 = candidate.shape[-1] == len(tp.FEATURES_V3)
+    ver = 3 if is_v3 else 2
+    out_name = f"supply-v{ver}.json"
     policy_doc = {
         "weights": candidate.tolist(),
         "coef": bundle["coef"].tolist(),
-        "version": 2,
-        "features": list(tp.FEATURES),
+        "version": ver,
+        "features": list(tp.FEATURES_V3 if is_v3 else tp.FEATURES),
         "limits": [int(params["limits"][0]), int(params["limits"][1])],
         "step": 1,
     }
-    (args.out / "supply-v2.json").write_text(json.dumps(policy_doc, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"Selected candidate #{selected} -> {args.out / 'supply-v2.json'}", flush=True)
+    (args.out / out_name).write_text(json.dumps(policy_doc, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(f"Selected candidate #{selected} (v{ver}) -> {args.out / out_name}", flush=True)
     return 0
 
 

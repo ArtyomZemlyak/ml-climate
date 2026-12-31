@@ -344,12 +344,22 @@ fn observer_evaluate_sim_snapshot_and_journal_scoring() {
     let t0 = 1_767_225_600i64;
     let sim = SimBackend::new(site.clone(), SimConfig::default(), plant, t0);
 
+    // Read-only evaluation (persist_state=false) MUST NOT write online-rl-v1.json or 10min.csv
+    let ro_dir = temp_dir("observer_ro");
+    let ro_status =
+        evaluate_sim_snapshot(&sim, &ro_dir, None, false).expect("evaluate_sim_snapshot read-only");
+    assert!(ro_status.get("online_rl").is_some());
+    assert!(!ro_dir.join("online-rl-v1.json").exists());
+    assert!(!ro_dir.join("10min.csv").exists());
+    let _ = std::fs::remove_dir_all(&ro_dir);
+
     let status = evaluate_sim_snapshot(&sim, &dir, None, true).expect("evaluate_sim_snapshot");
     assert_eq!(status["mode"], "live");
     assert_eq!(status["site_name"], site.site_name);
     assert!(status.pointer("/heat_shadow/dispatch/actor/version") == Some(&json!(2)));
     assert!(status.pointer("/values/0").and_then(|v| v.as_f64()).is_some());
     assert!(dir.join("10min.csv").exists());
+    assert!(dir.join("online-rl-v1.json").exists());
 
     // stale_frame strips active forecasts and sets warning
     let stale = stale_frame(&status, "Test stale warning");

@@ -2,7 +2,7 @@
 //! (parameterized by `SafetyConfig`, schedule, timezone, and `PzaCurve`).
 use crate::config::{goal_at, PzaCurve, SafetyConfig};
 use crate::models::direct_actor::{
-    context, eval_policy, is_valid_v2_model, observer_update, ActorModel,
+    context, is_valid_actor_model, observer_update, ActorModel,
 };
 use crate::models::dispatch::{solve_water_prepared, PreparedWaterGrid};
 use crate::models::heat::{exp_decay_12, store_weights, ThermalGrid};
@@ -10,6 +10,7 @@ use crate::models::heat_plan::relay;
 use crate::models::inertia::{
     advance_prepared_off, advance_prepared_on_pre, boiler_on_cs_base, PlantFit, GAIN_INFLOW,
 };
+use crate::models::online_rl::{eval_actor_any, OnlinePlantRls};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -183,7 +184,8 @@ pub struct RecoveryOutput {
     pub forecast: BTreeMap<String, [f64; 2]>,
 }
 
-/// Evaluate real ML (`inertia` plant) and RL v2 (`supply-v2`) across exact missing-history corner bounds.
+/// Evaluate real ML (`inertia` plant) and RL v2/v3 across exact missing-history corner bounds.
+#[allow(clippy::too_many_arguments)]
 pub fn calculate(
     stamps: &[i64],
     z: &ThermalGrid,
@@ -195,6 +197,37 @@ pub fn calculate(
     schedule: &[f64; 24],
     tz_offset_hours: i32,
     pza_curve: &PzaCurve,
+) -> Option<RecoveryOutput> {
+    calculate_with_rls(
+        stamps,
+        z,
+        w,
+        plant,
+        actor,
+        band,
+        safety,
+        schedule,
+        tz_offset_hours,
+        pza_curve,
+        None,
+    )
+}
+
+/// Evaluate real ML (`inertia` plant) and RL v2/v3 across exact missing-history corner bounds,
+/// optionally conditioned on live `OnlinePlantRls` gain/bias estimates.
+#[allow(clippy::too_many_arguments)]
+pub fn calculate_with_rls(
+    stamps: &[i64],
+    z: &ThermalGrid,
+    w: &[[f64; 5]],
+    plant: &PlantFit,
+    actor: &ActorModel,
+    band: f64,
+    safety: &SafetyConfig,
+    schedule: &[f64; 24],
+    tz_offset_hours: i32,
+    pza_curve: &PzaCurve,
+    rls: Option<&OnlinePlantRls>,
 ) -> Option<RecoveryOutput> {
     if stamps.len() != 217 || !z.is_well_formed(217) || w.len() != 253 {
         return None;
@@ -242,10 +275,13 @@ pub fn calculate(
         return None;
     }
 
-    if !is_valid_v2_model(actor) {
+    if !is_valid_actor_model(actor) {
         return None;
     }
     let coef: [f64; 7] = actor.coef.as_slice().try_into().ok()?;
+    let gain_hat = rls.map(|r| r.safe_gain()).unwrap_or(1.0);
+    let bias_hat = rls.map(|r| r.safe_bias()).unwrap_or(0.0);
+    let pza_now = (pza_curve.eval(w[216][0]) - 0.1).floor();
 
     let r = z.r[216];
     let water = z.water[216];
@@ -279,9 +315,8 @@ pub fn calculate(
         for &slow in b_slow.slice() {
             for &past in lag_pair.slice() {
                 for &obs in residual.slice() {
-                    let (vote, target) = eval_policy(
-                        &actor.weights[0],
-                        &actor.weights[1],
+                    let (vote, target) = eval_actor_any(
+                        actor,
                         [r, fast, slow, active, water],
                         past,
                         w[216],
@@ -289,6 +324,9 @@ pub fn calculate(
                         obs,
                         if active > 0.5 { cs } else { 0.0 },
                         dwell,
+                        gain_hat,
+                        bias_hat,
+                        pza_now,
                     );
                     if !target.is_finite() {
                         return None;

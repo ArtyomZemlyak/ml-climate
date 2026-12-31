@@ -510,3 +510,93 @@ fn model_bundle_detects_missing_production_forecast_models() {
     assert!(!bundle.missing_control_models().contains(&"supply-v2.json"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn model_bundle_prefers_valid_v3_ignores_invalid_v3_and_hot_reloads() {
+    let dir = temp_dir("v3_bundle");
+    let v2 = json!({
+        "version": 2,
+        "features": FEATURES_V2,
+        "weights": [
+            [0.0, -4.0, -1.5, 0.0, -1.0, 0.5, 0.0, 0.0, 0.2, -1.0, 0.3, 0.2, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [45.0, -8.0, -3.0, -2.0, -2.0, 6.0, 0.5, -0.5, 0.0, -2.0, 1.0, 0.5, 0.2, 0.1, -0.2, 0.0, 0.0, -0.5, -0.5]
+        ],
+        "coef": [0.02, 0.27, 0.03, 0.13, 0.51, 0.04, 0.05],
+        "limits": [30, 70],
+        "step": 1
+    });
+    save_json_atomic(&dir.join("supply-v2.json"), &v2).unwrap();
+
+    // Invalid supply-v3.json (positive error feedback violates sign barrier) MUST NOT shadow valid v2!
+    let mut bad_v3_ask = vec![0.0; 24];
+    let mut bad_v3_cap = vec![0.0; 24];
+    bad_v3_ask[1] = 2.0; // invalid positive error sign!
+    bad_v3_cap[0] = 45.0;
+    let bad_v3 = json!({
+        "version": 3,
+        "features": climate_core::models::online_rl::FEATURES_V3,
+        "weights": [bad_v3_ask, bad_v3_cap],
+        "coef": [0.02, 0.27, 0.03, 0.13, 0.51, 0.04, 0.05],
+        "limits": [30, 70],
+        "step": 1
+    });
+    save_json_atomic(&dir.join("supply-v3.json"), &bad_v3).unwrap();
+    let mut bundle = ModelBundle::load(&dir).expect("loads falling back to v2");
+    assert_eq!(bundle.active_actor().unwrap().version, 2);
+    assert!(bundle.actor_v3.is_none());
+
+    // Write valid supply-v3.json and verify hot-reload swaps atomically
+    let mut ok_ask = vec![0.0; 24];
+    let mut ok_cap = vec![0.0; 24];
+    ok_ask[1] = -1.2;
+    ok_ask[2] = -0.4;
+    ok_ask[4] = -0.25;
+    ok_ask[9] = -0.2;
+    ok_ask[19] = 0.4;
+    ok_cap[0] = 45.0;
+    ok_cap[1] = -8.0;
+    ok_cap[2] = -2.0;
+    ok_cap[3] = -1.0;
+    ok_cap[4] = -1.5;
+    ok_cap[5] = 6.0;
+    ok_cap[9] = -1.5;
+    ok_cap[19] = 6.0;
+    let ok_v3 = json!({
+        "version": 3,
+        "features": climate_core::models::online_rl::FEATURES_V3,
+        "weights": [ok_ask, ok_cap],
+        "coef": [0.02, 0.27, 0.03, 0.13, 0.51, 0.04, 0.05],
+        "limits": [30, 70],
+        "step": 1
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    save_json_atomic(&dir.join("supply-v3.json"), &ok_v3).unwrap();
+    let mut last_mtime = None;
+    assert!(bundle.reload_actor_v3_if_changed(&dir, &mut last_mtime));
+    assert_eq!(bundle.active_actor().unwrap().version, 3);
+    // Repeated check without file change returns false
+    assert!(!bundle.reload_actor_v3_if_changed(&dir, &mut last_mtime));
+
+    // Also verify 16-corner gap recovery end-to-end with v3 actor + OnlinePlantRls
+    let site = SiteConfig::default_sim();
+    let (g_stamps, g_z, g_w, _) = synthetic_window(&site, true);
+    let plant = synthetic_plant();
+    let mut rls = climate_core::models::online_rl::OnlinePlantRls::new();
+    rls.gain_hat = 0.85;
+    let recov = recovery::calculate_with_rls(
+        &g_stamps,
+        &g_z,
+        &g_w,
+        &plant,
+        bundle.active_actor().unwrap(),
+        site.safety.default_air_band_c,
+        &site.safety,
+        &site.schedule.hourly_target_c,
+        site.timezone_offset_hours,
+        &site.pza_curve,
+        Some(&rls),
+    )
+    .expect("16-corner recovery with v3 actor");
+    assert!(recov.peak.is_finite() && recov.rl_n > 0 && recov.ml_n > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

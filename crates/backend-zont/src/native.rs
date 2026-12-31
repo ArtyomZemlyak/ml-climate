@@ -1096,7 +1096,7 @@ fn is_fresh_dispatch(f: &Value, now: i64, site: &SiteConfig) -> bool {
         && is_non_empty_json(f.get("transition_v1"))
         && checked.is_some_and(|c| (0..site.safety.checked_window_secs).contains(&(now - c)))
         && plan.and_then(|p| p.get("at")).and_then(|v| v.as_i64()) == Some(slot)
-        && actor_ver == Some(2)
+        && matches!(actor_ver, Some(2) | Some(3))
         && is_non_empty_json(plan.and_then(|p| p.get("water_shadow")))
 }
 
@@ -2576,7 +2576,7 @@ pub fn select_vote(
         .unwrap_or(f64::NAN);
     if vote.get("at").and_then(|v| v.as_i64()) != Some(stamp)
         || plan.get("at").and_then(|v| v.as_i64()) != Some(stamp)
-        || ver != 2
+        || !matches!(ver, 2 | 3)
         || vote.get("water_sent").and_then(|v| v.as_bool()) != Some(false)
         || !within_tol(room, room_f, 0.3)
         || !(site.safety.room_min_c < room && room < site.safety.room_max_c)

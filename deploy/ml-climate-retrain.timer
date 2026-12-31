@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly gated RL v3 shadow retrain check for ml-climate
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=ml-climate-retrain.service
+
+[Install]
+WantedBy=timers.target

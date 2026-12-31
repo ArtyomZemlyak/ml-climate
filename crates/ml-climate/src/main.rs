@@ -3,23 +3,31 @@
 //! CLI entry point for `ml-climate`: unified daemon, backup restore watchdog,
 //! zero-hardware virtual house simulator, smoke check, and microbenchmark.
 
-use backend_sim::{default_sim_actor, default_sim_plant, run_simulation, SimBackend};
+use backend_sim::{
+    default_sim_actor, default_sim_plant, run_simulation, synthetic_winter_weather, SimBackend,
+    SimConfig,
+};
 use backend_zont::config::ZontConfig;
+use backend_zont::native::{setpoint_mask_for_folder, NativeState};
 use backend_zont::supervisor::{
     effective_air_band, init_missing_state_files, read_schedule, regulator_sleep_duration,
     restore_only, supervisor_tick,
 };
 use backend_zont::transport::{ReadOnlyTransport, ZontHttpClient, ZontTransport};
-use climate_core::config::{unix_now, ControllerLock, Result, SiteConfig};
+use climate_core::config::{
+    save_json_atomic, serialize_json_finite, unix_now, ControllerLock, Result, SiteConfig,
+};
 use climate_core::models::direct_actor::recommend as actor_recommend;
 use climate_core::models::dispatch::project as dispatch_project;
 use climate_core::models::heat::{
-    direct_forecast, matrices_base55, matrices_with_horizon, ThermalGrid,
+    direct_forecast, load_measurements_window, matrices_base55, matrices_with_horizon, ThermalGrid,
 };
-use climate_core::models::heat_plan::{compare as heat_compare, state_at};
-use climate_core::models::inertia::project_inertia_plan;
+use climate_core::models::heat_plan::{compare as heat_compare, relay, state_at};
+use climate_core::models::inertia::{plant_step, project_inertia_plan};
+use climate_core::models::online_rl::{retrain_policy_v3, RetrainConfig};
 use climate_core::models::recovery;
 use climate_core::models::ModelBundle;
+use climate_core::weather::load_archived_weather_grid;
 use ml_climate::observer::{
     evaluate_sim_snapshot, load_mapping_or_default, rolling_estimate, stale_frame, update_once,
 };
@@ -89,6 +97,7 @@ fn usage() -> ! {
          Usage:\n\
          \tml-climate daemon --config <config.json> [--models <dir>] [--state <dir>] [--assets <dir>] [--port <u16>] [--supervised] [--read-only]\n\
          \tml-climate restore-only --config <config.json> --state <dir>\n\
+         \tml-climate retrain [--config <config.json>] [--state <dir>] [--models <dir>] [--days <N>] [--gas-weight <f64>] [--rounds <N>] [--seeds <N>] [--min-improvement <pct>] [--synthetic-demo] [--promote] [--json]\n\
          \tml-climate simulate [--days <N>] [--config <config.json>] [--models <dir>] [--json]\n\
          \tml-climate smoke --config <config.json> [--models <dir>]\n\
          \tml-climate bench --config <config.json> [--models <dir>]"
@@ -193,9 +202,13 @@ fn cmd_simulate(args: &[String]) {
         });
         let p = bundle
             .inertia
-            .map(|i| i.plant)
+            .as_ref()
+            .map(|i| i.plant.clone())
             .unwrap_or_else(default_sim_plant);
-        let a = bundle.actor_v2.unwrap_or_else(default_sim_actor);
+        let a = bundle
+            .active_actor()
+            .cloned()
+            .unwrap_or_else(default_sim_actor);
         (p, a, format!("models:{mdir}"))
     } else {
         (default_sim_plant(), default_sim_actor(), "built-in synthetic defaults".into())
@@ -250,6 +263,10 @@ fn cmd_simulate(args: &[String]) {
     println!(
         "{:<24} {:>14.1} °C {:>14.1} °C",
         "Peak boiler flow", b.peak_flow_c, r.peak_flow_c
+    );
+    println!(
+        "{:<24} {:>16.2} {:>16.2}",
+        "Gas burn index", b.gas_index, r.gas_index
     );
     println!("-----------------------------------------------------------------------");
     println!(
@@ -593,7 +610,6 @@ fn cmd_daemon(args: &[String]) {
             missing_control.join(", ")
         );
     }
-    let models = Arc::new(loaded_models);
     let folder = state_root.join(zont.device_id.to_string());
     let paths = load_mapping_or_default(&folder, &zont).expect("load channel mapping");
 
@@ -642,12 +658,28 @@ fn cmd_daemon(args: &[String]) {
     {
         let ctx_obs = Arc::clone(&ctx);
         let client_obs = Arc::clone(&client);
-        let models_obs = Arc::clone(&models);
+        let mut models_obs = loaded_models;
+        let mdir_obs = mdir.clone();
+        let mut last_v3_mtime: Option<std::time::SystemTime> = [
+            mdir_obs.join("heat/supply-v3.json"),
+            mdir_obs.join("supply-v3.json"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
         let site_obs = site.clone();
         let zont_obs = zont.clone();
         let folder_obs = folder.clone();
         let state_obs = state_root.clone();
         std::thread::spawn(move || loop {
+            if models_obs.reload_actor_v3_if_changed(&mdir_obs, &mut last_v3_mtime) {
+                eprintln!(
+                    "{} Hot-reloaded validated supply-v3.json from {}",
+                    site_obs.format_local_minute(unix_now()),
+                    mdir_obs.display()
+                );
+            }
             let profile = read_schedule(&state_obs, &site_obs);
             let next_state = match effective_air_band(&state_obs, &site_obs, Some(&assets_obs)) {
                 Ok(air_band) => match update_once(
@@ -770,6 +802,289 @@ fn cmd_restore_only(args: &[String]) {
     }
 }
 
+fn synthesize_retrain_archive(site: &SiteConfig, days: usize) -> (Vec<i64>, ThermalGrid, Vec<[f64; 5]>) {
+    let steps = days.max(12) * 144;
+    let start_ts = 1_766_000_000i64 - (1_766_000_000i64 % 600);
+    let sim_cfg = SimConfig::from_site_config(site).unwrap_or_default();
+    let plant = default_sim_plant();
+    let w = synthetic_winter_weather(
+        start_ts,
+        steps + 48,
+        sim_cfg.initial_outside_c,
+        site.timezone_offset_hours,
+    );
+
+    let mut stamps = Vec::with_capacity(steps);
+    let mut r_vec = Vec::with_capacity(steps);
+    let mut air_vec = Vec::with_capacity(steps);
+    let mut u_vec = Vec::with_capacity(steps);
+    let mut b_vec = Vec::with_capacity(steps);
+    let mut status_vec = Vec::with_capacity(steps);
+    let mut duty_vec = Vec::with_capacity(steps);
+    let mut dose_vec = Vec::with_capacity(steps);
+    let mut water_vec = Vec::with_capacity(steps);
+    let mut cs_vec = Vec::with_capacity(steps);
+    let mut call_vec = Vec::with_capacity(steps);
+    let mut dhw_vec = Vec::with_capacity(steps);
+    let mut lit_vec = Vec::with_capacity(steps);
+    let mut pza_vec = Vec::with_capacity(steps);
+
+    let mut r = sim_cfg.initial_room_c;
+    let mut bt = sim_cfg.initial_water_c;
+    let mut m = [10.0, 10.0, 10.0, 10.0];
+    let mut prev = 0.0;
+    for i in 0..steps {
+        let ts = start_ts + (i as i64) * 600;
+        let goal = site.goal_at(ts);
+        let pza = site.pza_curve.eval(w[i][0]);
+        let cs = pza.floor().clamp(32.0, 62.0);
+        let on = relay(r, prev, goal, 0.25);
+        let call = if on { 1.0 } else { 0.0 };
+        let prev_bt = bt;
+        let (r2, m2, bt2, p2) = plant_step(&plant, r, m, bt, prev, call, cs, w[i]);
+        let dose = if on {
+            (0.8 * bt2 + 0.2 * prev_bt - r).clamp(0.0, 60.0)
+        } else {
+            0.0
+        };
+        stamps.push(ts);
+        r_vec.push(r);
+        air_vec.push(w[i][0]);
+        u_vec.push(goal);
+        b_vec.push(r + 1.4);
+        status_vec.push(call);
+        duty_vec.push(call);
+        dose_vec.push(dose);
+        water_vec.push(bt);
+        cs_vec.push(cs);
+        call_vec.push(call);
+        dhw_vec.push(0.0);
+        lit_vec.push(call);
+        pza_vec.push(pza);
+        r = r2;
+        m = m2;
+        bt = bt2;
+        prev = p2;
+    }
+
+    let z = ThermalGrid {
+        r: r_vec,
+        air: air_vec,
+        u: u_vec,
+        b: b_vec,
+        status: status_vec,
+        duty: duty_vec,
+        dose: dose_vec,
+        water: water_vec,
+        cs: cs_vec,
+        call: call_vec,
+        dhw: dhw_vec,
+        lit: lit_vec,
+        pza: pza_vec,
+    };
+    (stamps, z, w)
+}
+
+fn cmd_retrain(args: &[String]) {
+    let synthetic = has_flag(args, "--synthetic-demo");
+    let promote = has_flag(args, "--promote");
+    let as_json = has_flag(args, "--json");
+    let site = load_site(args, !synthetic);
+    let days: usize = flag_val(args, "--days")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if synthetic { 16 } else { 30 });
+    let rounds: usize = flag_val(args, "--rounds")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if synthetic { 16 } else { 45 });
+    let n_seeds: usize = flag_val(args, "--seeds")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if synthetic { 2 } else { 3 });
+    let gas_weight: f64 = flag_val(args, "--gas-weight")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.002);
+    let min_improvement: f64 = flag_val(args, "--min-improvement")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0);
+
+    let models_dir = flag_val(args, "--models").map(PathBuf::from);
+    if promote && models_dir.is_none() {
+        eprintln!("--promote requires --models <dir> so supply-v3.json can be written atomically");
+        std::process::exit(2);
+    }
+    let incumbent = if let Some(ref d) = models_dir {
+        let bundle = ModelBundle::load(d).unwrap_or_else(|e| {
+            eprintln!("Failed to load incumbent models from {}: {e}", d.display());
+            std::process::exit(1);
+        });
+        bundle.active_actor().cloned().unwrap_or_else(|| {
+            eprintln!(
+                "No valid supply-v2.json or supply-v3.json actor found in {}",
+                d.display()
+            );
+            std::process::exit(1);
+        })
+    } else {
+        default_sim_actor()
+    };
+
+    let seed_pool = [479u64, 1831, 5281, 9127, 13337, 27182];
+    let presets = if site.backend.kind == "zont" {
+        ZontConfig::from_site_config(&site)
+            .map(|z| z.supply_presets_c.into_iter().map(|v| v as f64).collect())
+            .unwrap_or_else(|_| vec![36.0, 40.0, 44.0, 48.0, 50.0, 56.0])
+    } else {
+        SimConfig::from_site_config(&site)
+            .map(|s| s.supply_presets_c.into_iter().map(|v| v as f64).collect())
+            .unwrap_or_else(|_| vec![36.0, 40.0, 44.0, 48.0, 50.0, 56.0])
+    };
+    let cfg = RetrainConfig {
+        rounds: rounds.max(4),
+        pop_size: if synthetic { 24 } else { 48 },
+        batch_episodes: if synthetic { 8 } else { 16 },
+        seeds: seed_pool.into_iter().take(n_seeds.clamp(1, 6)).collect(),
+        gas_weight: gas_weight.max(0.0),
+        min_improvement_pct: min_improvement,
+        max_starts_per_day: 6.2,
+        presets,
+    };
+
+    let (stamps, z, w, weather_coverage_pct) = if synthetic {
+        let (s, grid, wg) = synthesize_retrain_archive(&site, days);
+        (s, grid, wg, 100.0)
+    } else {
+        if site.backend.kind != "zont" {
+            eprintln!(
+                "Live archive retraining requires backend.kind == \"zont\" (got \"{}\"); pass --synthetic-demo to test offline.",
+                site.backend.kind
+            );
+            std::process::exit(2);
+        }
+        let state_root = PathBuf::from(flag_val(args, "--state").unwrap_or_else(|| usage()));
+        let zont = ZontConfig::from_site_config(&site).unwrap_or_else(|e| {
+            eprintln!("Invalid backend.zont configuration: {e}");
+            std::process::exit(1);
+        });
+        let folder = state_root.join(zont.device_id.to_string());
+        let water_path = NativeState::read(&state_root)
+            .ok()
+            .and_then(|s| s.layout.map(|l| ZontConfig::water_status_path(l.wid)));
+        let mask = setpoint_mask_for_folder(&folder, &site, &zont);
+        let end_ts = (unix_now() / 600) * 600;
+        let total_steps = days.clamp(6, 90) * 144;
+        let (stamps, z) = load_measurements_window(
+            &folder,
+            end_ts,
+            total_steps,
+            &zont.thermal_channel_paths(),
+            water_path.as_deref(),
+            &site.pza_curve,
+            mask.as_ref(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to load telemetry archive from {}: {e}", folder.display());
+            std::process::exit(1);
+        });
+        // Reconstruct 10-min weather forcing from archived forecast-*.json.gz (fallback to outdoor sensor)
+        let (w, cached_steps) = load_archived_weather_grid(&folder, &stamps, &z.air);
+        let active_air_bins = z.air.iter().filter(|v| v.is_finite()).count();
+        let cov = ((100.0 * (cached_steps as f64) / ((active_air_bins + 36) as f64))
+            .min(100.0)
+            * 10.0)
+            .round()
+            / 10.0;
+        (stamps, z, w, cov)
+    };
+
+    let t0 = Instant::now();
+    let (mut report, candidate) = retrain_policy_v3(
+        &stamps,
+        &z,
+        &w,
+        &incumbent,
+        &site.schedule.hourly_target_c,
+        site.timezone_offset_hours,
+        &site.pza_curve,
+        &cfg,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Retraining failed: {e}");
+        std::process::exit(1);
+    });
+    let elapsed_s = t0.elapsed().as_secs_f64();
+
+    // Fail-closed weather coverage gate: refuse to promote a model trained mostly on fallback constant weather
+    let weather_ok = synthetic || weather_coverage_pct >= 75.0;
+    if report.promoted && !weather_ok {
+        report.promoted = false;
+        report.gate_reason = format!(
+            "Blocked promotion: archived weather coverage {:.1}% < required 75.0% (avoiding constant-weather bias)",
+            weather_coverage_pct
+        );
+    }
+
+    let mut written_path: Option<PathBuf> = None;
+    if promote
+        && report.promoted
+        && let (Some(cand), Some(mdir)) = (candidate.as_ref(), models_dir.as_ref())
+    {
+        let target = if mdir.join("heat").is_dir() {
+            mdir.join("heat/supply-v3.json")
+        } else {
+            mdir.join("supply-v3.json")
+        };
+        if target.is_file() {
+            let backup = target.with_extension(format!("json.bak.{}", unix_now()));
+            let _ = std::fs::copy(&target, &backup);
+        }
+        if let Err(e) = save_json_atomic(&target, cand) {
+            eprintln!("Failed to save promoted model to {}: {e}", target.display());
+            std::process::exit(1);
+        }
+        written_path = Some(target);
+    }
+
+    if as_json {
+        let payload = json!({
+            "elapsed_s": (elapsed_s * 10.0).round() / 10.0,
+            "weather_coverage_pct": weather_coverage_pct,
+            "promote_requested": promote,
+            "written": written_path.as_ref().map(|p| p.display().to_string()),
+            "report": report,
+        });
+        let finite_bytes = serialize_json_finite(&payload).unwrap_or_else(|e| {
+            eprintln!("Non-finite value in retrain JSON report: {e}");
+            std::process::exit(1);
+        });
+        let parsed: Value = serde_json::from_slice(&finite_bytes).unwrap();
+        println!("{}", serde_json::to_string_pretty(&parsed).unwrap());
+        return;
+    }
+
+    println!(
+        "ml-climate pure-Rust gated RL v3 retrain ({:.1}s | {} train steps | {} val days | weather {:.1}% | {}/{} eligible)",
+        elapsed_s,
+        report.train_steps,
+        report.val_days,
+        weather_coverage_pct,
+        report.candidates_eligible,
+        report.candidates_evaluated
+    );
+    println!("  Incumbent : MAE={:.4} °C | W±0.5={:.1}% | maxStarts={:.2}/d | frost>25={:.2}% | gas={:.2} | cost={:.5}",
+        report.incumbent.mean_mae_c, report.incumbent.mean_within_0_5_pct,
+        report.incumbent.max_starts_per_day, report.incumbent.frost_over25_pct,
+        report.incumbent.mean_gas_index, report.incumbent.composite_cost);
+    println!("  Candidate : MAE={:.4} °C | W±0.5={:.1}% | maxStarts={:.2}/d | frost>25={:.2}% | gas={:.2} | cost={:.5}",
+        report.candidate.mean_mae_c, report.candidate.mean_within_0_5_pct,
+        report.candidate.max_starts_per_day, report.candidate.frost_over25_pct,
+        report.candidate.mean_gas_index, report.candidate.composite_cost);
+    println!("  Verdict   : {}", report.gate_reason);
+    if let Some(p) = written_path {
+        println!("  Promoted  : {}", p.display());
+    } else if report.promoted && !promote {
+        println!("  Note      : dry-run only; re-run with --promote --models <dir> to install supply-v3.json");
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -778,6 +1093,7 @@ fn main() {
     match args[1].as_str() {
         "daemon" => cmd_daemon(&args[2..]),
         "restore-only" => cmd_restore_only(&args[2..]),
+        "retrain" => cmd_retrain(&args[2..]),
         "simulate" => cmd_simulate(&args[2..]),
         "smoke" => cmd_smoke(&args[2..]),
         "bench" => cmd_bench(&args[2..]),

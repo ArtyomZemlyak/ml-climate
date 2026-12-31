@@ -29,7 +29,7 @@
     <li><a href="#cfg-backend">HTTP &amp; Backends (sim / zont)</a></li>
     <li><a href="#cli">2. CLI Commands &amp; Flags</a></li>
     <li><a href="#http-api">3. HTTP API &amp; Security</a></li>
-    <li><a href="#policy-schema">4. RL v2 Policy JSON Schema</a></li>
+    <li><a href="#policy-schema">4. RL v2 / v3 Policy JSON Schema</a></li>
     <li><a href="#safety-invariants">5. Safety Invariants Checklist</a></li>
   </ul>
 </aside>
@@ -38,7 +38,7 @@
   <span class="eyebrow">Reference · Information-oriented</span>
   <h1>Technical Reference</h1>
   <p class="lead">
-    Exact schemas, CLI flags, HTTP endpoints, security headers, RL v2 policy format, and fail-closed hardware safety
+    Exact schemas, CLI flags, HTTP endpoints, security headers, RL v2/v3 policy format, and fail-closed hardware safety
     invariants for <code>ml-climate</code>.
   </p>
 
@@ -135,7 +135,12 @@
         <tr>
           <td><code>ml-climate simulate</code></td>
           <td><code>[--days &lt;N&gt;]</code>, <code>[--config &lt;file&gt;]</code>, <code>[--models &lt;dir&gt;]</code>, <code>[--json]</code></td>
-          <td>Runs the zero-hardware 4-store virtual house simulator (default <code>7</code> days) with synthetic default weights (or your trained <code>--models</code>) and prints MAE, p90, starts/day, and min/max room temp (optionally as JSON).</td>
+          <td>Runs the zero-hardware 4-store virtual house simulator (default <code>7</code> days) with synthetic default weights (or your trained <code>--models</code>) and prints MAE, p90, starts/day, gas burn index, and min/max room temp (optionally as JSON).</td>
+        </tr>
+        <tr>
+          <td><code>ml-climate retrain</code></td>
+          <td><code>[--synthetic-demo | --state &lt;dir&gt;]</code>, <code>[--config &lt;file&gt;]</code>, <code>[--models &lt;dir&gt;]</code>, <code>[--days &lt;N&gt;]</code>, <code>[--rounds &lt;N&gt;]</code>, <code>[--seeds &lt;N&gt;]</code>, <code>[--gas-weight &lt;f64&gt;]</code>, <code>[--min-improvement &lt;pct&gt;]</code>, <code>[--promote]</code>, <code>[--json]</code></td>
+          <td>Pure-Rust gated offline-to-online RL v3 retrainer. Fits a 7-coefficient thermal plant on historical archive, optimizes a 24-feature RMA policy via CEM, validates against 8 physical scenarios (including deep frost and cycling caps), and atomically writes <code>supply-v3.json</code> (with timestamped backup) only when <code>--promote</code> is passed and all safety gates pass.</td>
         </tr>
         <tr>
           <td><code>ml-climate smoke</code></td>
@@ -145,7 +150,7 @@
         <tr>
           <td><code>ml-climate bench</code></td>
           <td><code>--config &lt;file&gt;</code>, <code>[--models &lt;dir&gt;]</code></td>
-          <td>Measures median inference latency for the full observer + ML pipeline, 16-corner gap recovery, and RL v2 policy evaluation.</td>
+          <td>Measures median inference latency for the full observer + ML pipeline, 16-corner gap recovery, and RL v2/v3 policy evaluation.</td>
         </tr>
       </tbody>
     </table>
@@ -186,7 +191,7 @@
         <tr><td><code>GET /replay.js</code></td><td>200, 404</td><td>Serves <code>web/replay.js</code> shared simulator library.</td></tr>
         <tr><td><code>GET /10min.csv</code></td><td>200, 404</td><td>Recent 10-minute room, outdoor, and setpoint telemetry CSV for the dashboard chart.</td></tr>
         <tr><td><code>GET /history-10min.csv</code></td><td>200, 404</td><td>Extended archived 10-minute telemetry CSV from the active device state directory when present.</td></tr>
-        <tr><td><code>GET /api/status</code></td><td>200</td><td>Full live telemetry frame: <code>site_name</code>, <code>timezone_offset_hours</code>, <code>supervised</code>, <code>read_only</code>, <code>backend</code>, <code>schedule</code>, <code>values</code>, <code>transition_v1</code>, <code>heat_shadow</code>, <code>recovery</code>, <code>thermal_history</code>, and <code>automation</code> (including <code>native</code> lease state and <code>settings</code>).</td></tr>
+        <tr><td><code>GET /api/status</code></td><td>200</td><td>Full live telemetry frame: <code>site_name</code>, <code>timezone_offset_hours</code>, <code>supervised</code>, <code>read_only</code>, <code>backend</code>, <code>schedule</code>, <code>values</code>, <code>transition_v1</code>, <code>heat_shadow</code>, <code>online_rl</code> (live 1h RLS <code>gain_hat</code>, <code>bias_hat</code>, <code>gas_index_24h</code>, drift flag), <code>recovery</code>, <code>thermal_history</code>, and <code>automation</code> (including <code>native</code> lease state and <code>settings</code>).</td></tr>
         <tr><td><code>GET /api/accuracy</code></td><td>200</td><td>Aggregated rolling forecast accuracy summary loaded from <code>accuracy.json</code> (or <code>{}</code> before the first hourly score).</td></tr>
         <tr><td><code>GET /api/accuracy?series=1</code></td><td>200, 503</td><td>Historical forecast series for 1h/3h/6h chart overlay and MAE scoring.</td></tr>
         <tr><td><code>POST /api/automation</code></td><td>200, 400, 403, 409, 503</td><td>Accepts exactly one key: <code>{"enabled": bool}</code> (master switch), <code>{"settings": {"revision", "heat", "pause", "band"}}</code>, or <code>{"native": {"revision", "action": "prepare"|"start"|"arm"|"stop"|"check"|"bands", ...}}</code>. Uses optimistic concurrency on <code>revision</code> and <code>controller.lock</code> (<code>409 {"error":"busy"|"changed"|"unavailable"|"readonly"}</code>).</td></tr>
@@ -196,10 +201,9 @@
   </div>
 
   <!-- 4. RL Policy JSON Schema -->
-  <h2 id="policy-schema">4. RL v2 Policy JSON Schema (<code>supply-v2.json</code>)</h2>
+  <h2 id="policy-schema">4. RL v2 / v3 Policy JSON Schema (<code>supply-v3.json</code> / <code>supply-v2.json</code>)</h2>
   <p>
-    The offline trainer (<code>tools/train_policy.py</code> + <code>tools/evaluate_policy.py</code>) exports a single
-    compact JSON artifact loaded and strictly validated by <code>climate_core::models::direct_actor::is_valid_v2_model</code>:
+    The offline trainer (<code>tools/train_policy.py --version 3</code>) and pure-Rust <code>ml-climate retrain</code> export a compact JSON artifact validated strictly by <code>is_valid_v3_model</code> (24 features, <code>version: 3</code>) or <code>is_valid_v2_model</code> (19 features, <code>version: 2</code>):
   </p>
   <pre><code>{
   "version": 2,
@@ -234,10 +238,18 @@
         <tr><td>10–13</td><td><code>next_hour</code> .. <code>hours_5_6</code></td><td>Mean future schedule target − current <code>goal</code></td><td>Anticipatory pre-heat / pre-cool</td></tr>
         <tr><td>14–16</td><td><code>weather_trend</code>, <code>se_forecast</code>, <code>nw_forecast</code></td><td>4-hour Open-Meteo temperature delta &amp; facade solar means</td><td>Weather feedforward</td></tr>
         <tr><td>17</td><td><code>water_excess</code></td><td><code>(flow_c - round_1(r) - 20) / 20</code></td><td>Boiler state feedback</td></tr>
-        <tr><td>18</td><td><code>stored_gradient</code></td><td><code>(fast - slow) / 12</code></td><td>Radiator-vs-masonry gradient</td></tr>
+        <tr><td>18</td><td><code>stored_gradient</code></td><td><code>(fast - slow) / 12</code></td><td>Radiator/floor-vs-masonry gradient</td></tr>
+        <tr><td>19 (v3)</td><td><code>gain_inv_delta</code></td><td><code>clip(1 / gain_hat - 1, -0.35, 0.55)</code></td><td><code>w_ask[19] &gt;= -0.1</code>, <code>w_cap[19] &gt;= -0.5</code> (live 1h RLS gain adaptation)</td></tr>
+        <tr><td>20 (v3)</td><td><code>rls_bias</code></td><td><code>clip(bias_hat / 0.15, -2.0, 2.0)</code></td><td><code>w_ask[20] &lt;= 0.05</code>, <code>w_cap[20] &lt;= 0.2</code> (live idle thermal drift)</td></tr>
+        <tr><td>21 (v3)</td><td><code>pza_headroom</code></td><td><code>clip((pza_c - 48) / 12, -2.0, 2.0)</code></td><td>Weather-curve headroom awareness</td></tr>
+        <tr><td>22 (v3)</td><td><code>err_quad</code></td><td><code>clip(err * |err|, -1.5, 1.5)</code></td><td><code>w_ask[22] &lt;= 0.05</code>, <code>w_cap[22] &lt;= 0.2</code> (nonlinear tight tracking)</td></tr>
+        <tr><td>23 (v3)</td><td><code>preheat_deficit</code></td><td><code>max(0, h3 - goal) * clip(1 / gain_hat, 0.70, 1.45)</code></td><td>Gain-aware morning preheat</td></tr>
       </tbody>
     </table>
   </div>
+  <p>
+    <code>ModelBundle::load</code> automatically prefers <code>supply-v3.json</code> (<code>version: 3</code>, 24 features, validated by <code>is_valid_v3_model</code>) and falls back cleanly to <code>supply-v2.json</code> (<code>version: 2</code>, 19 features). Live RLS state persists atomically in <code>&lt;device_folder&gt;/online-rl-v1.json</code> with fail-closed bounds (<code>gain_hat ∈ [0.68, 1.35]</code>, <code>bias_hat ∈ [-0.28, 0.28] °C/h</code>).
+  </p>
 
   <!-- 5. Safety Invariants -->
   <h2 id="safety-invariants">5. Hardware Safety Invariants Checklist</h2>

@@ -1,7 +1,8 @@
-//! Causal heat-balance observer and RL v2 water supply policy actor (`supply-v2`).
-use crate::config::{goal_at, round_digits};
+//! Causal heat-balance observer and RL v2/v3 water supply policy actor (`supply-v2` / `supply-v3`).
+use crate::config::{goal_at, round_digits, PzaCurve};
 use crate::models::heat::{np_clip, ThermalGrid};
 use crate::models::heat_plan::state_at;
+use crate::models::online_rl::{eval_actor_any, is_valid_v3_model, OnlinePlantRls};
 use serde::{Deserialize, Serialize};
 
 pub const FEATURES_V2: [&str; 19] = [
@@ -182,6 +183,10 @@ pub enum ActorDecision {
         observed_minutes: Option<i64>,
         residual: f64,
         water_sent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rls_gain: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rls_bias: Option<f64>,
     },
 }
 
@@ -205,7 +210,13 @@ pub fn is_valid_v2_model(model: &ActorModel) -> bool {
         && model.coef.iter().all(|v| v.is_finite())
 }
 
-/// Full one-step water RL v2 actor recommendation with alignment and telemetry guards.
+/// Validate either RL v2 (19 features) or RMA Online-Adaptive RL v3 (24 features).
+pub fn is_valid_actor_model(model: &ActorModel) -> bool {
+    is_valid_v2_model(model) || is_valid_v3_model(model)
+}
+
+/// Full one-step water RL v2/v3 actor recommendation (backward-compatible entry point).
+#[allow(clippy::too_many_arguments)]
 pub fn recommend(
     z: &ThermalGrid,
     w: &[[f64; 5]],
@@ -215,6 +226,23 @@ pub fn recommend(
     tz_offset_hours: i32,
     stamps: Option<&[i64]>,
     weather_ts: Option<&[i64]>,
+) -> ActorDecision {
+    recommend_with_rls(z, w, stamp, model, schedule, tz_offset_hours, stamps, weather_ts, None, None)
+}
+
+/// Full one-step water RL v2/v3 actor recommendation with optional live `OnlinePlantRls` and `PzaCurve`.
+#[allow(clippy::too_many_arguments)]
+pub fn recommend_with_rls(
+    z: &ThermalGrid,
+    w: &[[f64; 5]],
+    stamp: i64,
+    model: &ActorModel,
+    schedule: &[f64; 24],
+    tz_offset_hours: i32,
+    stamps: Option<&[i64]>,
+    weather_ts: Option<&[i64]>,
+    rls: Option<&OnlinePlantRls>,
+    pza_curve: Option<&PzaCurve>,
 ) -> ActorDecision {
     let blocked = |why: &str| ActorDecision::Blocked {
         blocked: why.to_string(),
@@ -234,27 +262,11 @@ pub fn recommend(
     if n < 144 || w.len() < n + 24 || stamp % 600 != 0 {
         return blocked("time");
     }
-    if model.version != 2
-        || model.features.len() != FEATURES_V2.len()
-        || model
-            .features
-            .iter()
-            .zip(FEATURES_V2.iter())
-            .any(|(a, b)| a != b)
-        || model.limits.as_deref() != Some(&[LIMITS_V2.0, LIMITS_V2.1])
-        || model.step != Some(1)
-    {
-        return blocked("schema");
-    }
-    if model.weights.len() != 2
-        || model.weights[0].len() != FEATURES_V2.len()
-        || model.weights[1].len() != FEATURES_V2.len()
-        || model.coef.len() != 7
-        || !model.weights[0].iter().all(|v| v.is_finite())
-        || !model.weights[1].iter().all(|v| v.is_finite())
-        || !model.coef.iter().all(|v| v.is_finite())
-    {
-        return blocked("weights");
+    if !is_valid_actor_model(model) {
+        let schema_bad = !(model.version == 2 || model.version == 3)
+            || model.limits.as_deref() != Some(&[LIMITS_V2.0, LIMITS_V2.1])
+            || model.step != Some(1);
+        return blocked(if schema_bad { "schema" } else { "weights" });
     }
     let coef: [f64; 7] = model.coef.as_slice().try_into().unwrap();
 
@@ -319,9 +331,20 @@ pub fn recommend(
     }
 
     let ctx = context(stamp, &w[n - 1..n + 24], schedule, tz_offset_hours);
-    let (call, cap) = eval_policy(
-        &model.weights[0],
-        &model.weights[1],
+    let gain_hat = rls.map(|r| r.safe_gain()).unwrap_or(1.0);
+    let bias_hat = rls.map(|r| r.safe_bias()).unwrap_or(0.0);
+    let pza_now = pza_curve
+        .map(|pc| (pc.eval(w[n - 1][0]) - 0.1).floor())
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| {
+            if z.pza[n - 1].is_finite() {
+                (z.pza[n - 1] - 0.1).floor()
+            } else {
+                48.0
+            }
+        });
+    let (call, cap) = eval_actor_any(
+        model,
         s[36],
         s[30][0],
         w[n - 1],
@@ -329,6 +352,9 @@ pub fn recommend(
         obs,
         last,
         dwell,
+        gain_hat,
+        bias_hat,
+        pza_now,
     );
     if !obs.is_finite()
         || !cap.is_finite()
@@ -346,5 +372,15 @@ pub fn recommend(
         observed_minutes: last_change.map(|_| (10 * dwell) as i64),
         residual: round_digits(obs, 4),
         water_sent: false,
+        rls_gain: if model.version == 3 {
+            Some(round_digits(gain_hat, 3))
+        } else {
+            None
+        },
+        rls_bias: if model.version == 3 {
+            Some(round_digits(bias_hat, 3))
+        } else {
+            None
+        },
     }
 }

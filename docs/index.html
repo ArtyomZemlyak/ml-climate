@@ -26,7 +26,7 @@
     <span class="eyebrow">Open-Source · Rust Runtime · Zero Hardware Required to Try</span>
     <h1>Stop hydronic radiator overshoot before it starts.</h1>
     <p class="lead">
-      <code>ml-climate</code> pairs a 19-feature reinforcement learning (RL) supply-water policy with an independent
+      <code>ml-climate</code> pairs an online-adaptive reinforcement learning (RL v3, 24 features + 1h RLS; backward compatible with 19-feature RL v2) supply-water policy with an independent
       4-store thermal physics safety envelope. It cuts room temperature tracking error in half while keeping every
       command behind a 10-minute hardware lease timer so your thermostat always falls back autonomously.
     </p>
@@ -41,7 +41,7 @@
     <div class="kpi">
       <small>Mean Tracking Error (MAE)</small>
       <strong>0.56 → 0.29 °C</strong>
-      <span>Thermostat vs. RL v2 under PZA + 6 presets</span>
+      <span>Thermostat vs. RL v3/v2 under PZA + 6 presets</span>
     </div>
     <div class="kpi">
       <small>Server Footprint</small>
@@ -188,11 +188,19 @@
             <td><strong>0.0%</strong></td>
           </tr>
           <tr>
-            <td><strong>RL v2 · 6 presets + PZA ceiling (production ZONT)</strong></td>
+            <td><strong>RL v2 · 6 presets + PZA ceiling</strong></td>
             <td><strong>0.293 °C</strong></td>
             <td><strong>82.4%</strong></td>
             <td><strong>7.7%</strong></td>
             <td><strong>5.06</strong></td>
+            <td><strong>0.0%</strong></td>
+          </tr>
+          <tr>
+            <td><strong>RL v3 · online RMA + 6 presets + PZA</strong></td>
+            <td><strong>0.291 °C</strong></td>
+            <td><strong>85.8%</strong></td>
+            <td><strong>6.0%</strong></td>
+            <td>5.87</td>
             <td><strong>0.0%</strong></td>
           </tr>
         </tbody>
@@ -219,12 +227,12 @@
       <a class="quadCard" href="explanation.html">
         <span class="tag">Explanation · Understanding-oriented</span>
         <h3>Physics, RL &amp; Safety Architecture</h3>
-        <p>Why tight thermostats swing, how RL v2 + the ML safety envelope work together, why 10-minute hardware leases fail safe, and why Rust + Python.</p>
+        <p>Why tight thermostats swing, how online-adaptive RL v3/v2 + the ML safety envelope work together, why 10-minute hardware leases fail safe, and why Rust + Python.</p>
       </a>
       <a class="quadCard" href="reference.html">
         <span class="tag">Reference · Information-oriented</span>
         <h3>Config, CLI, HTTP API &amp; Invariants</h3>
-        <p>Exact <code>config.json</code> schema, CLI flags, loopback HTTP security contract, 19-feature RL policy JSON format, and safety checklist.</p>
+        <p>Exact <code>config.json</code> schema, CLI flags (including <code>retrain</code>), loopback HTTP security contract, RL v2/v3 policy JSON format, and safety checklist.</p>
       </a>
     </div>
     <a class="quadCard" href="troubleshooting.html" style="border-left:4px solid var(--warn-border);">

@@ -50,6 +50,14 @@ FEATURES = (
     "stored_gradient",
 )
 
+FEATURES_V3 = FEATURES + (
+    "gain_inv_delta",
+    "rls_bias",
+    "pza_headroom",
+    "err_quad",
+    "preheat_deficit",
+)
+
 INITIAL_WEIGHTS = np.array(
     [
         [-0.10, -1.00, -0.35, -0.10, -0.22, 0.28, 0.08, -0.10, 0.18, -0.35, 0.29, 0.65, 0.25, 0.04, 0.00, -0.12, -0.03, 0.00, 0.00],
@@ -58,12 +66,38 @@ INITIAL_WEIGHTS = np.array(
     dtype=float,
 )
 
+INITIAL_WEIGHTS_V3 = np.hstack(
+    [
+        INITIAL_WEIGHTS,
+        np.array(
+            [
+                [0.40, -0.30, 0.00, -0.15, 0.20],
+                [6.00, -2.50, 1.50, -1.50, 2.50],
+            ],
+            dtype=float,
+        ),
+    ]
+)
+
 BASE_SPREAD = np.array(
     [
         [0.20, 0.17, 0.17, 0.13, 0.14, 0.18, 0.09, 0.10, 0.09, 0.19, 0.18, 0.27, 0.18, 0.11, 0.10, 0.10, 0.06, 0.12, 0.10],
         [3.00, 3.00, 2.00, 1.00, 2.00, 3.00, 1.00, 1.00, 1.00, 2.00, 2.00, 3.00, 2.00, 1.00, 1.00, 2.00, 1.00, 1.50, 1.50],
     ],
     dtype=float,
+)
+
+BASE_SPREAD_V3 = np.hstack(
+    [
+        BASE_SPREAD,
+        np.array(
+            [
+                [0.22, 0.18, 0.12, 0.15, 0.16],
+                [2.80, 1.80, 1.50, 1.50, 1.80],
+            ],
+            dtype=float,
+        ),
+    ]
 )
 
 
@@ -484,6 +518,113 @@ def eval_policy(
     return on.astype(float), np.where(on, cap, 0.0)
 
 
+def gas_energy_vec(call: np.ndarray, flow: np.ndarray, room: np.ndarray) -> np.ndarray:
+    """Condensing/flue-loss gas burn proxy (identical to Rust climate_core::models::online_rl::gas_energy_step)."""
+    dt = np.maximum(0.0, flow - room)
+    eff_pen = 1.0 + 0.014 * np.maximum(0.0, flow - 40.0)
+    return np.where(call > 0.5, dt * eff_pen, 0.0)
+
+
+def update_rls_vec(
+    gain_hat: np.ndarray,
+    p_gain: np.ndarray,
+    bias_hat: np.ndarray,
+    p_bias: np.ndarray,
+    h_1h: np.ndarray,
+    b_1h: np.ndarray,
+    r_1h: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Orthogonal 1-hour integral RLS (matches Rust OnlinePlantRls::apply_hour_block)."""
+    act_mask = h_1h >= 0.25
+    y_g = r_1h - b_1h - bias_hat
+    innov_g = np.clip(y_g - gain_hat * h_1h, -0.45, 0.45)
+    lam_g = 0.96
+    k_g = (p_gain * h_1h) / (lam_g + p_gain * h_1h * h_1h)
+    new_gain = np.clip(0.996 * gain_hat + 0.004 * 1.0 + k_g * innov_g, 0.68, 1.35)
+    new_pg = np.clip((1.0 - k_g * h_1h) * p_gain / lam_g, 0.002, 0.08)
+    gain_hat = np.where(act_mask, new_gain, gain_hat)
+    p_gain = np.where(act_mask, new_pg, p_gain)
+
+    idle_mask = h_1h <= 0.12
+    y_b = r_1h - b_1h - gain_hat * h_1h
+    innov_b = np.clip(y_b - bias_hat, -0.35, 0.35)
+    lam_b = 0.94
+    k_b = p_bias / (lam_b + p_bias)
+    new_bias = np.clip(0.97 * bias_hat + k_b * innov_b, -0.28, 0.28)
+    new_pb = np.clip((1.0 - k_b) * p_bias / lam_b, 0.001, 0.04)
+    bias_hat = np.where(idle_mask, new_bias, bias_hat)
+    p_bias = np.where(idle_mask, new_pb, p_bias)
+    return gain_hat, p_gain, bias_hat, p_bias
+
+
+def eval_policy_v3(
+    weights: np.ndarray,
+    s: np.ndarray,
+    lag_room: np.ndarray,
+    met: np.ndarray,
+    ctx: np.ndarray,
+    obs: np.ndarray,
+    prev_cap: np.ndarray,
+    dwell: np.ndarray,
+    gain_hat: np.ndarray,
+    bias_hat: np.ndarray,
+    pza_c: np.ndarray,
+    limits: tuple[float, float] = DEFAULT_LIMITS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate 24-feature RMA Online-Adaptive RL v3 policy (matches Rust eval_policy_v3)."""
+    r, fast, slow, was, water = np.moveaxis(s, -1, 0)
+    air, wind, _, se, _ = np.moveaxis(met, -1, 0)
+    goal, h1, h3, h5, h6, trend, sun, nw = np.moveaxis(ctx, -1, 0)
+    r_q = np.round(r, 1)
+    err = r_q - goal
+    g_safe = np.clip(gain_hat, 0.65, 1.40)
+    g_inv = np.clip(1.0 / g_safe - 1.0, -0.35, 0.55)
+    b_norm = np.clip(bias_hat / 0.15, -2.0, 2.0)
+    pza_h = np.clip((pza_c - 48.0) / 12.0, -2.0, 2.0)
+    err_q = np.clip(err * np.abs(err), -1.5, 1.5)
+    pre_def = np.maximum(0.0, h3 - goal) * np.clip(1.0 / g_safe, 0.70, 1.45)
+    eff_fast = fast * g_safe
+    eff_slow = slow * g_safe
+
+    feats = (
+        1.0,
+        err,
+        r_q - np.round(lag_room, 1),
+        (eff_fast - 12.0) / 12.0,
+        (eff_slow - 12.0) / 12.0,
+        (-air - 5.0) / 15.0,
+        (wind - 10.0) * (24.0 - air) / 360.0,
+        se / 300.0,
+        was - 0.5,
+        obs / 0.12,
+        h1 - goal,
+        h3 - goal,
+        h5 - goal,
+        h6 - goal,
+        trend / 5.0,
+        sun / 300.0,
+        nw / 120.0,
+        (water - r_q - 20.0) / 20.0,
+        (eff_fast - eff_slow) / 12.0,
+        g_inv,
+        b_norm,
+        pza_h,
+        err_q,
+        pre_def,
+    )
+
+    def head(k: int) -> np.ndarray:
+        return sum(v * x for v, x in zip(np.moveaxis(weights[..., k, :], -1, 0), feats, strict=True))
+
+    ask = head(0)
+    desired = head(1)
+    on = np.where(dwell < 3, was > 0.5, ask >= 0.0)
+    cap = np.rint(np.clip(desired, limits[0], limits[1]))
+    last = np.rint(np.clip(prev_cap, limits[0], limits[1]))
+    cap = np.where(was > 0.5, np.clip(cap, last - 4.0, last + 4.0), cap)
+    return on.astype(float), np.where(on, cap, 0.0)
+
+
 def step_delayed(
     s: np.ndarray,
     met: np.ndarray,
@@ -529,15 +670,27 @@ def step_delayed(
 
 
 def valid_weights(w: np.ndarray) -> bool:
-    """Enforce physical negative-feedback signs on demand and supply heads."""
+    """Enforce physical negative-feedback signs on demand and supply heads (v2 or v3)."""
     w_ask, w_cap = w[0], w[1]
-    return bool(
+    base_ok = bool(
         np.isfinite(w).all()
         and np.all(w_cap[1:5] < 0.0)
         and w_cap[9] < 0.0
         and 0.0 < w_cap[5] <= 9.5
         and np.all(w_ask[[1, 2, 4, 9]] < 0.0)
     )
+    if not base_ok:
+        return False
+    if w.shape[-1] == len(FEATURES_V3):
+        return bool(
+            w_cap[19] >= -0.5
+            and w_ask[19] >= -0.1
+            and w_cap[20] <= 0.2
+            and w_ask[20] <= 0.05
+            and w_cap[22] <= 0.2
+            and w_ask[22] <= 0.05
+        )
+    return w.shape[-1] == len(FEATURES)
 
 
 def generate_synthetic_dataset(
@@ -705,8 +858,11 @@ def run_cem_episode(
     rng: np.random.Generator,
     steps: int,
     params: dict[str, Any],
+    *,
+    gas_weight: float = 0.0,
 ) -> np.ndarray:
-    """Evaluate a CEM candidate population over randomized 24h episodes."""
+    """Evaluate a CEM candidate population over randomized 24h episodes (supports v2 and v3 RMA)."""
+    is_v3 = pop.shape[-1] == len(FEATURES_V3)
     real = bundle["real"]
     weather_all = bundle["weather"]
     noise = bundle["noise2"]
@@ -722,17 +878,16 @@ def run_cem_episode(
     last = np.where(s[..., 3] > 0.5, np.clip(np.rint(s[..., 4]), limits[0], limits[1]), 0.0)
     dwell = np.full(last.shape, 3)
 
-    gain = rng.uniform(0.78, 1.22, n)
-    response = rng.uniform(0.52, 0.96, n)
-    lag_min = np.where(rng.random(n) < 0.40, 0.001, rng.uniform(2.0, 32.0, n))
+    gain = rng.uniform(0.75 if is_v3 else 0.78, 1.25 if is_v3 else 1.22, n)
+    response = rng.uniform(0.50 if is_v3 else 0.52, 0.96, n)
+    lag_min = np.where(rng.random(n) < 0.35, 0.001, rng.uniform(2.0, 45.0 if is_v3 else 32.0, n))
     retention = np.exp(-10.0 / lag_min)
     pipe = s[..., 1].copy()
 
     weather = weather_all[starts[:, None] + np.arange(steps + 1)].copy()
     weather[:, :, 0] = np.clip(weather[:, :, 0] + rng.uniform(-29.0, 3.0, (n, 1)), -37.0, 18.0)
-    unmeasured = rng.uniform(-0.07, 0.055, n) / 6.0
-    # 65% real PZA+preset actuator, 35% continuous supply for cross-backend robustness.
-    use_pza = rng.random(n) < 0.65
+    unmeasured = rng.uniform(-0.08 if is_v3 else -0.07, 0.07 if is_v3 else 0.055, n) / 6.0
+    use_pza = rng.random(n) < (0.70 if is_v3 else 0.65)
 
     ring = [s[..., 0]] * 6
     obs = np.zeros_like(last)
@@ -740,9 +895,32 @@ def run_cem_episode(
     bias = np.zeros_like(last)
     starts_cnt = np.zeros_like(last)
 
+    if is_v3:
+        init_warm = rng.random(n) < 0.5
+        gain_hat = np.broadcast_to(
+            np.where(init_warm, np.clip(gain + rng.normal(0.0, 0.04, n), 0.7, 1.3), 1.0),
+            last.shape,
+        ).copy()
+        p_gain = np.full_like(last, 0.04)
+        bias_hat = np.broadcast_to(
+            np.where(init_warm, np.clip(unmeasured * 6.0 + rng.normal(0.0, 0.02, n), -0.25, 0.25), 0.0),
+            last.shape,
+        ).copy()
+        p_bias = np.full_like(last, 0.015)
+        h_acc = np.zeros_like(last)
+        b_acc = np.zeros_like(last)
+        r_acc = np.zeros_like(last)
+
     for j in range(steps):
         t = starts + j
-        call, cap = eval_policy(pop[:, None], s, ring[j % 6], weather[:, j], ctx[t], obs, last, dwell, limits)
+        if is_v3:
+            pza_j = np.floor(pza_curve(weather[:, j, 0], pza_x, pza_y) - 0.1)[None, :]
+            call, cap = eval_policy_v3(
+                pop[:, None], s, ring[j % 6], weather[:, j], ctx[t], obs, last, dwell,
+                gain_hat, bias_hat, pza_j, limits,
+            )
+        else:
+            call, cap = eval_policy(pop[:, None], s, ring[j % 6], weather[:, j], ctx[t], obs, last, dwell, limits)
         ring[j % 6] = s[..., 0]
         pza_cap = pza_preset_cap(cap, weather[:, j, 0], call, presets, pza_x, pza_y)
         eff_cap = np.where(use_pza[None, :], pza_cap, cap)
@@ -753,9 +931,31 @@ def run_cem_episode(
             s, weather[:, j + 1], eff_call, eff_cap, coef, gain, noise[t] + unmeasured, response, pipe, retention
         )
         obs = update_observer(obs, before, s, weather[:, j + 1], coef)
+        if is_v3:
+            air_n, wind_n, _, se_n, nw_n = np.moveaxis(weather[:, j + 1], -1, 0)
+            loss_n = (air_n - before[..., 0]) / 30.0
+            dr_base = (
+                coef[0]
+                + loss_n * (coef[1] + coef[2] * wind_n / 12.0)
+                + coef[5] * se_n / 300.0
+                + coef[6] * nw_n / 150.0
+            ) / 6.0
+            dr_heat = (coef[3] * before[..., 1] + coef[4] * before[..., 2]) / 24.0 / 6.0
+            h_acc += dr_heat
+            b_acc += dr_base
+            r_acc += s[..., 0] - before[..., 0]
+            if (j + 1) % 6 == 0:
+                gain_hat, p_gain, bias_hat, p_bias = update_rls_vec(
+                    gain_hat, p_gain, bias_hat, p_bias, h_acc, b_acc, r_acc
+                )
+                h_acc.fill(0.0)
+                b_acc.fill(0.0)
+                r_acc.fill(0.0)
+
         err = s[..., 0] - ctx[t, 0]
         st = eff_call * (1.0 - was)
         starts_cnt += st
+        g_burn = gas_energy_vec(eff_call, s[..., 4], s[..., 0]) if gas_weight > 0.0 else 0.0
         cost += (
             1.8 * np.abs(err)
             + 2.2 * err**2
@@ -767,6 +967,7 @@ def run_cem_episode(
             + 3.0 * np.maximum(22.3 - s[..., 0], 0.0)
             + call * (0.04 * np.maximum(cap - 60.0, 0.0) + 0.008 * np.maximum(cap - 58.0, 0.0) ** 2)
             + 0.18 * np.maximum(s[..., 4] - 64.0, 0.0)
+            + gas_weight * g_burn
         )
         bias += err
         dwell = np.where(eff_call == was, dwell + 1, 1)
@@ -774,7 +975,6 @@ def run_cem_episode(
 
     excess_starts = np.maximum(0.0, starts_cnt * (float(STEPS_PER_DAY) / steps) - 5.8)
     loss = (cost + 0.45 * np.abs(bias)) / steps + 0.35 * excess_starts
-    # Physical feedback sign prior: negative feedback on error/rate/stores/residual, bounded positive cold slope.
     sign_pen = (
         np.maximum(0.0, pop[:, 1, 1:5] + 0.05).sum(axis=1)
         + np.maximum(0.0, pop[:, 1, 9] + 0.05)
@@ -782,6 +982,15 @@ def run_cem_episode(
         + np.maximum(0.0, 0.5 - pop[:, 1, 5])
         + np.maximum(0.0, pop[:, 1, 5] - 9.2)
     )
+    if is_v3:
+        sign_pen = sign_pen + (
+            np.maximum(0.0, -pop[:, 1, 19])
+            + np.maximum(0.0, -pop[:, 0, 19])
+            + np.maximum(0.0, pop[:, 1, 20])
+            + np.maximum(0.0, pop[:, 0, 20])
+            + np.maximum(0.0, pop[:, 0, 22])
+            + np.maximum(0.0, pop[:, 1, 22])
+        )
     return 0.8 * loss.mean(axis=1) + 0.2 * np.quantile(loss, 0.85, axis=1) + 1.0 * sign_pen
 
 
@@ -796,6 +1005,7 @@ def train_seed(
     rounds: int = 80,
     size: int = 96,
     batch: int = 28,
+    gas_weight: float = 0.0,
 ) -> list[np.ndarray]:
     """Run one seeded episodic CEM optimization strictly inside [:cut]."""
     ts = bundle["ts"]
@@ -811,9 +1021,11 @@ def train_seed(
 
     rng = np.random.default_rng(seed)
     mu = initial.copy()
-    if mu.shape != (2, len(FEATURES)):
-        raise ValueError(f"Initial weights must have shape (2, {len(FEATURES)}), got {mu.shape}")
-    scale = BASE_SPREAD * 0.74
+    is_v3 = mu.shape == (2, len(FEATURES_V3))
+    if not is_v3 and mu.shape != (2, len(FEATURES)):
+        raise ValueError(f"Initial weights must have shape (2, {len(FEATURES)}) or (2, {len(FEATURES_V3)}), got {mu.shape}")
+    base_spread = BASE_SPREAD_V3 if is_v3 else BASE_SPREAD
+    scale = base_spread * 0.74
     bank: list[np.ndarray] = []
 
     half = max(2, size // 2)
@@ -821,12 +1033,14 @@ def train_seed(
     for g in range(rounds):
         delta = rng.normal(size=(half, *mu.shape)) * scale
         pop = mu + np.concatenate([delta, -delta], axis=0)
-        loss = run_cem_episode(pop, rng.choice(starts, batch), bundle, ctx, rng, steps, params)
+        loss = run_cem_episode(
+            pop, rng.choice(starts, batch), bundle, ctx, rng, steps, params, gas_weight=gas_weight
+        )
         if not np.isfinite(loss).all():
             raise ValueError("Non-finite episode loss encountered during CEM")
         elite = pop[loss.argsort()[:elite_k]]
         mu = 0.3 * mu + 0.7 * elite.mean(axis=0)
-        scale = np.maximum(0.06 * BASE_SPREAD, 0.5 * scale + 0.5 * elite.std(axis=0))
+        scale = np.maximum(0.06 * base_spread, 0.5 * scale + 0.5 * elite.std(axis=0))
         if (g + 1) % 10 == 0 or g + 1 == rounds:
             bank.append(mu.copy())
     return bank
@@ -834,13 +1048,15 @@ def train_seed(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train a PZA-aware 19-feature RL v2 heating supply policy offline via CEM."
+        description="Train a PZA-aware RL v2 (19f) or Online-Adaptive RMA RL v3 (24f) heating supply policy via CEM."
     )
     parser.add_argument("--dataset", type=Path, default=None, help="Path to 10-minute telemetry .npz archive.")
     parser.add_argument("--synthetic-demo", action="store_true", help="Generate a synthetic 42-day dataset for testing.")
     parser.add_argument("--config", type=Path, default=None, help="Path to ml-climate config.json (schedule, PZA, presets).")
-    parser.add_argument("--init", type=Path, default=None, help="Optional initial supply-v2.json policy weights.")
-    parser.add_argument("--out", type=Path, required=True, help="Output directory for supply-bank-v2.npy.")
+    parser.add_argument("--init", type=Path, default=None, help="Optional initial supply-v2.json or supply-v3.json policy weights.")
+    parser.add_argument("--version", type=int, choices=[2, 3], default=2, help="Policy version: 2 (19f) or 3 (24f RMA online-adaptive).")
+    parser.add_argument("--gas-weight", type=float, default=None, help="Gas burn penalty weight (default: 0.001 for v3, 0.0 for v2; explicit values apply to both versions).")
+    parser.add_argument("--out", type=Path, required=True, help="Output directory for supply-bank-v{2,3}.npy.")
     parser.add_argument("--seeds", type=int, nargs="+", default=[479, 1831, 5281, 9127], help="CEM random seeds.")
     parser.add_argument("--rounds", type=int, default=80, help="CEM generations per seed (default: 80).")
     parser.add_argument("--size", type=int, default=96, help="Population size per generation (default: 96).")
@@ -857,17 +1073,21 @@ def main() -> int:
     params = load_site_params(args.config)
     bundle, cut = load_dataset(args.dataset, params)
 
-    initial = INITIAL_WEIGHTS.copy()
+    target_feats = FEATURES_V3 if args.version == 3 else FEATURES
+    initial = (INITIAL_WEIGHTS_V3 if args.version == 3 else INITIAL_WEIGHTS).copy()
     if args.init is not None:
         init_json = json.loads(args.init.read_text(encoding="utf-8"))
         arr = np.asarray(init_json["weights"], dtype=float)
-        if arr.shape == (2, len(FEATURES)):
+        if arr.shape == (2, len(target_feats)):
             initial = arr
-        elif arr.shape == (2, len(FEATURES) - 2):
+        elif args.version == 3 and arr.shape == (2, len(FEATURES)):
+            initial = np.hstack([arr, INITIAL_WEIGHTS_V3[:, len(FEATURES) :]])
+        elif args.version == 2 and arr.shape == (2, len(FEATURES) - 2):
             initial = np.pad(arr, ((0, 0), (0, 2)))
         else:
-            raise ValueError(f"Unsupported init weights shape: {arr.shape}")
+            raise ValueError(f"Unsupported init weights shape {arr.shape} for version {args.version}")
 
+    gas_w = max(0.0, float(args.gas_weight)) if args.gas_weight is not None else (0.001 if args.version == 3 else 0.0)
     bank: list[np.ndarray] = []
     for seed in args.seeds:
         checkpoints = train_seed(
@@ -880,27 +1100,30 @@ def main() -> int:
             rounds=args.rounds,
             size=args.size,
             batch=args.batch,
+            gas_weight=gas_w,
         )
         bank.extend(checkpoints)
         valid_count = sum(valid_weights(w) for w in checkpoints)
         print(f"seed={seed} checkpoints={len(checkpoints)} physical_valid={valid_count}/{len(checkpoints)}", flush=True)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    bank_path = args.out / "supply-bank-v2.npy"
+    bank_path = args.out / f"supply-bank-v{args.version}.npy"
     np.save(bank_path, np.asarray(bank, dtype=float))
 
     meta = {
+        "version": args.version,
         "cut": cut,
         "candidates": len(bank),
         "physical_valid": int(sum(valid_weights(w) for w in bank)),
         "seeds": args.seeds,
         "rounds": args.rounds,
-        "features": list(FEATURES),
+        "gas_weight": gas_w,
+        "features": list(target_feats),
         "coef": bundle["coef"].tolist(),
         "limits": [int(params["limits"][0]), int(params["limits"][1])],
     }
     (args.out / "train-meta.json").write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"Saved {len(bank)} candidates to {bank_path}", flush=True)
+    print(f"Saved {len(bank)} v{args.version} candidates to {bank_path}", flush=True)
     return 0
 
 

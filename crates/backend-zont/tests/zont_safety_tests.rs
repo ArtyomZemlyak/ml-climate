@@ -1541,3 +1541,50 @@ fn credentials_fallback_channel_paths_bootstrap_duration_and_schedule_match() {
         .expect("require_schedule_match=false must accept valid custom schedule");
     assert_eq!(chosen, 44);
 }
+
+#[test]
+fn select_vote_accepts_actor_v3_and_rejects_unknown_versions() {
+    let (site, zont) = synthetic_site_and_zont();
+    let now = 1_767_225_600;
+    let sched = site.schedule.hourly_target_c.to_vec();
+    let make_frame = |ver: i64| {
+        json!({
+            "origin": format_local_minute(site.timezone_offset_hours, now),
+            "checked": now - 5,
+            "mode": "live",
+            "stale": false,
+            "schedule": sched,
+            "profile": sched,
+            "air_circuit": zont.air_circuit_id,
+            "values": [22.7, -10.0, 23.0, 21.0],
+            "heat_shadow": {
+                "dispatch": {
+                    "at": now,
+                    "actor": {
+                        "at": now,
+                        "version": ver,
+                        "heat": true,
+                        "supply": 48.0,
+                        "rls_gain": 0.85,
+                        "rls_bias": -0.04,
+                        "water_sent": false
+                    }
+                }
+            }
+        })
+    };
+
+    let (_, chosen_v3) =
+        select_vote(&make_frame(3), now, 22.7, &zont.supply_presets_c, &site, &zont)
+            .expect("actor v3 must be accepted by native ZONT dispatcher");
+    assert_eq!(chosen_v3, 48);
+
+    assert!(
+        select_vote(&make_frame(4), now, 22.7, &zont.supply_presets_c, &site, &zont).is_err(),
+        "unknown actor version 4 must be rejected"
+    );
+    assert!(
+        select_vote(&make_frame(1), now, 22.7, &zont.supply_presets_c, &site, &zont).is_err(),
+        "legacy actor version 1 must be rejected"
+    );
+}

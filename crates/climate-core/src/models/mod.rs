@@ -1,21 +1,23 @@
 //! Immutable model bundle loader and complete thermal `heat_shadow` snapshot pipeline
-//! (active production models only: direct ensemble, 2-store MPC, 4-store inertia, dispatch, RL v2).
+//! (active production models only: direct ensemble, 2-store MPC, 4-store inertia, dispatch, RL v2/v3 + Online RLS).
 pub mod climate;
 pub mod direct_actor;
 pub mod dispatch;
 pub mod heat;
 pub mod heat_plan;
 pub mod inertia;
+pub mod online_rl;
 pub mod recovery;
 pub mod transfer;
 
 use crate::config::{goal_at, read_json_opt, round_digits, ClimateError, PzaCurve, Result};
 use climate::{ClimateBundle, Phase6Bundle, ReplayBundle, ShortBundle};
-use direct_actor::{recommend as actor_recommend, ActorModel};
+use direct_actor::{is_valid_v2_model, recommend_with_rls as actor_recommend_with_rls, ActorModel};
 use dispatch::{project as dispatch_project, DispatchOutput};
 use heat::{direct_forecast, matrices_base55, matrices_with_horizon, DirectHorizonFit, ThermalGrid};
 use heat_plan::{compare as heat_compare, state_at, ScenarioPlan};
 use inertia::{live_tick, InertiaBundle, InertiaLiveOutput};
+use online_rl::{is_valid_v3_model, OnlinePlantRls, OnlineRlSummary};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -78,6 +80,7 @@ pub struct ModelBundle {
     pub plant_coef: Option<[f64; 7]>,
     pub inertia: Option<InertiaBundle>,
     pub actor_v2: Option<ActorModel>,
+    pub actor_v3: Option<ActorModel>,
 }
 
 fn read_first_opt<T: serde::de::DeserializeOwned>(paths: &[std::path::PathBuf]) -> Result<Option<T>> {
@@ -140,12 +143,40 @@ impl ModelBundle {
             read_first_opt(&[heat_dir.join("plant.json"), models_root.join("plant.json")])?;
         let inertia =
             read_first_opt(&[heat_dir.join("inertia.json"), models_root.join("inertia.json")])?;
-        let actor_v2 = read_first_opt(&[
+        let raw_v2: Option<ActorModel> = read_first_opt(&[
             heat_dir.join("supply-v2.json"),
             models_root.join("supply-v2.json"),
         ])?;
+        let actor_v2 = match raw_v2 {
+            Some(m) if is_valid_v2_model(&m) => Some(m),
+            Some(_) => {
+                eprintln!("Warning: ignoring invalid supply-v2.json in {}", models_root.display());
+                None
+            }
+            None => None,
+        };
+        let raw_v3: Option<ActorModel> = read_first_opt(&[
+            heat_dir.join("supply-v3.json"),
+            models_root.join("supply-v3.json"),
+        ])?;
+        let actor_v3 = match raw_v3 {
+            Some(m) if is_valid_v3_model(&m) => Some(m),
+            Some(_) => {
+                eprintln!(
+                    "Warning: ignoring invalid supply-v3.json in {} (falling back to supply-v2.json)",
+                    models_root.display()
+                );
+                None
+            }
+            None => None,
+        };
 
-        if climate.is_none() && inertia.is_none() && actor_v2.is_none() && direct.is_none() {
+        if climate.is_none()
+            && inertia.is_none()
+            && actor_v2.is_none()
+            && actor_v3.is_none()
+            && direct.is_none()
+        {
             return Err(ClimateError::Validation(format!(
                 "No recognized model weight files found in {}",
                 models_root.display()
@@ -164,11 +195,71 @@ impl ModelBundle {
             plant_coef: plant_coef.map(|p| p.coef),
             inertia,
             actor_v2,
+            actor_v3,
         })
     }
 
     pub fn active_actor(&self) -> Option<&ActorModel> {
-        self.actor_v2.as_ref()
+        self.actor_v3.as_ref().or(self.actor_v2.as_ref())
+    }
+
+    /// Consistent 7-element plant coefficients for `OnlinePlantRls`: prefers the active actor's
+    /// identified `coef` (staying synced after `ml-climate retrain --promote`), falling back to `plant.json`.
+    pub fn rls_coef(&self) -> Option<[f64; 7]> {
+        if let Some(actor) = self.active_actor()
+            && let Ok(c) = <[f64; 7]>::try_from(actor.coef.as_slice())
+            && c.iter().all(|v| v.is_finite())
+        {
+            return Some(c);
+        }
+        self.plant_coef
+    }
+
+    /// Hot-reload `supply-v3.json` if its mtime changed on disk and the new file passes strict `is_valid_v3_model`.
+    /// Never overwrites a working incumbent with a corrupt or invalid file.
+    pub fn reload_actor_v3_if_changed(
+        &mut self,
+        models_root: &Path,
+        last_mtime: &mut Option<std::time::SystemTime>,
+    ) -> bool {
+        let candidates = [
+            models_root.join("heat/supply-v3.json"),
+            models_root.join("supply-v3.json"),
+        ];
+        let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        let Ok(mtime) = meta.modified() else {
+            return false;
+        };
+        if last_mtime.is_some_and(|prev| prev == mtime) {
+            return false;
+        }
+        match read_json_opt::<ActorModel>(&path) {
+            Ok(Some(m)) if is_valid_v3_model(&m) => {
+                self.actor_v3 = Some(m);
+                *last_mtime = Some(mtime);
+                true
+            }
+            Ok(_) => {
+                eprintln!(
+                    "Warning: hot-reload rejected invalid {}; keeping active incumbent",
+                    path.display()
+                );
+                *last_mtime = Some(mtime);
+                false
+            }
+            Err(e) => {
+                eprintln!(
+                    "Warning: hot-reload failed reading {}: {e}; keeping active incumbent",
+                    path.display()
+                );
+                false
+            }
+        }
     }
 
     /// Return the required forecast model files missing from this bundle.
@@ -202,7 +293,7 @@ impl ModelBundle {
         if self.inertia.is_none() {
             missing.push("inertia.json");
         }
-        if self.actor_v2.is_none() {
+        if self.actor_v3.is_none() && self.actor_v2.is_none() {
             missing.push("supply-v2.json");
         }
         missing
@@ -227,6 +318,8 @@ pub struct HeatShadowOutput {
     pub inertia: Option<InertiaLiveOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<DispatchOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub online_rl: Option<OnlineRlSummary>,
 }
 
 /// Complete thermal `heat_shadow` snapshot pipeline (direct ensemble + 2-store MPC + 4-store inertia + dispatch + RL v2).
@@ -306,6 +399,18 @@ pub fn heat_shadow_snapshot(
         return Err(ClimateError::Validation("Non-finite pza or flow".into()));
     }
 
+    // Advance live Orthogonal 1-Hour Integral RLS plant estimator & gas tracker using consistent coef
+    let mut rls = OnlinePlantRls::load_or_default(folder);
+    let rls_c = models.rls_coef().unwrap_or(*coef);
+    rls.advance_from_grid(stamps, z, w, schedule, tz_offset_hours, &rls_c);
+    if persist_inertia_state
+        && let Err(e) = rls.save_atomic(folder)
+    {
+        eprintln!("OnlinePlantRls save error: {e}");
+    }
+    let active_ver = models.active_actor().map(|a| a.version).unwrap_or(2);
+    let rls_summary = rls.summary(active_ver);
+
     let mut out = HeatShadowOutput {
         prediction,
         scenario: Some(scenario),
@@ -314,6 +419,7 @@ pub fn heat_shadow_snapshot(
         mode: "shadow".into(),
         inertia: None,
         dispatch: None,
+        online_rl: Some(rls_summary),
     };
 
     if let Some(im) = &models.inertia {
@@ -350,7 +456,7 @@ pub fn heat_shadow_snapshot(
                     if let DispatchOutput::Ready { ref mut actor, .. } = disp
                         && let Some(actor_model) = models.active_actor()
                     {
-                        let vote = actor_recommend(
+                        let vote = actor_recommend_with_rls(
                             z,
                             w,
                             stamp,
@@ -359,6 +465,8 @@ pub fn heat_shadow_snapshot(
                             tz_offset_hours,
                             Some(stamps),
                             Some(weather_ts),
+                            Some(&rls),
+                            Some(pza_curve),
                         );
                         *actor = serde_json::to_value(vote).ok();
                     }

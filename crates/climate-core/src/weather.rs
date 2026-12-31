@@ -502,3 +502,292 @@ pub fn weather_grid(
 pub fn unit_map() -> HashMap<&'static str, &'static str> {
     METEO_KEYS.iter().map(|&k| (k, expected_unit(k))).collect()
 }
+
+fn ingest_hourly_docs(
+    docs: &[Value; 2],
+    key_hour: i64,
+    min_h: i64,
+    max_h: i64,
+    hourly: &mut HashMap<i64, (i64, [f64; 5])>,
+) {
+    if docs[0].get("utc_offset_seconds").and_then(|v| v.as_i64()) != Some(0)
+        || docs[1].get("utc_offset_seconds").and_then(|v| v.as_i64()) != Some(0)
+    {
+        return;
+    }
+    let (Some(t0), Some(t1)) = (
+        docs[0].get("hourly").and_then(|v| v.as_object()),
+        docs[1].get("hourly").and_then(|v| v.as_object()),
+    ) else {
+        return;
+    };
+    let (Some(times0), Some(times1)) = (
+        t0.get("time").and_then(|v| v.as_array()),
+        t1.get("time").and_then(|v| v.as_array()),
+    ) else {
+        return;
+    };
+    let mut nw_by_hour: HashMap<i64, f64> = HashMap::new();
+    if let Some(nw_arr) = t1.get(SOLAR_KEY).and_then(|v| v.as_array()) {
+        for (ts_v, val_v) in times1.iter().zip(nw_arr.iter()) {
+            if let (Some(s), Some(v)) = (ts_v.as_str(), val_v.as_f64())
+                && v.is_finite()
+                && let Ok(h) = parse_utc_hour(s)
+                && (min_h..=max_h).contains(&h)
+            {
+                nw_by_hour.insert(h, v);
+            }
+        }
+    }
+    let cols: [Option<&Vec<Value>>; 4] = [
+        t0.get(METEO_KEYS[0]).and_then(|v| v.as_array()),
+        t0.get(METEO_KEYS[1]).and_then(|v| v.as_array()),
+        t0.get(METEO_KEYS[2]).and_then(|v| v.as_array()),
+        t0.get(METEO_KEYS[3]).and_then(|v| v.as_array()),
+    ];
+    let (Some(c0), Some(c1), Some(c2), Some(c3)) = (cols[0], cols[1], cols[2], cols[3]) else {
+        return;
+    };
+    let n = times0.len().min(c0.len()).min(c1.len()).min(c2.len()).min(c3.len());
+    for i in 0..n {
+        let Some(s) = times0[i].as_str() else { continue };
+        let Ok(h) = parse_utc_hour(s) else { continue };
+        if !(min_h..=max_h).contains(&h) {
+            continue;
+        }
+        let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
+            c0[i].as_f64(),
+            c1[i].as_f64(),
+            c2[i].as_f64(),
+            c3[i].as_f64(),
+        ) else {
+            continue;
+        };
+        let v4 = nw_by_hour.get(&h).copied().unwrap_or(0.0);
+        if !(v0.is_finite() && v1.is_finite() && v2.is_finite() && v3.is_finite() && v4.is_finite())
+        {
+            continue;
+        }
+        // Prefer closest realized observation (key_hour >= h) over future forecast
+        let prio = if key_hour >= h {
+            key_hour - h
+        } else {
+            10_000 + (h - key_hour)
+        };
+        let replace = match hourly.get(&h) {
+            None => true,
+            Some(&(prev_prio, _)) => prio < prev_prio,
+        };
+        if replace {
+            hourly.insert(h, (prio, [v0, v1, v2, v3, v4]));
+        }
+    }
+}
+
+/// Reconstruct a 10-minute `[temp, wind, cloud, se, nw]` weather grid over `stamps` (+ 36 future steps)
+/// from archived `forecast-*.json.gz` files in `folder`, gracefully falling back to `[fallback_air, 7, 50, 0, 0]`
+/// for any hours without cached weather. Returns `(grid, cached_steps_used)`.
+pub fn load_archived_weather_grid(
+    folder: &Path,
+    stamps: &[i64],
+    fallback_air: &[f64],
+) -> (Vec<[f64; 5]>, usize) {
+    if stamps.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let min_h = stamps[0].div_euclid(3600);
+    let max_ts = stamps[stamps.len() - 1] + 36 * 600;
+    let max_h = max_ts.div_euclid(3600) + 1;
+
+    let mut archives: Vec<(i64, PathBuf)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(folder) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(rest) = s
+                .strip_prefix("forecast-")
+                .and_then(|r| r.strip_suffix(".json.gz"))
+                && let Ok(h) = rest.parse::<i64>()
+                && h + 72 >= min_h
+                && h - 48 <= max_h
+            {
+                archives.push((h, entry.path()));
+            }
+        }
+    }
+    archives.sort_by_key(|(h, _)| *h);
+
+    // Subsample densely archived hourly files to at most ~1 file per 6 hours (each spans 120h)
+    let mut selected: Vec<(i64, PathBuf)> = Vec::new();
+    let mut last_kept: Option<i64> = None;
+    for (idx, (h, p)) in archives.iter().enumerate() {
+        let is_edge = idx == 0 || idx + 1 == archives.len();
+        if is_edge || last_kept.is_none_or(|prev| *h - prev >= 6) {
+            selected.push((*h, p.clone()));
+            last_kept = Some(*h);
+        }
+    }
+
+    let mut hourly: HashMap<i64, (i64, [f64; 5])> = HashMap::new();
+    for (key_hour, path) in selected {
+        let Ok(file) = File::open(&path) else { continue };
+        let Ok(raw) = read_bounded(GzDecoder::new(file), MAX_WEATHER_BYTES, "weather archive")
+        else {
+            continue;
+        };
+        let Ok(mut parsed) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        let Some(docs_arr) = parsed.get_mut("docs").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        if docs_arr.len() != 2 {
+            continue;
+        }
+        let d1 = docs_arr.pop().unwrap();
+        let d0 = docs_arr.pop().unwrap();
+        ingest_hourly_docs(&[d0, d1], key_hour, min_h, max_h, &mut hourly);
+    }
+
+    // Also inspect latest meteo.json + northwest.json if present as low-priority fallback
+    if let (Ok(b0), Ok(b1)) = (
+        File::open(folder.join("meteo.json"))
+            .map_err(ClimateError::from)
+            .and_then(|f| read_bounded(f, MAX_WEATHER_BYTES, "meteo.json")),
+        File::open(folder.join("northwest.json"))
+            .map_err(ClimateError::from)
+            .and_then(|f| read_bounded(f, MAX_WEATHER_BYTES, "northwest.json")),
+    ) && let (Ok(d0), Ok(d1)) = (
+        serde_json::from_slice::<Value>(&b0),
+        serde_json::from_slice::<Value>(&b1),
+    ) {
+        ingest_hourly_docs(&[d0, d1], max_h + 40_000, min_h, max_h, &mut hourly);
+    }
+
+    let mut out = Vec::with_capacity(stamps.len() + 36);
+    let mut cached_steps = 0usize;
+    let mut last_air = fallback_air
+        .iter()
+        .copied()
+        .find(|v| v.is_finite())
+        .unwrap_or(-10.0);
+
+    for idx in 0..(stamps.len() + 36) {
+        let ts = if idx < stamps.len() {
+            if let Some(&a) = fallback_air.get(idx)
+                && a.is_finite()
+            {
+                last_air = a;
+            }
+            stamps[idx]
+        } else {
+            stamps[stamps.len() - 1] + ((idx + 1 - stamps.len()) as i64) * 600
+        };
+        let is_active_step =
+            idx >= stamps.len() || fallback_air.get(idx).is_some_and(|v| v.is_finite());
+        let h_lo = ts.div_euclid(3600);
+        let h_hi = h_lo + 1;
+        let frac = (ts.rem_euclid(3600) as f64) / 3600.0;
+        let row = match (hourly.get(&h_lo), hourly.get(&h_hi)) {
+            (Some((_, r0)), Some((_, r1))) => {
+                if is_active_step {
+                    cached_steps += 1;
+                }
+                let mut r = [0.0; 5];
+                for c in 0..5 {
+                    r[c] = r0[c] + frac * (r1[c] - r0[c]);
+                }
+                r
+            }
+            (Some((_, r0)), None) => {
+                if is_active_step {
+                    cached_steps += 1;
+                }
+                *r0
+            }
+            (None, Some((_, r1))) => {
+                if is_active_step {
+                    cached_steps += 1;
+                }
+                *r1
+            }
+            (None, None) => [last_air, 7.0, 50.0, 0.0, 0.0],
+        };
+        out.push(row);
+    }
+    (out, cached_steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_doc(times: &[&str], temps: &[f64], winds: &[f64], clouds: &[f64], se: &[f64], nw: &[f64]) -> [Value; 2] {
+        let d0 = json!({
+            "utc_offset_seconds": 0,
+            "hourly": {
+                "time": times,
+                "temperature_2m_previous_day1": temps,
+                "wind_speed_10m_previous_day1": winds,
+                "cloud_cover_previous_day1": clouds,
+                "global_tilted_irradiance_previous_day1": se,
+            }
+        });
+        let d1 = json!({
+            "utc_offset_seconds": 0,
+            "hourly": {
+                "time": times,
+                "global_tilted_irradiance_previous_day1": nw,
+            }
+        });
+        [d0, d1]
+    }
+
+    #[test]
+    fn archived_weather_grid_prefers_realized_over_stale_forecast_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "ml_climate_weather_arch_{}_{}",
+            std::process::id(),
+            crate::config::unix_now()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // Base hour: 2026-01-15T10:00Z = unix hour 491242
+        let h0 = parse_utc_hour("2026-01-15T10:00").unwrap();
+        let times = ["2026-01-15T10:00", "2026-01-15T11:00"];
+        // Earlier forecast (key_hour = h0 - 12, future forecast for h0) has temp = -5.0, se = 50.0
+        let stale_docs = make_doc(&times, &[-5.0, -4.0], &[10.0, 10.0], &[80.0, 80.0], &[50.0, 60.0], &[10.0, 10.0]);
+        write_gzip_atomic(
+            &dir,
+            &format!("forecast-{}.json.gz", h0 - 12),
+            &serde_json::to_vec(&json!({"received": 0, "docs": stale_docs})).unwrap(),
+        )
+        .unwrap();
+        // Later archive (key_hour = h0 + 1, realized observation for h0) has temp = -11.0, se = 180.0
+        let obs_docs = make_doc(&times, &[-11.0, -10.0], &[6.0, 6.0], &[20.0, 20.0], &[180.0, 200.0], &[25.0, 35.0]);
+        write_gzip_atomic(
+            &dir,
+            &format!("forecast-{}.json.gz", h0 + 1),
+            &serde_json::to_vec(&json!({"received": 0, "docs": obs_docs})).unwrap(),
+        )
+        .unwrap();
+
+        // Stamps: 10:00, 10:30 (halfway interpolated), and 20:00 (missing -> fallback)
+        let stamps = [h0 * 3600, h0 * 3600 + 1800, (h0 + 10) * 3600];
+        let fallback_air = [-12.5, -12.0, -15.5];
+        let (grid, cached) = load_archived_weather_grid(&dir, &stamps, &fallback_air);
+        assert_eq!(grid.len(), stamps.len() + 36);
+        assert_eq!(cached, 2, "only the first 2 stamps are covered by archived hours");
+        // Must pick realized -11.0 / 180.0 over stale forecast -5.0 / 50.0
+        assert!((grid[0][0] - (-11.0)).abs() < 1e-9);
+        assert!((grid[0][3] - 180.0).abs() < 1e-9);
+        assert!((grid[0][4] - 25.0).abs() < 1e-9);
+        // 10:30 linearly interpolated halfway between 10:00 and 11:00
+        assert!((grid[1][0] - (-10.5)).abs() < 1e-9);
+        assert!((grid[1][3] - 190.0).abs() < 1e-9);
+        // 20:00 falls back to outdoor sensor -15.5 with neutral wind/cloud/sun
+        assert!((grid[2][0] - (-15.5)).abs() < 1e-9);
+        assert!((grid[2][1] - 7.0).abs() < 1e-9);
+        assert!((grid[2][3] - 0.0).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

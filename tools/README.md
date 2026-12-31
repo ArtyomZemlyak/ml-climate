@@ -18,15 +18,22 @@ pip install -r tools/requirements.txt
 Before collecting house telemetry, verify the trainer and stress evaluator on a built-in 42-day synthetic winter dataset:
 
 ```bash
-python tools/train_policy.py --synthetic-demo --rounds 20 --size 32 --batch 8 --seeds 479 1831 --out /tmp/demo-out
-python tools/evaluate_policy.py --synthetic-demo --bank /tmp/demo-out/supply-bank-v2.npy --out /tmp/demo-out
+# Train RL v3 (24-feature Online-Adaptive RMA + gas-efficiency objective)
+python tools/train_policy.py --synthetic-demo --version 3 --gas-weight 0.001 --rounds 20 --size 32 --batch 8 --seeds 479 1831 --out /tmp/demo-out
+python tools/evaluate_policy.py --synthetic-demo --bank /tmp/demo-out/supply-bank-v3.npy --out /tmp/demo-out
+
+# Or train legacy RL v2 (19 features)
+python tools/train_policy.py --synthetic-demo --version 2 --rounds 20 --size 32 --batch 8 --seeds 479 1831 --out /tmp/demo-v2
+python tools/evaluate_policy.py --synthetic-demo --bank /tmp/demo-v2/supply-bank-v2.npy --out /tmp/demo-v2
 ```
 
 This produces:
 
-- `/tmp/demo-out/supply-bank-v2.npy` — candidate policy checkpoints from the Cross-Entropy Method (CEM) search.
-- `/tmp/demo-out/supply-v2.json` — the winning physically valid policy ready for the Rust `ml-climate` daemon.
-- `/tmp/demo-out/supply-results.json` — full holdout metrics across plant-mismatch, draft, pipe-delay, deep-frost, mixer-knee, and sudden-sun stress tests.
+- `/tmp/demo-out/supply-bank-v3.npy` (or `supply-bank-v2.npy`) — candidate policy checkpoints from the Cross-Entropy Method (CEM) search.
+- `/tmp/demo-out/supply-v3.json` (or `supply-v2.json`) — the winning physically valid policy ready for the Rust `ml-climate` daemon (`ModelBundle::load` prefers `supply-v3.json` and falls back to `supply-v2.json`).
+- `/tmp/demo-out/supply-results.json` — full holdout metrics across plant-mismatch, draft, pipe-delay, deep-frost, mixer-knee, and sudden-sun stress tests, including `gas_index`.
+
+For live on-device retraining without Python, use the pure-Rust gated retrainer: `ml-climate retrain --config config.json --state /var/lib/ml-climate --models /opt/ml-climate/models` (dry-run by default; add `--promote` only after reviewing gate metrics).
 
 ## 2. Train a Policy for Your Own House
 

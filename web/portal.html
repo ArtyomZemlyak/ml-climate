@@ -509,6 +509,20 @@ footer{font-size:12px;color:var(--muted);padding:10px 2px 4px;display:flex;justi
   </article>
  </div>
 
+ <article id="onlineRlCard" style="margin-bottom:14px">
+  <div class="cardHead" style="margin-bottom:8px">
+   <span class="titleWithTip"><h2 id="diagOnlineRlTitle">Online RL Adaptation (Live)</h2> <button type="button" class="tipBtn" data-tip="diagOnlineRl" aria-label="Info" aria-expanded="false">i</button></span>
+   <span class="pill" id="onlineRlPill">—</span>
+  </div>
+  <div class="boilerGrid" style="margin-bottom:8px">
+   <div class="bTile"><small id="lblRlPolicy">Active policy</small><b id="rlVerVal">—</b></div>
+   <div class="bTile"><small id="lblRlGain">Heating gain</small><b id="rlGainVal">—</b></div>
+   <div class="bTile"><small id="lblRlBias">Thermal drift</small><b id="rlBiasVal">—</b></div>
+   <div class="bTile"><small id="lblRlGas">24h gas index</small><b id="rlGasVal">—</b></div>
+  </div>
+  <small id="onlineRlMeta">—</small>
+ </article>
+
  <article id="supplyTest">
   <div class="cardHead" style="margin-bottom:6px">
    <span class="titleWithTip"><h2 id="benchTitle">Offline Holdout Benchmark</h2> <button type="button" class="tipBtn" data-tip="bench" aria-label="Info" aria-expanded="false">i</button></span>
@@ -541,8 +555,8 @@ const I18N={
   heroTitle:"Room", lblTarget:"Setpoint", lblOutside:"Outside", lblBoilerRoom:"Boiler room",
   lblFlow:"Supply", lblBoilerFlow:"Supply", lblReq:"Target", lblFlame:"Flame", lblBoilerFlame:"Flame", lblMode:"State",
   lblOwner:"Authority", lblLayer:"Active layer", lblMaster:"Master switch", lblFlashMem:"Controller Flash Memory",
-  modelTitle:"Decision Pipeline · RL v2 + ML Safety",
-  lblStep1:"1 · Physics Safety (ML)", lblStep2:"2 · Smart Policy (RL v2)", lblStep3:"3 · Boiler Action",
+  modelTitle:"Decision Pipeline · RL + ML Safety",
+  lblStep1:"1 · Physics Safety (ML)", lblStep2:"2 · Smart Policy (RL)", lblStep3:"3 · Boiler Action",
   lblForecast:"Room<br>Forecast", lblFc1:"In 1 h", lblFc3:"In 3 h", lblFc6:"In 6 h",
   chartTitle:"Temperature & Forecast", csvLink:"Download CSV",
   optM0:"Following schedule", optM1:"Constant current setpoint", optM2:"Thermal physics model", optM3:"4-store inertia model",
@@ -557,6 +571,13 @@ const I18N={
   lblAirHyst:"Room air hysteresis", lblBoilerHyst:"Boiler water hysteresis, °C",
   nativeSave:"Write to controller", nativeReset:"Reset",
   diagThermalTitle:"Thermal Physics (Shadow)", diagInertiaTitle:"4-Store Inertia (Shadow)",
+  diagOnlineRlTitle:"Online RL Adaptation (Live)",
+  lblRlPolicy:"Active policy", lblRlGain:"Heating gain", lblRlBias:"Thermal drift", lblRlGas:"24h gas index",
+  rlPillNominal:"Within bounds", rlPillWarmup:"Collecting 1h cycles", rlPillRetrain:"Drift alert · retrain",
+  rlMetaLine:(hh,hi,sk,mae,w05,st)=>`Clean hours: ${hh} heat · ${hi} idle (${sk} skipped)${mae!==null?` · 24h MAE ${mae} (${w05}% in ±0.5°)`:""} · starts/24h: ${st}`,
+  rlMetaEmpty:"Waiting for clean 1-hour cycles without DHW or gaps.",
+  rlVerLabel:v=>v===3?"RL v3 (24f RMA)":"RL v"+v+" (19f)",
+  rlGainSuffix:g=>` · gain ×${g}`,
   benchTitle:"Offline Holdout Benchmark (711 Steps)",
   thCtrl:"Controller", thMae:"Mean Error (MAE)", thBand:"Within ±0.5 °C", thHot:"Above Target >0.5 °C",
   benchRows:[
@@ -564,6 +585,7 @@ const I18N={
    ["RL v2 · continuous 30–70 °C","0.272 °C","85.0%","9.4%"],
    ["RL v2 · 6 discrete presets","0.280 °C","84.8%","8.3%"],
    ["RL v2 · 6 presets + PZA ceiling","0.293 °C","82.4%","7.7%"],
+   ["RL v3 · online RMA + 6 presets + PZA","0.291 °C","85.8%","6.0%"],
   ],
   footerInfo:"5-min poll · 10-min model · 15–60s supervisor",
   tips:{
@@ -574,7 +596,7 @@ const I18N={
    authority:"Shows whether smart automation is ON or OFF. 'ON · standby' means automation IS running and checking every 10 minutes; it only sends a command when the boiler actually needs a nudge. Every command auto-expires in 10 minutes.",
    pipeline:"Every 10 minutes the server asks two models whether to heat or stay off. 'No heat needed' does NOT mean the system is paused or broken — it means the room is already warm enough, so heating is skipped.",
    stepMl:"Step 1 — Physics check (ML). Predicts room temperature and radiator peak heat. Blocks heating if the room would overheat, and blocks shutoff if it would get too cold. During a history gap it checks all 4 worst-case corners.",
-   stepRl:"Step 2 — Smart model (RL v2). Chooses whether to heat now (and at what water temperature) or skip heating to stay close to target without wasting burner starts.",
+   stepRl:"Step 2 — Smart model (RL v2 / v3). Chooses whether to heat now (and at what water temperature) or skip heating to stay close to target without wasting burner starts; RL v3 also adapts to live 1-hour RLS heating gain and drift.",
    stepOut:"Step 3 — Final action sent to the boiler. Picks the nearest verified water preset (36–56 °C) within the weather limit (PZA), or sends nothing if the boiler is already doing the right thing.",
    chart:"Last 24 hours of actual room temperature (green) and schedule target (orange), compared with past forecasts (dashed blue) and the next 6-hour forecast (solid blue). Hover or tap any point to compare.",
    permissions:"Safety toggles checked before every command. You can allow heating only, early shutoff only, both, or observe-only.",
@@ -588,12 +610,13 @@ const I18N={
    hysteresis:"Writes room and boiler hysteresis directly to the controller. Available only while direct automation is turned off.",
    diagThermal:"Background single-zone thermal physics forecast and unconstrained 1-hour heating plan (for diagnostics only).",
    diagInertia:"Background 4-store building inertia model with live error tracking (for diagnostics only).",
-   bench:"Offline 711-step winter comparison showing how RL v2 cuts tracking error vs standard thermostat and RL v1 under real boiler limits.",
+   diagOnlineRl:"Live 1-hour orthogonal RLS identifier. Learns real heating gain during active hours and thermal drift during idle hours (skipping DHW and gaps), feeding RL v3 without unsafe trial-and-error on the boiler.",
+   bench:"Offline 711-step winter comparison showing how RL v2/v3 cuts tracking error vs standard thermostat and RL v1 under real boiler limits.",
   },
   onTarget:"on target", nextAt:(v,t)=>`Next ${v} at ${t}`, flatSched:"Constant 24h",
   pzaShort:v=>`Weather max ${v}`, boilerPzaInfo:(f,p)=>`Boiler room ${f} · Weather limit (PZA) ${p}`,
   bandHintOn:b=>`Triggers only if 1h forecast deviates by > ±${b}C.`,
-  bandHintOff:"No extra deadband — RL v2 + ML safety + PZA apply.",
+  bandHintOff:"No extra deadband — RL policy + ML safety + PZA apply.",
   noData:"No data", blocked:"STOP · verify", returning:"Returning", cmd:"HEATING ", busCheck:"Checking bus",
   waitHist:"Waiting history", active:"ON · watching", sendingReq:"Sending…", off:"OFF",
   presets:"Water presets: ", presetsUnconf:"unverified presets", andPause:" °C + hold-off", mem:" · flash ",
@@ -709,6 +732,13 @@ const I18N={
   lblAirHyst:"Комната · допуск воздуха", lblBoilerHyst:"Котёл · допуск воды, °C",
   nativeSave:"Записать в контроллер", nativeReset:"Сбросить",
   diagThermalTitle:"Тепловая модель (фон)", diagInertiaTitle:"Модель инерции (4 накопителя)",
+  diagOnlineRlTitle:"Онлайн-адаптация RL (в реальном времени)",
+  lblRlPolicy:"Активная модель", lblRlGain:"Отдача нагрева", lblRlBias:"Сдвиг теплопотерь", lblRlGas:"Индекс газа (24 ч)",
+  rlPillNominal:"В норме", rlPillWarmup:"Набор 1ч циклов", rlPillRetrain:"Сдвиг дома · переобучить",
+  rlMetaLine:(hh,hi,sk,mae,w05,st)=>`Чистых часов: ${hh} нагрев · ${hi} простой (пропущено ${sk})${mae!==null?` · за 24 ч MAE ${mae} (${w05}% в ±0,5°)`:""} · пусков/24 ч: ${st}`,
+  rlMetaEmpty:"Ожидаем чистые часовые интервалы без ГВС и пропусков связи.",
+  rlVerLabel:v=>v===3?"RL v3 (24 пр. RMA)":"RL v"+v+" (19 пр.)",
+  rlGainSuffix:g=>` · отдача ×${g}`,
   benchTitle:"Проверка точности на зимней истории (711 шагов)",
   thCtrl:"Управление", thMae:"Средняя ошибка (MAE)", thBand:"В пределах ±0,5 °C", thHot:"Выше цели >0,5 °C",
   benchRows:[
@@ -716,6 +746,7 @@ const I18N={
    ["RL v2 · плавно 30–70 °C","0,272 °C","85,0 %","9,4 %"],
    ["RL v2 · 6 ступеней","0,280 °C","84,8 %","8,3 %"],
    ["RL v2 · 6 ступеней + ПЗА","0,293 °C","82,4 %","7,7 %"],
+   ["RL v3 · онлайн RMA + 6 ступеней + ПЗА","0,291 °C","85,8 %","6,0 %"],
   ],
   footerInfo:"Опрос ZONT раз в 5 мин · пересчёт модели раз в 10 мин · контроль котла каждые 15–60 с",
   tips:{
@@ -726,7 +757,7 @@ const I18N={
    authority:"Главный статус: ВКЛ или ВЫКЛ автоматика. «ВКЛ · дежурит» означает, что автоматика РАБОТАЕТ и проверяет дом каждые 10 минут — команду котлу она шлёт только тогда, когда реально нужно подтопить или приглушить. Каждая команда даётся максимум на 10 мин, потом ZONT сам вернёт родное расписание.",
    pipeline:"Каждые 10 минут сервер решает, трогать ли котёл. ВАЖНО: статус «Не греть» НЕ означает, что система на паузе или выключена! Автоматика включена и работает — просто в комнате сейчас достаточно тепло, включать котёл не нужно.",
    stepMl:"Шаг 1 — проверка по физике дома (тепловая защита). Следит, чтобы дом не перегрелся и не остыл. Если недавно был пропуск связи с датчиком, проверяет сразу 4 крайних варианта («если за время пропуска остыло сильнее / теплее»). «0 из 4 за нагрев» = все 4 варианта говорят «сейчас греть не надо».",
-   stepRl:"Шаг 2 — совет умной модели (RL v2 #19). Решает, нужно ли сейчас включить нагрев (и до какой температуры воды: 36–56 °C) или лучше не греть, чтобы точно держаться у цели без лишних включений котла. «0 из 2 за нагрев» = при любом варианте пропуска греть не нужно.",
+   stepRl:"Шаг 2 — совет умной модели (RL v2 / v3). Решает, нужно ли сейчас включить нагрев (и до какой температуры воды: 36–56 °C) или лучше не греть, чтобы точно держаться у цели без лишних пусков котла. RL v3 дополнительно подстраивается по живому часовому RLS. «0 из 2 за нагрев» = при любом варианте пропуска греть не нужно.",
    stepOut:"Шаг 3 — итоговое действие с котлом. Если котёл уже выключен, а модель говорит «Не греть», сервер ничего лишнего в ZONT не отправляет. Если котёл греет лишнее — приглушает его на 10 мин. Если нужно подогреть — включает нужную ступень воды на 10 мин (не выше предела ПЗА).",
    chart:"Последние 24 часа: зелёная линия — реальная температура комнаты, оранжевая — цель по расписанию, синий пунктир — прошлые прогнозы модели, сплошная синяя справа — прогноз на 6 часов вперёд. Наведите или нажмите на график для точных цифр.",
    permissions:"Ограничения для автоматики: можно разрешить только подогрев, только раннюю остановку (чтобы не перегреть), оба варианта сразу или перевести в режим «только смотреть».",
@@ -739,13 +770,14 @@ const I18N={
    flash:"Заполненность встроенной памяти контроллера ZONT. Производитель не рекомендует превышать 90% — поэтому режимы в ZONT автоматически никогда не перезаписываются.",
    hysteresis:"Прямая запись допуска срабатывания воздуха и воды в ZONT. Работает только при выключенной автоматике; без нужды лучше не трогать при памяти ~89%.",
    diagThermal:"Фоновый прогноз по упрощённой физической модели (только для диагностики, котлом не командует).",
-   diagInertia:"Фоновый прогноз 4-накопительной модели инерции стен/радиаторов и её живая точность за 1 час.",
-   bench:"Сравнение старой и новой модели на 711 зимних 10-минутных интервалах с учётом реальных ступеней и ПЗА котла.",
+   diagInertia:"Фоновый прогноз 4-накопительной модели инерции стен/тёплого пола и её живая точность за 1 час.",
+   diagOnlineRl:"Живой часовой идентификатор (RLS). В часы нагрева оценивает реальную отдачу системы, в паузах — сдвиг теплопотерь (ГВС и пропуски отбрасываются). Модель RL v3 подстраивается под эти числа автоматически, без рискованных опытов на котле.",
+   bench:"Сравнение моделей на 711 зимних 10-минутных интервалах с учётом реальных ступеней и ПЗА котла.",
   },
   onTarget:"в цели", nextAt:(v,t)=>`Далее ${v} в ${t}`, flatSched:"Ровно 24 ч",
   pzaShort:v=>`Макс. вода ${v}`, boilerPzaInfo:(f,p)=>`Котельная ${f} · макс. вода по погоде (ПЗА) ${p}`,
   bandHintOn:b=>`Команда уйдёт, только если прогноз через 1 ч уйдёт от цели > ±${b}C.`,
-  bandHintOff:"Без доп. запаса — действуют умная модель RL v2, защита ML и потолок ПЗА.",
+  bandHintOff:"Без доп. запаса — действуют умная модель RL, защита ML и потолок ПЗА.",
   noData:"Нет данных", blocked:"СТОП · нужна сверка", returning:"Возврат к ZONT", cmd:"ГРЕЕТ ", busCheck:"Проверка шины",
   waitHist:"Ждёт историю", active:"ВКЛ · дежурит", sendingReq:"Отправка…", off:"ВЫКЛ",
   presets:"Ступени воды: ", presetsUnconf:"ступени не подтверждены", andPause:" °C + стоп нагрева", mem:" · память ",
@@ -1050,6 +1082,7 @@ function applyStaticI18n(){
   hystSummary:s.hystSummary,lblAirHyst:s.lblAirHyst,lblBoilerHyst:s.lblBoilerHyst,
   nativeSave:s.nativeSave,nativeReset:s.nativeReset,
   diagThermalTitle:s.diagThermalTitle,diagInertiaTitle:s.diagInertiaTitle,
+  diagOnlineRlTitle:s.diagOnlineRlTitle,lblRlPolicy:s.lblRlPolicy,lblRlGain:s.lblRlGain,lblRlBias:s.lblRlBias,lblRlGas:s.lblRlGas,
   benchTitle:s.benchTitle,thCtrl:s.thCtrl,thMae:s.thMae,thBand:s.thBand,thHot:s.thHot,
   footerInfo:s.footerInfo
  };
@@ -1363,12 +1396,13 @@ function drawModel(x,a,stale,ot,passive=false){
   const ml=disp.water_shadow, vote=disp.actor;
   $("dispatch").textContent=describe(ml);
   $("mlMeta").textContent=planNote(ml);
-  const validVote=vote?.version===2&&vote.at===disp.at&&vote.water_sent===false&&typeof vote.heat==="boolean";
+  const validVote=(vote?.version===2||vote?.version===3)&&vote.at===disp.at&&vote.water_sent===false&&typeof vote.heat==="boolean";
   const sameSlot=Boolean(d&&Number.isFinite(disp.at)&&d.at===disp.at);
   const cap=resolveCap(sameSlot);
   const preset=validVote&&vote.heat?pickStep(vote.supply,cap):null;
+  const gainTag=validVote&&vote.version===3&&Number.isFinite(vote.rls_gain)?T.rlGainSuffix(numStr(vote.rls_gain,2)):"";
   $("waterVote").textContent=validVote?(vote.heat?T.heat+fmt(vote.supply):T.pause):T.noFresh;
-  $("rlMeta").textContent=validVote?(vote.heat?T.rlStepNote(vote.version,preset!==null&&preset!==vote.supply?fmt(preset):""):T.rlPauseNote(vote.version)):"";
+  $("rlMeta").textContent=validVote?((vote.heat?T.rlStepNote(vote.version,preset!==null&&preset!==vote.supply?fmt(preset):""):T.rlPauseNote(vote.version))+gainTag):"";
   const agree=validVote&&ml&&ml.heat===vote.heat;
   const [minG,maxG]=Number.isFinite(disp.at)?goalHorizon(disp.at):[23,24];
   const fc1=x.transition_v1?.[1]?.profile;
@@ -1572,6 +1606,28 @@ function renderStatus(x){
  $("newPlan").textContent=!sc?"":sc.blocked==="supply"?T.planHidden:sc.blocked?T.planNoData:T.planLine(sc.request_min,fmt(sc.supply_target),fmt(sc.simulated_1h));
  const paired=im?.scores?.["1"];
  $("actualScores").textContent=paired?.n?T.maeLine(paired.n,paired.mae[0].toFixed(3),paired.mae[2].toFixed(3)):"";
+
+ const orl=x.online_rl||heat?.online_rl||null;
+ if($("onlineRlCard")){
+  if(orl){
+   const ver=Number.isFinite(orl.model_version)?orl.model_version:2;
+   $("rlVerVal").textContent=T.rlVerLabel(ver);
+   $("rlGainVal").textContent=Number.isFinite(orl.gain_hat)?"×"+numStr(orl.gain_hat,2):"—";
+   $("rlBiasVal").textContent=Number.isFinite(orl.bias_hat)?((orl.bias_hat>=0?"+":"")+numStr(orl.bias_hat,2)+(lang==="ru"?" °C/ч":" °C/h")):"—";
+   $("rlGasVal").textContent=Number.isFinite(orl.gas_index_24h)?numStr(orl.gas_index_24h,1):"—";
+   const hh=orl.hours_heating||0, hi=orl.hours_idle||0, sk=orl.skipped_dirty||0, st=orl.starts_24h||0;
+   const maeStr=Number.isFinite(orl.mae_24h)?numStr(orl.mae_24h,2)+"°":null;
+   const w05Str=Number.isFinite(orl.within_0_5_24h)?numStr(orl.within_0_5_24h,0):"—";
+   if(orl.retrain_recommended)setPill("onlineRlPill",T.rlPillRetrain,"warn");
+   else if(hh+hi===0)setPill("onlineRlPill",T.rlPillWarmup,"info");
+   else setPill("onlineRlPill",T.rlPillNominal,"good");
+   $("onlineRlMeta").textContent=hh+hi>0||maeStr!==null?T.rlMetaLine(hh,hi,sk,maeStr,w05Str,st):T.rlMetaEmpty;
+  }else{
+   setPill("onlineRlPill","—","");
+   for(const id of ["rlVerVal","rlGainVal","rlBiasVal","rlGasVal"])$(id).textContent="—";
+   $("onlineRlMeta").textContent=T.rlMetaEmpty;
+  }
+ }
 }
 
 async function refresh(){
@@ -1587,9 +1643,11 @@ async function refresh(){
   if(seq!==serial)return;
   const T=tr();
   latest=null;
-  for(const id of ["room","outside","target","boiler","time","otFlow","otReq","otFlame","otMode","deltaBadge","schedNext","boilerOtFlow","boilerOtReq","boilerOtFlame","boilerOtMode"]){
+  for(const id of ["room","outside","target","boiler","time","otFlow","otReq","otFlame","otMode","deltaBadge","schedNext","boilerOtFlow","boilerOtReq","boilerOtFlame","boilerOtMode","rlVerVal","rlGainVal","rlBiasVal","rlGasVal"]){
    const el=$(id);if(el)el.textContent="—";
   }
+  if($("onlineRlMeta"))$("onlineRlMeta").textContent="—";
+  setPill("onlineRlPill",T.noConn,"bad");
   $("goalBadge").textContent=T.goalPrefix+"—";
   settingsOnline=false;editButtons();
   nativeReady=directReady=false;

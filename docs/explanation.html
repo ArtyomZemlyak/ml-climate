@@ -98,12 +98,15 @@
   </p>
   <ul>
     <li>
-      <strong>RL v2 (19-feature linear policy, 1.5 µs evaluation):</strong> Trained offline via Cross-Entropy Method
-      (CEM) search across domain-randomized gain (0.78×–1.22×), pipe transport delays (0–32 min), deep frost (−37 °C),
-      and the exact discrete PZA+preset actuator. It runs a causal residual heat-balance observer and reads 1h, 3h, 5h,
-      and 6h schedule lookahead plus day-ahead weather forecasts. Every weight sign is constrained physically
-      (warmer room, faster rise, fuller thermal stores, or positive residual drift strictly reduce demand and water
-      temperature; colder outdoor air increases supply up to a bounded slope).
+      <strong>RL v3 Online-Adaptive RMA Policy (24 features, &lt; 2 µs; backward compatible with 19-feature RL v2):</strong>
+      Trained via Cross-Entropy Method (CEM) search across domain-randomized gain (0.75×–1.25×), underfloor/pipe
+      transport delays (0–45 min), deep frost (−37 °C), condensing gas-burn proxy, and the exact discrete PZA+preset
+      actuator. At runtime, an <strong>Orthogonal 1-Hour Integral RLS</strong> estimator updates live heating gain
+      (<code>gain_hat</code>) only on clean heating hours and thermal drift (<code>bias_hat</code>) only on clean idle
+      hours, rejecting DHW draws and sensor gaps so 0.1 °C quantization noise cannot destabilize the boiler. For slower
+      seasonal drift, <code>ml-climate retrain</code> runs pure-Rust gated offline-to-online CEM retraining and promotes
+      a new <code>supply-v3.json</code> only if it beats the incumbent across an 8-scenario physical safety gate with
+      zero frost overheating.
     </li>
     <li>
       <strong>ML Safety Envelope (independent 4-store thermal model):</strong> Every 10 minutes an independent
@@ -142,8 +145,8 @@
 
       <!-- Row 2: RL + ML -->
       <rect x="70" y="112" width="330" height="66" rx="11" fill="#e1f3ec" stroke="#0e6b57" stroke-width="1.8"/>
-      <text x="235" y="137" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4c3f">RL v2 Supply Policy (1.5 µs)</text>
-      <text x="235" y="157" text-anchor="middle" font-size="12" fill="#18574a">19 features · causal observer · demand + 30–70 °C cap</text>
+      <text x="235" y="137" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4c3f">RL v3 / v2 Policy (&lt; 2 µs)</text>
+      <text x="235" y="157" text-anchor="middle" font-size="12" fill="#18574a">24f RMA + 1h RLS · causal observer · 30–70 °C cap</text>
 
       <rect x="460" y="112" width="330" height="66" rx="11" fill="#e1f3ec" stroke="#0e6b57" stroke-width="1.8"/>
       <text x="625" y="137" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4c3f">ML Thermal Safety Envelope (1.5 ms)</text>
@@ -170,7 +173,7 @@
       <text x="365" y="324" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ffffff">10-Minute Hardware Lease Timer → Boiler (OpenTherm)</text>
     </svg>
     <figcaption>
-      Figure 2. Every live command passes through both RL v2 and the independent ML safety envelope, then a strict
+      Figure 2. Every live command passes through both RL v3/v2 and the independent ML safety envelope, then a strict
       fail-closed hardware gate before a 10-minute timed lease is issued. Any missing value, DHW tap draw, or safety
       veto yields immediately to the thermostat's native schedule.
     </figcaption>
@@ -229,7 +232,7 @@ stateDiagram-v2
   <ul>
     <li>
       <strong>Online runtime in Rust:</strong> A single static binary compiles with <code>#![forbid(unsafe_code)]</code>,
-      holds <strong>5.4 MiB RSS</strong> (resident set size) in memory, evaluates the RL v2 policy in
+      holds <strong>5.4 MiB RSS</strong> (resident set size) in memory, evaluates the RL policy in
       <strong>1.5 µs</strong>, runs the full observer + 4-store ML pipeline in <strong>1.50 ms</strong> (core thermal
       step <strong>0.15 ms</strong>), and serves the loopback dashboard on pure stdlib sockets with zero third-party
       HTTP framework bloat or garbage-collector pauses.
@@ -238,7 +241,7 @@ stateDiagram-v2
       <strong>Offline training in Python + NumPy:</strong> Training runs once on your laptop or workstation over weeks
       of archived data. Vectorized NumPy evaluates 96 candidate policies × 28 randomized episodes × 144 steps in parallel
       with zero PyTorch or GPU dependency (<code>requirements.txt</code> is literally just <code>numpy&gt;=1.26</code>),
-      then exports a plain JSON file (<code>supply-v2.json</code>) that the Rust binary validates strictly on load.
+      then exports a plain JSON file (<code>supply-v3.json</code> or <code>supply-v2.json</code>) that the Rust binary validates strictly on load; live sites can also run pure-Rust gated retraining via <code>ml-climate retrain</code>.
     </li>
   </ul>
 
@@ -270,7 +273,7 @@ stateDiagram-v2
       <!-- Bottom core crate -->
       <rect x="80" y="200" width="700" height="58" rx="12" fill="#eaf1fb" stroke="#23539b" stroke-width="1.8"/>
       <text x="430" y="224" text-anchor="middle" font-size="14.5" font-weight="700" fill="#183a6e">crates/climate-core (Controller-Agnostic Core Library)</text>
-      <text x="430" y="244" text-anchor="middle" font-size="12" fill="#2c4d7f">HeatingBackend &amp; TelemetrySource traits · RL v2 · 4-store ML · 16-corner recovery · SQLite · Open-Meteo · SiteConfig</text>
+      <text x="430" y="244" text-anchor="middle" font-size="12" fill="#2c4d7f">HeatingBackend &amp; TelemetrySource traits · RL v3/v2 + RLS · 4-store ML · 16-corner recovery · SQLite · Open-Meteo</text>
 
       <!-- Arrows -->
       <line x1="310" y1="72" x2="180" y2="104" stroke="#0e6b57" stroke-width="1.6" marker-end="url(#arr2)"/>

@@ -12,10 +12,11 @@ use climate_core::config::{
     SiteConfig,
 };
 use climate_core::models::climate::{estimate, short_forecast, EstimateOutput};
-use climate_core::models::direct_actor::recommend as actor_recommend;
+use climate_core::models::direct_actor::recommend_with_rls as actor_recommend_with_rls;
 use climate_core::models::dispatch::{project as dispatch_project, DispatchOutput};
 use climate_core::models::heat::{coverage, load_measurements};
 use climate_core::models::inertia::project_inertia_plan;
+use climate_core::models::online_rl::OnlinePlantRls;
 use climate_core::models::recovery;
 use climate_core::models::transfer::{
     planner_shadow, transfer_shadow, transition_scenarios, TransitionRow,
@@ -326,7 +327,7 @@ pub fn evaluate_local_snapshot(
     let sched = profile.unwrap_or(site.schedule.hourly_target_c);
     if air_circuit == Some(zont.air_circuit_id)
         && (models.direct.is_some()
-            || (models.inertia.is_some() && models.actor_v2.is_some()))
+            || (models.inertia.is_some() && models.active_actor().is_some()))
     {
         let water_path = folder
             .parent()
@@ -370,6 +371,9 @@ pub fn evaluate_local_snapshot(
                                 persist_state,
                             ) {
                                 Ok(hs) => {
+                                    if let Some(ref orl) = hs.online_rl {
+                                        result.insert("online_rl".into(), serde_json::to_value(orl)?);
+                                    }
                                     result.insert("heat_shadow".into(), serde_json::to_value(&hs)?);
                                 }
                                 Err(e) => {
@@ -389,11 +393,29 @@ pub fn evaluate_local_snapshot(
                 if !result.contains_key("heat_shadow")
                     && (3..216).contains(&complete)
                     && weather_lag == 0
-                    && let (Some(im), Some(actor)) = (&models.inertia, models.actor_v2.as_ref())
+                    && let (Some(im), Some(actor)) = (&models.inertia, models.active_actor())
                 {
                     match weather_grid_from_docs(&weather_docs, last_ts, &stamps) {
                         Ok((w_grid, _)) => {
-                            if let Some(rec) = recovery::calculate(
+                            let mut rls = OnlinePlantRls::load_or_default(folder);
+                            if let Some(coef) = models.rls_coef() {
+                                rls.advance_from_grid(
+                                    &stamps,
+                                    &z,
+                                    &w_grid,
+                                    &sched,
+                                    site.timezone_offset_hours,
+                                    &coef,
+                                );
+                                if persist_state {
+                                    let _ = rls.save_atomic(folder);
+                                }
+                            }
+                            result.insert(
+                                "online_rl".into(),
+                                serde_json::to_value(rls.summary(actor.version))?,
+                            );
+                            if let Some(rec) = recovery::calculate_with_rls(
                                 &stamps,
                                 &z,
                                 &w_grid,
@@ -404,6 +426,7 @@ pub fn evaluate_local_snapshot(
                                 &sched,
                                 site.timezone_offset_hours,
                                 &site.pza_curve,
+                                Some(&rls),
                             ) {
                                 result.insert("recovery".into(), serde_json::to_value(&rec)?);
                             }
@@ -416,6 +439,28 @@ pub fn evaluate_local_snapshot(
                             );
                         }
                     }
+                }
+                // Keep Online RL telemetry available even if full-history heat_shadow or recovery was skipped
+                if !result.contains_key("online_rl")
+                    && let Some(coef) = models.rls_coef()
+                {
+                    let mut rls = OnlinePlantRls::load_or_default(folder);
+                    if let Ok((w_grid, _)) = weather_grid_from_docs(&weather_docs, last_ts, &stamps)
+                    {
+                        rls.advance_from_grid(
+                            &stamps,
+                            &z,
+                            &w_grid,
+                            &sched,
+                            site.timezone_offset_hours,
+                            &coef,
+                        );
+                        if persist_state {
+                            let _ = rls.save_atomic(folder);
+                        }
+                    }
+                    let ver = models.active_actor().map(|a| a.version).unwrap_or(2);
+                    result.insert("online_rl".into(), serde_json::to_value(rls.summary(ver))?);
                 }
             }
             Err(e) => {
@@ -454,6 +499,15 @@ pub fn evaluate_sim_snapshot(
     let band = sim.sim_config().air_band_c;
     let sched = &site.schedule.hourly_target_c;
 
+    let mut rls = OnlinePlantRls::load_or_default(folder);
+    if let Ok(coef) = <[f64; 7]>::try_from(actor.coef.as_slice()) {
+        rls.advance_from_grid(&stamps, &z, &w_grid, sched, site.timezone_offset_hours, &coef);
+        if persist_csv {
+            let _ = rls.save_atomic(folder);
+        }
+    }
+    let online_rl_summary = rls.summary(actor.version);
+
     let mut disp = dispatch_project(
         plant,
         &z,
@@ -469,7 +523,7 @@ pub fn evaluate_sim_snapshot(
         ..
     } = disp
     {
-        let vote = actor_recommend(
+        let vote = actor_recommend_with_rls(
             &z,
             &w_grid,
             stamp,
@@ -478,6 +532,8 @@ pub fn evaluate_sim_snapshot(
             site.timezone_offset_hours,
             Some(&stamps),
             Some(&w_ts),
+            Some(&rls),
+            Some(&site.pza_curve),
         );
         *slot = serde_json::to_value(vote).ok();
     }
@@ -590,8 +646,10 @@ pub fn evaluate_sim_snapshot(
                 "plan": plan,
                 "scores": {}
             },
-            "dispatch": disp
-        }
+            "dispatch": disp,
+            "online_rl": online_rl_summary
+        },
+        "online_rl": online_rl_summary
     }))
 }
 

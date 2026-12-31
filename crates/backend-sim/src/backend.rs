@@ -6,11 +6,14 @@ use climate_core::backend::{
     TelemetrySource,
 };
 use climate_core::config::{round_digits, ClimateError, Result, SiteConfig};
-use climate_core::models::direct_actor::{recommend as actor_recommend, ActorDecision, ActorModel};
+use climate_core::models::direct_actor::{
+    recommend_with_rls as actor_recommend_with_rls, ActorDecision, ActorModel,
+};
 use climate_core::models::dispatch::{project as dispatch_project, DispatchOutput};
 use climate_core::models::heat::ThermalGrid;
 use climate_core::models::heat_plan::relay;
 use climate_core::models::inertia::{plant_step, PlantFit};
+use climate_core::models::online_rl::{gas_energy_step, OnlinePlantRls};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -390,6 +393,7 @@ pub struct SimMetrics {
     pub min_room_c: f64,
     pub max_room_c: f64,
     pub peak_flow_c: f64,
+    pub gas_index: f64,
     pub rl_commands: usize,
     pub ml_vetoes: usize,
 }
@@ -415,6 +419,7 @@ fn nearest_preset_under_cap(desired: i64, presets: &[i64], cap: f64) -> Option<i
         .min_by(|&a, &b| a.abs_diff(desired).cmp(&b.abs_diff(desired)).then_with(|| a.cmp(&b)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_metrics(
     abs_errs: &mut [f64],
     starts: usize,
@@ -422,6 +427,7 @@ fn finalize_metrics(
     min_r: f64,
     max_r: f64,
     peak_flow: f64,
+    gas_sum: f64,
     rl_commands: usize,
     ml_vetoes: usize,
 ) -> SimMetrics {
@@ -446,6 +452,7 @@ fn finalize_metrics(
         min_room_c: round_digits(min_r, 2),
         max_room_c: round_digits(max_r, 2),
         peak_flow_c: round_digits(peak_flow, 1),
+        gas_index: round_digits(gas_sum / (n as f64), 2),
         rl_commands,
         ml_vetoes,
     }
@@ -488,6 +495,7 @@ pub fn run_simulation(
     let mut base_min_r = f64::INFINITY;
     let mut base_max_r = f64::NEG_INFINITY;
     let mut base_peak_flow = f64::NEG_INFINITY;
+    let mut base_gas_sum = 0.0;
 
     for &weather in total_weather.iter().take(steps) {
         let snap = base_sim.step_10min(Some(weather));
@@ -503,6 +511,7 @@ pub fn run_simulation(
         base_min_r = base_min_r.min(snap.room_temp_c);
         base_max_r = base_max_r.max(snap.room_temp_c);
         base_peak_flow = base_peak_flow.max(snap.boiler.flow_temp_c);
+        base_gas_sum += gas_energy_step(on, snap.boiler.flow_temp_c, snap.room_temp_c);
     }
     let baseline_thermostat = finalize_metrics(
         &mut base_errs,
@@ -511,11 +520,12 @@ pub fn run_simulation(
         base_min_r,
         base_max_r,
         base_peak_flow,
+        base_gas_sum,
         0,
         0,
     );
 
-    // 2. ML-Climate: real RL v2 actor + 64-candidate ML Safety Envelope + PZA preset quantization
+    // 2. ML-Climate: real RL v2/v3 actor + live OnlinePlantRls + 64-candidate ML Safety Envelope + PZA preset quantization
     let mut rl_sim = SimBackend::new(site.clone(), sim_cfg.clone(), plant.clone(), start_ts);
     let mut rl_errs = Vec::with_capacity(steps);
     let mut rl_starts = 0usize;
@@ -524,9 +534,16 @@ pub fn run_simulation(
     let mut rl_min_r = f64::INFINITY;
     let mut rl_max_r = f64::NEG_INFINITY;
     let mut rl_peak_flow = f64::NEG_INFINITY;
+    let mut rl_gas_sum = 0.0;
     let mut rl_commands = 0usize;
     let mut ml_vetoes = 0usize;
     let mut total_infer_us = 0.0;
+    let mut rls = OnlinePlantRls::new();
+    let rls_coef: [f64; 7] = actor
+        .coef
+        .as_slice()
+        .try_into()
+        .unwrap_or([0.06, 0.34, 0.06, 0.14, 0.56, 0.10, 0.03]);
 
     for i in 0..steps {
         let now = rl_sim.current_timestamp();
@@ -542,6 +559,14 @@ pub fn run_simulation(
         }
 
         let t0 = Instant::now();
+        rls.advance_from_grid(
+            &stamps,
+            &z,
+            &w_win,
+            &site.schedule.hourly_target_c,
+            site.timezone_offset_hours,
+            &rls_coef,
+        );
         let disp = dispatch_project(
             plant,
             &z,
@@ -552,7 +577,7 @@ pub fn run_simulation(
             site.timezone_offset_hours,
             &site.pza_curve,
         );
-        let vote = actor_recommend(
+        let vote = actor_recommend_with_rls(
             &z,
             &w_win,
             now,
@@ -561,6 +586,8 @@ pub fn run_simulation(
             site.timezone_offset_hours,
             Some(&stamps),
             Some(&w_ts),
+            Some(&rls),
+            Some(&site.pza_curve),
         );
         total_infer_us += t0.elapsed().as_secs_f64() * 1_000_000.0;
 
@@ -613,6 +640,7 @@ pub fn run_simulation(
         rl_min_r = rl_min_r.min(snap.room_temp_c);
         rl_max_r = rl_max_r.max(snap.room_temp_c);
         rl_peak_flow = rl_peak_flow.max(snap.boiler.flow_temp_c);
+        rl_gas_sum += gas_energy_step(on, snap.boiler.flow_temp_c, snap.room_temp_c);
     }
 
     let ml_climate_rl = finalize_metrics(
@@ -622,6 +650,7 @@ pub fn run_simulation(
         rl_min_r,
         rl_max_r,
         rl_peak_flow,
+        rl_gas_sum,
         rl_commands,
         ml_vetoes,
     );

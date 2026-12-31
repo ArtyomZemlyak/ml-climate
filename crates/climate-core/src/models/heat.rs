@@ -439,17 +439,23 @@ pub fn build_grid(
 }
 
 /// Load 217-step thermal measurements ending at `stamp` from `points.sqlite`.
-pub fn load_measurements(
+/// Load a contiguous `total_steps`-bin (10-minute cadence) thermal window ending at `stamp`.
+pub fn load_measurements_window(
     folder: &Path,
     stamp: i64,
+    total_steps: usize,
     channels: &ThermalChannelPaths,
     water_status_path: Option<&str>,
     pza_curve: &PzaCurve,
     setpoint_mask: Option<&SetpointMask>,
 ) -> Result<(Vec<i64>, ThermalGrid)> {
-    let mut stamps = Vec::with_capacity(217);
-    for k in 0..=216 {
-        stamps.push(stamp - (216 - k) * 600);
+    if total_steps < 2 {
+        return Err(ClimateError::Validation("total_steps must be >= 2".into()));
+    }
+    let last_idx = (total_steps - 1) as i64;
+    let mut stamps = Vec::with_capacity(total_steps);
+    for k in 0..total_steps {
+        stamps.push(stamp - (last_idx - (k as i64)) * 600);
     }
     let db = open_readonly(folder)?;
     let mut raw: [Vec<(i64, Option<f64>)>; 12] = Default::default();
@@ -476,6 +482,25 @@ pub fn load_measurements(
         mask.apply(&db, &stamps, &mut z.u)?;
     }
     Ok((stamps, z))
+}
+
+pub fn load_measurements(
+    folder: &Path,
+    stamp: i64,
+    channels: &ThermalChannelPaths,
+    water_status_path: Option<&str>,
+    pza_curve: &PzaCurve,
+    setpoint_mask: Option<&SetpointMask>,
+) -> Result<(Vec<i64>, ThermalGrid)> {
+    load_measurements_window(
+        folder,
+        stamp,
+        217,
+        channels,
+        water_status_path,
+        pza_curve,
+        setpoint_mask,
+    )
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

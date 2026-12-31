@@ -87,7 +87,7 @@ cargo run --release --bin ml-climate -- daemon \
   </p>
   <ol>
     <li>Look at the four top KPI tiles: they stay visible across every tab and show live room temperature and target delta, current setpoint and next scheduled change, virtual OpenTherm boiler flow and flame state, and outdoor temperature with the PZA ceiling.</li>
-    <li>On the <strong>Overview</strong> tab, inspect the three-step <strong>Decision Pipeline</strong> card: step 1 shows the thermal safety model (ML), step 2 shows the reinforcement learning policy (RL v2), and step 3 shows the final bounded command sent to the boiler. Hover or tap any <code>(i)</code> badge for concise inline explanations.</li>
+    <li>On the <strong>Overview</strong> tab, inspect the three-step <strong>Decision Pipeline</strong> card: step 1 shows the thermal safety model (ML), step 2 shows the reinforcement learning policy (RL v3/v2), and step 3 shows the final bounded command sent to the boiler. Hover or tap any <code>(i)</code> badge for concise inline explanations.</li>
     <li>Switch to the <strong>Control</strong> tab and click <strong>Open 24-hour schedule simulator</strong> (or open <code>http://127.0.0.1:8766/schedule.html</code>) to experiment with custom day/night schedules without touching any live settings.</li>
     <li>Press <code>Ctrl+C</code> in your terminal when you are done.</li>
   </ol>

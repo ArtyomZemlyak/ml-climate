@@ -169,7 +169,7 @@ sudo systemctl status ml-climate.service ml-climate-restore.timer</code></pre>
   <!-- Guide 3 -->
   <h2 id="write-backend">3. Write a new <code>HeatingBackend</code> adapter (OpenTherm / Home Assistant / MQTT / Modbus)</h2>
   <p>
-    All thermal physics, RL v2 policy inference, weather fetching, and safety checks live in
+    All thermal physics, RL v3/v2 policy inference, live 1h RLS adaptation, weather fetching, and safety checks live in
     <code>crates/climate-core</code>. To support an OpenTherm Gateway (OTGW), Home Assistant climate entity, MQTT
     thermostat, or Modbus PLC, create a new workspace crate (for example <code>crates/backend-mqtt</code>) that
     implements two traits from <code>climate_core::backend</code>: <code>TelemetrySource</code> and
@@ -252,7 +252,7 @@ impl HeatingBackend for MqttBackend {
   <p>
     Every house has different radiator sizing, wall insulation, and boiler response. After collecting at least
     <strong>29 days</strong> of 10-minute winter history in <code>points.sqlite</code>, train a tailored
-    <code>supply-v2.json</code> policy on your local computer (no GPU required):
+    <code>supply-v3.json</code> (or legacy <code>supply-v2.json</code>) policy on your local computer (no GPU required), or run pure-Rust gated retraining via <code>ml-climate retrain</code>:
   </p>
   <ol>
     <li>

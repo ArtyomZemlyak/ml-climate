@@ -1,0 +1,38 @@
+[Unit]
+Description=ml-climate Pure-Rust Gated Offline-to-Online RL v3 Retrainer
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ml-climate
+Group=ml-climate
+WorkingDirectory=/opt/ml-climate
+Nice=15
+IOSchedulingClass=idle
+
+# Runs in safe dry-run mode by default (evaluates candidate against the 8-scenario
+# validation gate and prints JSON metrics without modifying live models).
+# Append `--promote` only after reviewing dry-run reports on your own archive.
+# The live daemon hot-reloads validated supply-v3.json within 5 minutes automatically.
+ExecStart=/usr/local/bin/ml-climate retrain \
+  --config /etc/ml-climate/config.json \
+  --state /var/lib/ml-climate \
+  --models /opt/ml-climate/models \
+  --days 30 \
+  --rounds 45 \
+  --seeds 3 \
+  --gas-weight 0.002 \
+  --json
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# For an existing-state cutover, update both --state above and ReadOnlyPaths below.
+ReadOnlyPaths=/var/lib/ml-climate
+ReadWritePaths=/opt/ml-climate/models
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=256M

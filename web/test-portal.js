@@ -558,6 +558,66 @@ function makeHarness({ search = "", storage = {} } = {}) {
     assert.equal(el.get("directBtn").disabled, true);
   }
 
+  // 5. Verify RL v3 (24-feature RMA) dispatch votes & Online RL live adaptation card (EN + RU + drift alert)
+  {
+    const hV3 = makeHarness();
+    const { elements: el, device: dev, origin: org, context: ctx, content: txt } = hV3;
+    dev.backend = "sim";
+    dev.supervised = false;
+    dev.heat_shadow = {
+      dispatch: {
+        at: org,
+        active: true,
+        water_shadow: { heat: true, minutes: 20, supply: 48, peak: 52 },
+        actor: {
+          at: org,
+          version: 3,
+          heat: true,
+          supply: 46,
+          rls_gain: 0.84,
+          rls_bias: -0.05,
+          water_sent: false,
+        },
+      },
+      flow: 44.0,
+      pza: 52,
+      prediction: Object.fromEntries([1, 3, 6].map(hr => [hr, { hold: 23.4, flame_minutes: 20 }])),
+      inertia: { hold: { 1: 23.3, 3: 23.5, 6: 23.7 }, water_10min: 44, updates: 2, skipped: 0 },
+    };
+    dev.online_rl = {
+      model_version: 3,
+      gain_hat: 0.84,
+      bias_hat: -0.05,
+      hours_heating: 18,
+      hours_idle: 9,
+      skipped_dirty: 2,
+      mae_24h: 0.24,
+      within_0_5_24h: 91.0,
+      gas_index_24h: 82.4,
+      starts_24h: 4,
+      retrain_recommended: true,
+    };
+    await vm.runInContext("refresh()", ctx);
+    assert.match(txt("waterVote"), /Heat · 46\.0°/);
+    assert.match(txt("rlMeta"), /RL v3 .*gain ×0\.84/);
+    assert.equal(txt("rlVerVal"), "RL v3 (24f RMA)");
+    assert.equal(txt("rlGainVal"), "×0.84");
+    assert.equal(txt("rlBiasVal"), "-0.05 °C/h");
+    assert.equal(txt("rlGasVal"), "82.4");
+    assert.match(txt("onlineRlPill"), /Drift alert/);
+    assert.match(el.get("onlineRlPill").className, /\bwarn\b/);
+    assert.match(txt("onlineRlMeta"), /18 heat · 9 idle \(2 skipped\).*MAE 0\.24°.*91%.*starts\/24h: 4/);
+
+    // Switch to RU and verify localization + nominal status
+    dev.online_rl.retrain_recommended = false;
+    el.get("langRu").onclick();
+    assert.match(txt("rlMeta"), /RL v3 .*отдача ×0,84/);
+    assert.equal(txt("rlVerVal"), "RL v3 (24 пр. RMA)");
+    assert.equal(txt("rlBiasVal"), "-0,05 °C/ч");
+    assert.match(txt("onlineRlPill"), /В норме/);
+    assert.match(el.get("onlineRlPill").className, /\bgood\b/);
+  }
+
   console.log("All ml-climate web portal & simulator tests passed (EN + RU)");
 })().catch(err => {
   console.error(err);
