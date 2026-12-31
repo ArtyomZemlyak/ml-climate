@@ -170,7 +170,7 @@ function makeHarness({ search = "", storage = {} } = {}) {
   assert.match(content("goalBadge"), /Target 23\.0° · night/);
   assert.equal(content("otFlow"), "44.2°");
   assert.equal(content("otReq"), "46.0°");
-  assert.equal(content("otFlame"), "burning");
+  assert.equal(content("otFlame"), "ON (burning)");
   assert.equal(content("otMode"), "Heating");
   assert.match(content("tzCaption"), /UTC\+2/);
 
@@ -232,7 +232,7 @@ function makeHarness({ search = "", storage = {} } = {}) {
   // #24.3: non-preset 42 C under PZA 52 C (flow 46 C) must show downward preset 40.0 C, not PZA/flow hold
   assert.match(content("waterVote"), /Heat · 42\.0°/);
   assert.match(content("rlMeta"), /RL v2 · nearest preset 40\.0°/);
-  assert.match(content("decisionOutcome"), /Agree: preset 40\.0°/);
+  assert.match(content("decisionOutcome"), /Heat · preset 40\.0°/);
   assert.doesNotMatch(content("decisionOutcome"), /PZA|already/);
   // Stale decision.reason (d.at !== disp.at) MUST be suppressed
   assert.doesNotMatch(content("decisionMeta"), /Stale reason/);
@@ -244,29 +244,29 @@ function makeHarness({ search = "", storage = {} } = {}) {
   // ML safety envelope: peak >= 62 vetoes heat
   device.heat_shadow.dispatch.water_shadow.peak = 62;
   await vm.runInContext("refresh()", context);
-  assert.match(content("decisionOutcome"), /ML safety: overheat risk/);
+  assert.match(content("decisionOutcome"), /ML safety blocked heat \(overheat risk\)/);
 
   // ML safety envelope: fc1 > maxG + 0.5 vetoes heat (night 23:00 -> maxG = 23 -> threshold 23.5)
   device.heat_shadow.dispatch.water_shadow.peak = 52;
   device.transition_v1[1].profile = 23.6;
   await vm.runInContext("refresh()", context);
-  assert.match(content("decisionOutcome"), /ML safety: overheat risk/);
+  assert.match(content("decisionOutcome"), /ML safety blocked heat \(overheat risk\)/);
 
   // ML safety envelope: fc1 < minG - 0.6 vetoes pause (night 23:00 -> minG = 23 -> threshold 22.4)
   device.heat_shadow.dispatch.actor = { at: origin, version: 2, heat: false, supply: null, water_sent: false };
   device.transition_v1[1].profile = 22.3;
   await vm.runInContext("refresh()", context);
-  assert.match(content("decisionOutcome"), /ML safety: undercool risk/);
+  assert.match(content("decisionOutcome"), /ML safety blocked shutoff \(too cool\)/);
 
   // Pause allowed when inside ML safety envelope
   device.transition_v1[1].profile = 23.3;
   await vm.runInContext("refresh()", context);
-  assert.match(content("decisionOutcome"), /RL: pause for 10 min \(ML safety OK\)/);
+  assert.match(content("decisionOutcome"), /Hold off heating for 10 min \(ML safety OK\)/);
 
   // Stale actor slot rejected
   device.heat_shadow.dispatch.actor.at -= 600;
   await vm.runInContext("refresh()", context);
-  assert.match(content("waterVote"), /No fresh vote/);
+  assert.match(content("waterVote"), /Waiting next 10m slot/);
 
   // Diagnostics cards render cleanly without dead SARSA/pilot elements
   assert.match(content("scenario"), /40 min/);
@@ -280,7 +280,7 @@ function makeHarness({ search = "", storage = {} } = {}) {
   assert.equal(h.store.ml_climate_lang, "ru");
   assert.equal(content("room"), "23,8°");
   assert.match(content("goalBadge"), /Цель 23,0° · ночь/);
-  assert.match(content("decisionOutcome"), /Ожидание решения RL/);
+  assert.match(content("decisionOutcome"), /Ждём решение умной модели/);
   assert.match(content("tzCaption"), /Время дома · UTC\+2/);
   // Toggle back to EN
   elements.get("langEn").onclick();
@@ -517,7 +517,7 @@ function makeHarness({ search = "", storage = {} } = {}) {
     assert.equal(el.get("problem").className, "alert", "read-only must not show red fault banner");
     assert.equal(txt("problem"), "");
     assert.match(txt("waterVote"), /Heat · 44\.0°/, "read-only must still render RL dispatch");
-    assert.match(txt("decisionOutcome"), /Agree: preset 44\.0°/);
+    assert.match(txt("decisionOutcome"), /Heat · preset 44\.0°/);
     assert.equal(txt("fc1"), "23.3°");
     assert.match(el.get("thermal").innerHTML, /20 min/);
     for (const id of ["switch", "directBtn", "nativeSave", "airNative", "boilerNative", "saveSettings", "allowBoth", "allowHeat", "allowPause", "bandChoice"]) {
