@@ -150,6 +150,16 @@ function makeHarness({ search = "", storage = {} } = {}) {
     },
   };
 
+  let decisions = {
+    at: origin,
+    slots: [
+      { t: origin - 1200, rl_heat: true, rl_supply: 48.0, rl_source: "full", applied: "heat", applied_c: 48.0, boiler_on: true, boiler_flow: 47.5, boiler_req: 48.0 },
+      { t: origin - 600, rl_heat: false, rl_supply: 36.0, rl_source: "full", applied: "pause", applied_c: 0.0, boiler_on: false, boiler_flow: 34.0, boiler_req: 10.0 },
+      { t: origin, rl_heat: true, rl_supply: 50.0, rl_source: "full", applied: "none", applied_c: null, boiler_on: true, boiler_flow: 49.0, boiler_req: 50.0 },
+    ],
+    summary: { rl_heat_min: 20, applied_heat_min: 10, applied_pause_min: 10, boiler_on_min: 20, slots_with_rl: 3 },
+  };
+
   const requests = [];
   const nativeRequests = [];
   let approved = false;
@@ -176,6 +186,7 @@ function makeHarness({ search = "", storage = {} } = {}) {
     fetch: async (path, opts = {}) => {
       if (path === "api/accuracy?series=1") return { ok: !!series, json: async () => ({ series }) };
       if (path === "api/learning") return { ok: !!learning, json: async () => learning };
+      if (path === "api/decisions") return { ok: !!decisions, json: async () => decisions };
       if (path === "10min.csv") {
         return {
           ok: true,
@@ -220,6 +231,9 @@ function makeHarness({ search = "", storage = {} } = {}) {
     },
     setLearning: l => {
       learning = l;
+    },
+    setDecisions: d => {
+      decisions = d;
     },
     setApproved: v => {
       approved = v;
@@ -835,6 +849,91 @@ function makeHarness({ search = "", storage = {} } = {}) {
     el.get("langRu").onclick();
     assert.equal(txt("pill"), "Возврат к ZONT");
     assert.match(txt("reason"), /автоматика вернётся через 12 мин/);
+  }
+
+  // 9. Verify distinct high-contrast chart colors, per-line hover callout (#graphTip), RL vs boiler tracks, future plan & 24h summary
+  {
+    const hDec = makeHarness();
+    const { elements: el, device: dev, origin: org, context: ctx, content: txt, setDecisions } = hDec;
+    dev.forecast_scenarios = {
+      at: org,
+      model_version: 3,
+      hours: [1, 2, 3, 4, 5, 6],
+      rl: [23.6, 23.4, 23.2, 23.1, 23.0, 23.0],
+      native: [23.7, 23.5, 23.3, 23.0, 22.8, 22.9],
+      no_heat: [23.2, 22.7, 22.2, 21.8, 21.4, 21.0],
+      rl_heat_min_6h: 40,
+      native_heat_min_6h: 70,
+      rl_next_supply: 48.0,
+      rl_plan_min: [40, 0, 20, 0, 0, 0],
+      rl_plan_supply: [48.0, 0.0, 44.0, 0.0, 0.0, 0.0],
+    };
+    await vm.runInContext("refresh()", ctx);
+    await vm.runInContext("plot()", ctx);
+    const svgHtml = el.get("graph").innerHTML;
+    assert.doesNotMatch(svgHtml, /NaN|undefined/);
+    // High-contrast distinct hues across room, target, past forecast, RL, native ZONT, no-heat, boiler, RL cap & pause
+    for (const hex of ["#0b7a5c", "#d97706", "#2563eb", "#9333ea", "#0284c7", "#dc2626", "#f97316", "#7e22ce", "#0d9488"]) {
+      assert.ok(svgHtml.includes(hex), `expected high-contrast color ${hex} in chart SVG`);
+    }
+    // Hit targets + native <title> tooltips + both synchronized tracks
+    for (const key of ["room", "set", "past", "rl", "nat", "off", "track_rl", "track_boiler"]) {
+      assert.ok(svgHtml.includes(`data-series="${key}"`), `expected hover hit target for ${key}`);
+    }
+    assert.ok(svgHtml.includes("<title>"), "expected native <title> fallback tooltips");
+    assert.equal(el.get("legDecRl").hidden, false);
+    assert.equal(el.get("legDecBoiler").hidden, false);
+    assert.equal(el.get("legDecSent").hidden, false);
+    assert.equal(el.get("legDecPause").hidden, false);
+
+    // Default readout on latest slot (23:00) includes RL choice + native ZONT + actual boiler flow
+    assert.match(txt("readout"), /RL: heat 50\.0°.*native ZONT.*Boiler: ON 49\.0°\/50\.0°/);
+    assert.match(txt("decisionSummary"), /RL chose heat 20m · RL commands sent 10m \(hold-off 10m\) · boiler actually heated 20m/);
+
+    // Simulate hovering over the purple RL future curve at +1h (clientX = 724 -> 00:00, 40 min at 48.0°)
+    el.get("graph").getBoundingClientRect = () => ({ left: 0, top: 0, width: 880 });
+    el.get("graph").onpointermove({
+      clientX: 724,
+      clientY: 120,
+      target: { closest: sel => (sel === "[data-series]" ? { getAttribute: () => "rl" } : null) },
+    });
+    assert.equal(el.get("graphTip").hidden, false);
+    assert.match(el.get("graphTip").innerHTML, /With RL model \(\+6h\)/);
+    assert.match(el.get("graphTip").innerHTML, /RL plan: 40 min at 48\.0°/);
+    assert.match(txt("readout"), /RL plan: 40 min at 48\.0°/);
+
+    // Hovering +2h (clientX = 752 -> 01:00) shows RL plan: off
+    el.get("graph").onpointermove({
+      clientX: 752,
+      clientY: 120,
+      target: { closest: sel => (sel === "[data-series]" ? { getAttribute: () => "rl" } : null) },
+    });
+    assert.match(txt("readout"), /RL plan: off/);
+
+    // Hovering boiler track on slot origin-1200 (22:40) shows RL command & boiler ON
+    el.get("graph").onpointermove({
+      clientX: 700,
+      clientY: 255,
+      target: { closest: sel => (sel === "[data-series]" ? { getAttribute: () => "track_boiler" } : null) },
+    });
+    assert.match(el.get("graphTip").innerHTML, /Actual boiler &amp; commands/);
+
+    // Leaving chart hides #graphTip cleanly
+    el.get("graph").onpointerleave({ pointerType: "mouse" });
+    assert.equal(el.get("graphTip").hidden, true);
+
+    // Switch to RU and verify translated legend, tracks, decision summary, and tooltip
+    el.get("langRu").onclick();
+    assert.equal(txt("legDecRl"), "Выбор RL: греть");
+    assert.equal(txt("legDecBoiler"), "Котёл грел");
+    assert.match(txt("decisionSummary"), /За 24 ч: RL просила нагрев 20 мин · команд RL отправлено 10 мин \(приглуш\. 10 мин\) · котёл реально грел 20 мин/);
+    assert.match(txt("readout"), /RL: греть 50,0°.*штатный ZONT.*Котёл: ГРЕЛ 49,0°\/50,0°/);
+
+    // Without decisions endpoint, summary clears cleanly
+    setDecisions(null);
+    await vm.runInContext("plot()", ctx);
+    assert.equal(txt("decisionSummary"), "");
+    assert.equal(el.get("legDecBoiler").hidden, true);
   }
 
   console.log("All ml-climate web portal & simulator tests passed (EN + RU)");

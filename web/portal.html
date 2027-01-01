@@ -136,17 +136,31 @@ select{font:inherit;font-size:13.5px;color:var(--ink);background:#fff;padding:7p
 .segTabs{display:inline-flex;background:#edf2ef;padding:3px;border-radius:10px}
 .segTabs button{padding:5px 11px;border-radius:7px;color:#36554b;background:none;font-size:13px;font-weight:650}
 .segTabs button[aria-pressed=true]{background:var(--hero);color:#fff}
-.legend{justify-content:flex-start;font-size:12.5px;color:#344c46}
+.legend{justify-content:flex-start;font-size:12.5px;color:#344c46;gap:6px 13px}
 .legend span[hidden]{display:none}
-.legend span:before{content:"";display:inline-block;vertical-align:middle;width:16px;border-top:3px solid #096e5c;margin-right:5px}
-.legend .set:before{border-color:#cf7926}
-.legend .past:before{border-color:#455cc2;border-top-style:dashed}
-.legend .future:before{border-color:#455cc2}
-.legend .rl:before{border-color:#0e7258}
-.legend .noheat:before{border-color:#9c6a43;border-top-style:dotted}
+.legend span:before{content:"";display:inline-block;vertical-align:middle;width:16px;border-top:3px solid #0b7a5c;margin-right:5px}
+.legend .set:before{border-color:#d97706}
+.legend .past:before{border-color:#2563eb;border-top-style:dashed}
+.legend .future:before{border-color:#2563eb}
+.legend .future.nat:before{border-color:#0284c7;border-top-style:dashed}
+.legend .rl:before{border-color:#9333ea;border-top-width:3.5px}
+.legend .noheat:before{border-color:#dc2626;border-top-style:dotted}
+.legend .decRl:before{width:11px;height:10px;border:0;border-radius:3px;background:#9333ea}
+.legend .decBoiler:before{width:11px;height:10px;border:0;border-radius:3px;background:#f97316}
+.legend .decSent:before{width:11px;height:10px;border:0;border-radius:3px;background:linear-gradient(180deg,#7e22ce 0 38%,#f97316 38% 100%)}
+.legend .decPause:before{width:11px;height:6px;border:0;border-radius:2px;background:#0d9488}
+.chartStage{position:relative}
+.graphTip{position:absolute;z-index:20;pointer-events:none;max-width:290px;padding:7px 11px;border-radius:10px;background:#132b26;color:#f3faf7;font-size:12px;line-height:1.4;box-shadow:0 8px 20px rgba(10,30,26,.28);border:1px solid rgba(255,255,255,.14);display:flex;align-items:flex-start;gap:7px}
+.graphTip[hidden]{display:none}
+.gtDot{width:10px;height:10px;border-radius:50%;flex:none;margin-top:3px;box-shadow:0 0 0 1.5px rgba(255,255,255,.45)}
+.gtBody b{display:block;font-size:12.5px;font-weight:700;color:#fff}
+.gtBody span{display:block;color:#c7e0d7}
 #graph,#rlsGraph{position:relative;touch-action:pan-y;cursor:crosshair}
 #graph svg,#rlsGraph svg{display:block;width:100%;margin:8px 0 4px;overflow:visible}
-#readout,#rlsReadout{font-size:13.5px;min-height:20px;margin:4px 0 8px}
+#graph svg .hit{cursor:pointer}
+#readout,#rlsReadout{font-size:13.5px;min-height:20px;margin:4px 0 8px;line-height:1.5}
+.decSummary{margin-top:8px;padding:7px 12px;border-radius:10px;background:#f5f3ff;border:1px solid #e2d9fb;color:#4c1d95;font-size:12.5px;line-height:1.45}
+.decSummary:empty{display:none}
 
 /* Learning Tab */
 .wList{display:grid;gap:7px;margin-top:6px}
@@ -397,10 +411,14 @@ footer{font-size:12px;color:var(--muted);padding:10px 2px 4px;display:flex;justi
     </div>
    </div>
   </div>
-  <div class="legend"><span id="legRoom">Room</span><span class="set" id="legSet">Setpoint</span><span class="past" id="legPast">Past forecast</span><span class="future" id="legFuture">New forecast</span><span class="rl" id="legRl" hidden>With RL</span><span class="noheat" id="legNoHeat" hidden>No heat (off)</span></div>
-  <div id="graph" tabindex="0" aria-label="Room temperature and forecast chart"></div>
+  <div class="legend"><span id="legRoom">Room</span><span class="set" id="legSet">Setpoint</span><span class="past" id="legPast">Past forecast</span><span class="future" id="legFuture">New forecast</span><span class="rl" id="legRl" hidden>With RL</span><span class="noheat" id="legNoHeat" hidden>No heat (off)</span><span class="decRl" id="legDecRl" hidden>RL chose heat</span><span class="decBoiler" id="legDecBoiler" hidden>Boiler ON</span><span class="decSent" id="legDecSent" hidden>RL command sent</span><span class="decPause" id="legDecPause" hidden>RL hold-off</span></div>
+  <div class="chartStage">
+   <div id="graph" tabindex="0" aria-label="Room temperature and forecast chart"></div>
+   <div id="graphTip" class="graphTip" hidden></div>
+  </div>
   <div id="readout" aria-live="polite"></div>
   <div class="scores"><span id="summary"></span><strong id="mae"></strong></div>
+  <div class="decSummary" id="decisionSummary"></div>
   <small id="caveat"></small>
  </article>
 </div>
@@ -666,6 +684,25 @@ const I18N={
   optM0:"Following schedule", optM1:"Constant current setpoint", optM2:"Thermal physics model", optM3:"4-store inertia model",
   lblHorizon:"Horizon", h:["1 h","3 h","6 h"],
   legRoom:"Room", legSet:"Setpoint", legPast:"Past forecast", legFuture:"New forecast", legNative:"Native ZONT", legRl:"With RL", legNoHeat:"No heat (off)",
+  legDecRl:"RL chose heat", legDecBoiler:"Boiler ON", legDecSent:"RL command active", legDecPause:"RL hold-off",
+  trRl:"RL", trBoiler:"Boiler",
+  seriesInfo:{
+   room:{name:"Room temperature (actual)",desc:"Real bedroom sensor reading over the last 24 hours."},
+   set:{name:"Target setpoint (schedule)",desc:"Desired room temperature from your 24h schedule (dashed right = upcoming 6h)."},
+   past:{name:"Past forecast",desc:"What the selected model predicted 1h/3h/6h earlier — compare against the green room curve."},
+   future:{name:"Selected model forecast (+6h)",desc:"6-hour room trajectory predicted by the selected model."},
+   rl:{name:"With RL model (+6h)",desc:"Expected room temperature over the next 6 hours if RL controls the boiler."},
+   nat:{name:"Native ZONT schedule (+6h)",desc:"Expected room temperature if only ZONT relay schedule controls the boiler."},
+   off:{name:"No heat / boiler OFF (+6h)",desc:"Passive cooling trajectory if the boiler stays completely off for 6 hours."},
+   track_rl:{name:"RL decision track",desc:"Purple bars = RL chose HEAT (bar height = target water 36–60°); dashed bars on right = next-6h planned heating."},
+   track_boiler:{name:"Actual boiler & commands",desc:"Orange = boiler actually heating; purple cap = driven by RL command; teal = RL active hold-off; plain orange = native ZONT."}
+  },
+  rdDecRlHeat:s=>`RL: heat ${s}`, rdDecRlOff:"RL: off",
+  rdDecAppHeat:s=>`RL cmd ${s}`, rdDecAppPause:"RL hold-off", rdDecAppZont:"native ZONT",
+  rdDecBoilerOn:(f,rq)=>`Boiler: ON${f?" "+f:""}${rq?"/"+rq:""}`,
+  rdDecBoilerOff:f=>`Boiler: off${f?" ("+f+")":""}`,
+  rdPlanHeat:(m,s)=>`RL plan: ${m} min at ${s}`, rdPlanOff:"RL plan: off",
+  decSum:(rlM,appH,appP,bM)=>{const d=m=>m>=60?`${Math.floor(m/60)}h ${String(m%60).padStart(2,"0")}m`:`${m}m`;return `Last 24h: RL chose heat ${d(rlM)} · RL commands sent ${d(appH)}${appP?` (hold-off ${d(appP)})`:""} · boiler actually heated ${d(bM)}`},
   fcSub:(nat,off)=>`ZONT ${nat} · off ${off}`,
   fcHeatNote:(rlM,natM)=>`Next 6 h planned heat: RL ~${rlM} min · ZONT ~${natM} min`,
   fcSchedDrop:(v,t)=>` · target drops to ${v} at ${t}`,
@@ -738,7 +775,7 @@ const I18N={
    stepMl:"Step 1 — Physics check (ML). Predicts room temperature and radiator peak heat. Blocks heating if the room would overheat, and blocks shutoff if it would get too cold. During a history gap it checks all 4 worst-case corners.",
    stepRl:"Step 2 — Smart model (RL v2 / v3). Chooses whether to heat now (and at what water temperature) or skip heating to stay close to target without wasting burner starts; RL v3 also adapts to live 1-hour RLS heating gain and drift.",
    stepOut:"Step 3 — Final action sent to the boiler. Picks the nearest verified water preset (36–56 °C) within the weather limit (PZA), or sends nothing if the boiler is already doing the right thing.",
-   chart:"Last 24 hours of actual room temperature (green) and schedule target (orange). On the right (next 6 hours): solid green = with RL control, dashed blue = native ZONT schedule, dotted brown = passive cooling if boiler stays OFF. Hover or tap any point to compare.",
+   chart:"Distinct high-contrast curves: emerald = actual room, amber = schedule target, dashed royal blue = past forecast. Right (+6h): solid purple = with RL, dashed cyan = native ZONT, dotted red = no heat. Hover any line for its label. Two tracks below align RL heat votes (purple, height = 36–60 °C) against actual boiler heating (orange; purple top cap = RL command, teal = RL hold-off, plain orange = native ZONT).",
    learnRls:"Live 1-hour online RLS tracker. During heating hours it tracks real boiler/floor gain (×1.00 = nominal); during idle hours it tracks unmodeled drift (°C/h). Hot water (DHW) and sensor gaps are skipped automatically.",
    learnNlms:"Online NLMS weight calibration for the 4-store inertia forecast. Compares baseline vs inertia error over 1h, 3h, and 6h and gently nudges 6 bounded weights (±0.12) after each matched hour.",
    learnRetrain:"Gated offline-to-online full retraining (ml-climate retrain). Requires ≥ 75% 30-day archived weather coverage and strict holdout checks (lower error, zero frost overheating, bounded starts/day) before replacing active weights.",
@@ -867,6 +904,25 @@ const I18N={
   optM0:"По расписанию", optM1:"При текущей уставке", optM2:"Тепловая модель", optM3:"Модель инерции (4 накопителя)",
   lblHorizon:"Горизонт", h:["1 ч","3 ч","6 ч"],
   legRoom:"Комната", legSet:"Цель", legPast:"Прошлый прогноз", legFuture:"Новый прогноз", legNative:"Штатный ZONT", legRl:"С моделью RL", legNoHeat:"Без нагрева (выкл)",
+  legDecRl:"Выбор RL: греть", legDecBoiler:"Котёл грел", legDecSent:"Команда RL котлу", legDecPause:"RL приглушил",
+  trRl:"RL", trBoiler:"Котёл",
+  seriesInfo:{
+   room:{name:"Комната (факт)",desc:"Реальная температура с датчика спальни за последние 24 часа."},
+   set:{name:"Цель по расписанию",desc:"Желаемая температура по расписанию (справа пунктиром — цель на 6 ч вперёд)."},
+   past:{name:"Прошлый прогноз",desc:"Что модель предсказывала 1/3/6 ч назад — сравните с реальной зелёной линией."},
+   future:{name:"Прогноз выбранной модели (+6 ч)",desc:"Куда пойдёт комната в ближайшие 6 часов по выбранной модели."},
+   rl:{name:"С моделью RL (+6 ч)",desc:"Ожидаемая температура комнаты за 6 часов, если котлом управляет RL."},
+   nat:{name:"Штатный ZONT (+6 ч)",desc:"Ожидаемая температура комнаты, если работает только родное расписание ZONT."},
+   off:{name:"Без нагрева / котёл выкл (+6 ч)",desc:"Пассивное остывание дома за 6 часов, если котёл вообще не включается."},
+   track_rl:{name:"Полоса решений RL",desc:"Фиолетовые столбики = модель RL выбрала ГРЕТЬ (высота = вода 36–60°); справа пунктиром — план RL на 6 ч."},
+   track_boiler:{name:"Реальная работа котла",desc:"Оранжевый = котёл реально грел; фиолетовая шапка сверху = по команде RL; бирюзовый = RL приглушил; чисто оранжевый = штатный ZONT."}
+  },
+  rdDecRlHeat:s=>`RL: греть ${s}`, rdDecRlOff:"RL: не греть",
+  rdDecAppHeat:s=>`Команда RL ${s}`, rdDecAppPause:"RL приглушил", rdDecAppZont:"штатный ZONT",
+  rdDecBoilerOn:(f,rq)=>`Котёл: ГРЕЛ${f?" "+f:""}${rq?"/"+rq:""}`,
+  rdDecBoilerOff:f=>`Котёл: выкл${f?" ("+f+")":""}`,
+  rdPlanHeat:(m,s)=>`План RL: ${m} мин при ${s}`, rdPlanOff:"План RL: без нагрева",
+  decSum:(rlM,appH,appP,bM)=>{const d=m=>m>=60?`${Math.floor(m/60)} ч ${String(m%60).padStart(2,"0")} мин`:`${m} мин`;return `За 24 ч: RL просила нагрев ${d(rlM)} · команд RL отправлено ${d(appH)}${appP?` (приглуш. ${d(appP)})`:""} · котёл реально грел ${d(bM)}`},
   fcSub:(nat,off)=>`ZONT ${nat} · выкл ${off}`,
   fcHeatNote:(rlM,natM)=>`За 6 ч: с RL ~${rlM} мин нагрева · ZONT ~${natM} мин`,
   fcSchedDrop:(v,t)=>` · в ${t} цель снижается до ${v}`,
@@ -939,7 +995,7 @@ const I18N={
    stepMl:"Шаг 1 — проверка по физике дома (тепловая защита). Следит, чтобы дом не перегрелся и не остыл. Если недавно был пропуск связи с датчиком, проверяет сразу 4 крайних варианта («если за время пропуска остыло сильнее / теплее»). «0 из 4 за нагрев» = все 4 варианта говорят «сейчас греть не надо».",
    stepRl:"Шаг 2 — совет умной модели (RL v2 / v3). Решает, нужно ли сейчас включить нагрев (и до какой температуры воды: 36–56 °C) или лучше не греть, чтобы точно держаться у цели без лишних пусков котла. RL v3 дополнительно подстраивается по живому часовому RLS. «0 из 2 за нагрев» = при любом варианте пропуска греть не нужно.",
    stepOut:"Шаг 3 — итоговое действие с котлом. Если котёл уже выключен, а модель говорит «Не греть», сервер ничего лишнего в ZONT не отправляет. Если котёл греет лишнее — приглушает его на 10 мин. Если нужно подогреть — включает нужную ступень воды на 10 мин (не выше предела ПЗА).",
-   chart:"Последние 24 часа: зелёная линия — реальная температура комнаты, оранжевая — цель по расписанию. Справа на 6 часов вперёд: сплошная зелёная — прогноз С моделью RL, синий пунктир — штатный ZONT, коричневые точки — как остынет дом, если вообще не греть (котёл выкл). Наведите или нажмите для точных цифр.",
+   chart:"Контрастные линии: изумрудная — факт комнаты, янтарная — цель, синий пунктир — прошлый прогноз. Справа (+6 ч): фиолетовая — с RL, голубой пунктир — штатный ZONT, красные точки — без нагрева. Наведите на любую линию, чтобы увидеть подпись. Две полосы снизу сопоставляют решения RL (фиолетовый, высота = 36–60 °C) и реальную работу котла (оранжевый; фиолетовая шапка = команда RL, бирюзовый = RL приглушил, чисто оранжевый = ZONT).",
    learnRls:"Живой часовой RLS-адаптер. В часы нагрева уточняет реальную отдачу тёплого пола (×1,00 = норма), в часы простоя — сдвиг теплопотерь (°C/ч). Горячая вода (ГВС) и пропуски отбрасываются автоматически.",
    learnNlms:"Онлайн-калибровка 4-накопительной модели инерции. Каждый час сравнивает прошлый прогноз с фактом (на 1 ч / 3 ч / 6 ч) и плавно подкручивает 6 весов в жёстких рамках ±0,12.",
    learnRetrain:"Полное переобучение весов на архиве дома (ml-climate retrain). Автоматическая замена модели разрешена только при ≥ 75 % архива погоды за 30 дней и строгом прохождении проверки (меньше ошибка, нет перегрева в мороз, умеренные пуски).",
@@ -1304,6 +1360,7 @@ function applyStaticI18n(){
   lblFc1:s.lblFc1,lblFc3:s.lblFc3,lblFc6:s.lblFc6,
   chartTitle:s.chartTitle,csvLink:s.csvLink,optM0:s.optM0,optM1:s.optM1,optM2:s.optM2,optM3:s.optM3,
   lblHorizon:s.lblHorizon,legRoom:s.legRoom,legSet:s.legSet,legPast:s.legPast,legFuture:s.legFuture,legRl:s.legRl,legNoHeat:s.legNoHeat,
+  legDecRl:s.legDecRl,legDecBoiler:s.legDecBoiler,legDecSent:s.legDecSent,legDecPause:s.legDecPause,
   permTitle:s.permTitle,lblAllowBoth:s.lblAllowBoth,lblAllowHeat:s.lblAllowHeat,lblAllowPause:s.lblAllowPause,
   lblBand:s.lblBand,optBand0:s.optBand0,saveSettings:s.save,schedTitle:s.schedTitle,schedSimLink:s.schedSimLink,
   hystSummary:s.hystSummary,lblAirHyst:s.lblAirHyst,lblBoilerHyst:s.lblBoilerHyst,
@@ -1942,9 +1999,23 @@ $("switch").onclick=async()=>{
 };
 
 const horizons=[1,3,6],hour=3600,step=600;
-let horizon=1,modelId=0,latest=null,points=[],archive=null,loading=false,selected=null;
+let horizon=1,modelId=0,latest=null,points=[],archive=null,decisions=null,decisionSummary=null,loading=false,selected=null;
 let learningData=null,learningFailed=false,rlsSelected=null,learningSeq=0;
 const diff=v=>(v>0?"+":"")+fmt2(v);
+const PAL={
+ room:"#0b7a5c",
+ set:"#d97706",
+ past:"#2563eb",
+ future:"#2563eb",
+ rl:"#9333ea",
+ nat:"#0284c7",
+ off:"#dc2626",
+ track_rl:"#9333ea",
+ track_boiler:"#f97316",
+ sent:"#7e22ce",
+ pause:"#0d9488"
+};
+const CURVE_KEYS=["room","set","past","future","rl","nat","off"];
 
 function validScenarios(x){
  const sc=x?.forecast_scenarios;
@@ -1971,9 +2042,35 @@ function renderGraph(){
  const now=latest&&!latest.stale&&Date.parse(latest.origin)/1000===end?latest:null;
  const hasSc=validScenarios(now)&&modelId===0;
  const sc=hasSc?now.forecast_scenarios:null;
- if($("legFuture"))$("legFuture").textContent=hasSc?T.legNative:T.legFuture;
+ const hasFuturePlan=!!(hasSc&&Array.isArray(sc.rl_plan_min)&&sc.rl_plan_min.length===6);
+ const hasPastDec=!!(decisions&&rows.some(r=>{
+  const d=decisions.get(r.t);
+  return d&&(d.rl_heat!==null&&d.rl_heat!==undefined||d.boiler_on!==null&&d.boiler_on!==undefined||d.applied&&d.applied!=="none");
+ }));
+ const hasPastPause=!!(hasPastDec&&rows.some(r=>decisions.get(r.t)?.applied==="pause"));
+ const showTracks=hasPastDec||hasFuturePlan;
+
+ if($("legFuture")){
+  $("legFuture").textContent=hasSc?T.legNative:T.legFuture;
+  $("legFuture").className=hasSc?"future nat":"future";
+ }
  if($("legRl"))$("legRl").hidden=!hasSc;
  if($("legNoHeat"))$("legNoHeat").hidden=!hasSc;
+ if($("legDecRl"))$("legDecRl").hidden=!showTracks;
+ if($("legDecBoiler"))$("legDecBoiler").hidden=!hasPastDec;
+ if($("legDecSent"))$("legDecSent").hidden=!hasPastDec;
+ if($("legDecPause"))$("legDecPause").hidden=!hasPastPause;
+
+ const legTips={
+  legRoom:"room",legSet:"set",legPast:"past",legFuture:hasSc?"nat":"future",
+  legRl:"rl",legNoHeat:"off",legDecRl:"track_rl",legDecBoiler:"track_boiler",
+  legDecSent:"track_boiler",legDecPause:"track_boiler"
+ };
+ for(const [id,k] of Object.entries(legTips)){
+  const el=$(id), info=T.seriesInfo?.[k];
+  if(el&&info)el.title=`${info.name} — ${info.desc}`;
+ }
+
  const schedArr=Array.isArray(now?.schedule)&&now.schedule.length===24?now.schedule:null;
  const goalAtTs=ts=>{
   if(!schedArr)return null;
@@ -1989,6 +2086,8 @@ function renderGraph(){
    rl:sc.rl[i],
    nat:sc.native[i],
    off:sc.no_heat[i],
+   planMin:hasFuturePlan&&Number.isFinite(sc.rl_plan_min[i])?sc.rl_plan_min[i]:null,
+   planSup:hasFuturePlan&&Array.isArray(sc.rl_plan_supply)&&Number.isFinite(sc.rl_plan_supply[i])?sc.rl_plan_supply[i]:null,
    set:goalAtTs(end+h*hour)
   }));
   if(!now?.transition_v1&&now?.recovery?.forecast){
@@ -2023,26 +2122,37 @@ function renderGraph(){
   .concat(future.flatMap(r=>[r.p,r.lo,r.hi,r.rl,r.nat,r.off,r.set]))
   .concat(futureSched.map(r=>r.set))
   .filter(Number.isFinite);
- if(!vals.length){$("graph").innerHTML=T.chartNoData;return}
+ if(!vals.length){
+  $("graph").innerHTML=T.chartNoData;
+  if($("graphTip"))$("graphTip").hidden=true;
+  if($("decisionSummary"))$("decisionSummary").textContent="";
+  return;
+ }
  const lo=Math.floor((Math.min(...vals)-.15)*2)/2,hi=Math.ceil((Math.max(...vals)+.15)*2)/2;
  const graph=$("graph"),width=Math.max(290,graph.clientWidth||880),mobile=width<540;
- const left=43,right=width-20,top=29,bottom=222,span=right-left;
+ const left=mobile?42:46,right=width-20,top=29,bottom=220,span=right-left;
+ const track1Y=230,track1H=14,track2Y=249,track2H=14;
+ const cursorBottom=showTracks?track2Y+track2H+2:bottom;
+ const axisY=showTracks?281:242;
+ const viewH=showTracks?293:255;
  const X=t=>left+span*(t-begin)/(30*hour),Y=v=>top+(bottom-top)*(hi-v)/(hi-lo);
- const blue="#455cc2",green="#096e5c",rlGreen="#0e7258",brown="#9c6a43";
- const label=(x,y,s,anchor="middle",color="#52695f")=>`<text x="${x}" y="${y}" text-anchor="${anchor}" fill="${color}">${s}</text>`;
- const dot=(t,v,col,rad=4)=>`<circle cx="${X(t)}" cy="${Y(v)}" r="${rad}" fill="${col}" stroke="white" stroke-width="1.5"/>`;
- let svg=`<rect x="${X(end)}" y="${top}" width="${right-X(end)}" height="${bottom-top}" fill="#eff3ff"/>`;
+ const label=(x,y,s,anchor="middle",color="#52695f")=>`<text x="${x}" y="${y}" text-anchor="${anchor}" fill="${color}">${esc(s)}</text>`;
+ const dot=(t,v,col,rad=4,sKey="")=>`<circle cx="${X(t)}" cy="${Y(v)}" r="${rad}" fill="${col}" stroke="white" stroke-width="1.5"${sKey?` class="hit" data-series="${sKey}"`:""}/>`;
+ const titleOf=k=>{const info=T.seriesInfo?.[k];return info?`<title>${esc(info.name)} — ${esc(info.desc)}</title>`:""};
+
+ let svg=`<rect x="${X(end)}" y="${top}" width="${right-X(end)}" height="${bottom-top}" fill="#f3f4ff"/>`;
  const tick=hi-lo>6?2:hi-lo>3?1:.5;
  for(let j=Math.ceil(lo/tick)*tick;j<=hi;j+=tick){
   svg+=`<path stroke="#e1e9e6" d="M${left} ${Y(j)}H${right}"/>`+label(left-8,Y(j)+4,(lang==="ru"?String(j).replace(".",","):String(j))+"°","end");
  }
  for(let i=-24;i<=6;i+=mobile?6:3){
   const t=end+i*hour;
-  svg+=label(X(t),244,clock(t),"middle",i>0?blue:"#52695f");
+  svg+=label(X(t),axisY,clock(t),"middle",i>0?PAL.rl:"#52695f");
  }
- svg+=`<path stroke="#8795b1" stroke-dasharray="3 4" d="M${X(end)} ${top-7}V${bottom}"/>`;
+ svg+=`<path stroke="#8795b1" stroke-dasharray="3 4" d="M${X(end)} ${top-7}V${cursorBottom}"/>`;
  svg+=label(X(end),14,T.lastMeas,mobile?"end":"middle","#344c46");
- function line(data,key,color,dashed=false){
+
+ function line(data,key,sKey,color,strokeW,dash=""){
   let path="",prev;
   for(const r of data){
    if(!Number.isFinite(r[key])){prev=null;continue}
@@ -2051,17 +2161,22 @@ function renderGraph(){
    else path+=key==="set"?"H"+x+"V"+y:"L"+x+" "+y;
    prev=r.t;
   }
-  return `<path d="${path}" fill="none" stroke="${color}" stroke-width="${key==="set"?1.9:2.6}" stroke-linecap="round" stroke-linejoin="round" ${dashed?'stroke-dasharray="5 5"':''}/>`;
+  if(!path)return "";
+  return `<path data-line="${sKey}" d="${path}" fill="none" stroke="${color}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"${dash?` stroke-dasharray="${dash}"`:""}/>`
+   +`<path class="hit" data-series="${sKey}" d="${path}" fill="none" stroke="transparent" stroke-width="14">${titleOf(sKey)}</path>`;
  }
- svg+=line(rows,"set","#cf7926")+line(rows,"room",green)+line(rows,"p",blue,true);
+ svg+=line(rows,"set","set",PAL.set,2.1)+line(rows,"p","past",PAL.past,2.1,"5 4")+line(rows,"room","room",PAL.room,2.9);
+
  if(futureSched.length>1){
   let fPath="";
   for(let i=0;i<futureSched.length;i++){
    const x=X(futureSched[i].t),y=Y(futureSched[i].set);
    fPath+=i===0?`M${x} ${y}`:`H${x}V${y}`;
   }
-  svg+=`<path d="${fPath}" fill="none" stroke="#cf7926" stroke-width="1.6" stroke-dasharray="4 4" opacity="0.72"/>`;
+  svg+=`<path data-line="set" d="${fPath}" fill="none" stroke="${PAL.set}" stroke-width="1.8" stroke-dasharray="4 4" opacity="0.78"/>`
+   +`<path class="hit" data-series="set" d="${fPath}" fill="none" stroke="transparent" stroke-width="14">${titleOf("set")}</path>`;
  }
+
  const last=rows.at(-1);
  if(future.length){
   if(usingRecovery&&Number.isFinite(last.room)){
@@ -2069,58 +2184,221 @@ function renderGraph(){
    if(recPts.length){
     const upper=[{t:end,v:last.room},...recPts.map(r=>({t:r.t,v:r.hi}))];
     const lower=[...recPts.map(r=>({t:r.t,v:r.lo})).reverse(),{t:end,v:last.room}];
-    svg+=`<polygon points="${upper.concat(lower).map(r=>X(r.t)+","+Y(r.v)).join(" ")}" fill="#455cc224"/>`;
+    svg+=`<polygon points="${upper.concat(lower).map(r=>X(r.t)+","+Y(r.v)).join(" ")}" fill="#2563eb22"/>`;
    }
   }
+  const poly=(pts,sKey,col,sw,dash="")=>{
+   const pStr=pts.map(p=>p[0]+","+p[1]).join(" ");
+   return `<polyline data-line="${sKey}" points="${pStr}" stroke="${col}" stroke-width="${sw}"${dash?` stroke-dasharray="${dash}"`:""} fill="none" stroke-linecap="round" stroke-linejoin="round"/>`
+    +`<polyline class="hit" data-series="${sKey}" points="${pStr}" stroke="transparent" stroke-width="14" fill="none">${titleOf(sKey)}</polyline>`;
+  };
   if(hasSc){
    const startPt=Number.isFinite(last.room)?{t:end,rl:last.room,nat:last.room,off:last.room}:null;
-   const trOff=startPt?[startPt,...future]:future;
-   svg+=`<polyline points="${trOff.map(r=>X(r.t)+","+Y(r.off)).join(" ")}" stroke="${brown}" stroke-width="2" stroke-dasharray="3 4" fill="none"/>`;
-   svg+=`<polyline points="${trOff.map(r=>X(r.t)+","+Y(r.nat)).join(" ")}" stroke="${blue}" stroke-width="2.1" stroke-dasharray="6 4" fill="none"/>`;
-   svg+=`<polyline points="${trOff.map(r=>X(r.t)+","+Y(r.rl)).join(" ")}" stroke="${rlGreen}" stroke-width="2.7" fill="none"/>`;
+   const trPts=startPt?[startPt,...future]:future;
+   svg+=poly(trPts.map(r=>[X(r.t),Y(r.off)]),"off",PAL.off,2.3,"2.5 4");
+   svg+=poly(trPts.map(r=>[X(r.t),Y(r.nat)]),"nat",PAL.nat,2.2,"7 4");
+   svg+=poly(trPts.map(r=>[X(r.t),Y(r.rl)]),"rl",PAL.rl,3.0);
    for(const r of future){
     if(r.t===end+hour||r.t===end+3*hour||r.t===end+6*hour){
-     svg+=dot(r.t,r.off,brown,3)+dot(r.t,r.nat,blue,3.2)+dot(r.t,r.rl,rlGreen,4);
+     svg+=dot(r.t,r.off,PAL.off,3.2,"off")+dot(r.t,r.nat,PAL.nat,3.4,"nat")+dot(r.t,r.rl,PAL.rl,4.2,"rl");
     }
    }
   }else{
    const trace=Number.isFinite(last.room)?[{t:end,p:last.room},...future]:future;
-   svg+=`<polyline points="${trace.map(r=>X(r.t)+","+Y(r.p)).join(" ")}" stroke="${blue}" stroke-width="2.5" fill="none"/>`;
-   for(const r of future)svg+=dot(r.t,r.p,blue);
+   svg+=poly(trace.map(r=>[X(r.t),Y(r.p)]),"future",PAL.future,2.7);
+   for(const r of future)svg+=dot(r.t,r.p,PAL.future,4,"future");
   }
  }
- if(Number.isFinite(last.room))svg+=dot(end,last.room,green);
- graph.innerHTML=`<svg viewBox="0 0 ${width} 257" font-size="${mobile?11:12}" role="img" aria-label="${T.chartTitle}">${svg}<g id="cursor"></g></svg>`;
+ if(Number.isFinite(last.room))svg+=dot(end,last.room,PAL.room,4.2,"room");
+
+ // Synchronized 24h+6h Model Decisions (RL) vs Actual Boiler Execution tracks
+ if(showTracks){
+  const slotW=Math.max(2,span*step/(30*hour));
+  const hrW=span/30;
+  let rlBars="", boilBars="";
+  for(const r of rows){
+   const d=decisions?.get(r.t);
+   if(!d)continue;
+   const xRaw=X(r.t)-slotW*0.46;
+   const bx=Math.max(left,xRaw);
+   const bw=Math.max(1.8,Math.min(X(end),xRaw+slotW*0.92)-bx);
+   if(d.rl_heat===true){
+    const sup=Number.isFinite(d.rl_supply)?d.rl_supply:44;
+    const frac=Math.max(0.38,Math.min(1,(sup-30)/30));
+    const bh=track1H*frac, by=track1Y+track1H-bh;
+    rlBars+=`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="1" fill="${PAL.rl}" opacity="0.88"/>`;
+   }
+   if(d.boiler_on===true){
+    const fl=Number.isFinite(d.boiler_flow)?d.boiler_flow:44;
+    const frac=Math.max(0.45,Math.min(1,(fl-26)/34));
+    const bh=track2H*frac, by=track2Y+track2H-bh;
+    boilBars+=`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="1" fill="${PAL.track_boiler}" opacity="0.92"/>`;
+    if(d.applied==="heat"){
+     boilBars+=`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="3.5" rx="0.8" fill="${PAL.sent}"/>`;
+    }
+   }else if(d.applied==="heat"){
+    boilBars+=`<rect x="${bx.toFixed(1)}" y="${(track2Y+2).toFixed(1)}" width="${bw.toFixed(1)}" height="${(track2H-3).toFixed(1)}" rx="1" fill="#9333ea28" stroke="${PAL.sent}" stroke-width="1"/>`;
+   }else if(d.applied==="pause"){
+    boilBars+=`<rect x="${bx.toFixed(1)}" y="${(track2Y+4.5).toFixed(1)}" width="${bw.toFixed(1)}" height="5.5" rx="1" fill="${PAL.pause}" opacity="0.9"/>`;
+   }
+  }
+  if(hasFuturePlan){
+   for(let i=0;i<6;i++){
+    const mins=Number.isFinite(sc.rl_plan_min[i])?sc.rl_plan_min[i]:0;
+    if(mins>0){
+     const sup=Array.isArray(sc.rl_plan_supply)&&Number.isFinite(sc.rl_plan_supply[i])&&sc.rl_plan_supply[i]>0?sc.rl_plan_supply[i]:44;
+     const frac=Math.max(0.4,Math.min(1,(sup-30)/30));
+     const bh=track1H*frac, by=track1Y+track1H-bh;
+     const x0=X(end+i*hour)+1;
+     const fw=Math.max(4,(hrW-2)*Math.min(1,mins/60));
+     rlBars+=`<rect x="${x0.toFixed(1)}" y="${by.toFixed(1)}" width="${fw.toFixed(1)}" height="${bh.toFixed(1)}" rx="1.5" fill="#9333ea3d" stroke="${PAL.rl}" stroke-width="1.2" stroke-dasharray="2.5 1.5"/>`;
+    }
+   }
+  }
+  svg+=`<g class="hit" data-series="track_rl">${titleOf("track_rl")}`
+   +`<rect x="${left}" y="${track1Y}" width="${span}" height="${track1H}" rx="3" fill="#f5f3ff"/>`
+   +`<rect x="${X(end)}" y="${track1Y}" width="${right-X(end)}" height="${track1H}" rx="3" fill="#ede9fe" opacity="0.55"/>`
+   +rlBars
+   +label(left-6,track1Y+11,T.trRl,"end",PAL.rl)
+   +`<rect x="${left}" y="${track1Y-1}" width="${span}" height="${track1H+2}" fill="transparent"/>`
+   +`</g>`;
+  svg+=`<g class="hit" data-series="track_boiler">${titleOf("track_boiler")}`
+   +`<rect x="${left}" y="${track2Y}" width="${X(end)-left}" height="${track2H}" rx="3" fill="#fff7ed"/>`
+   +`<rect x="${X(end)}" y="${track2Y}" width="${right-X(end)}" height="${track2H}" rx="3" fill="#f3f5f4"/>`
+   +boilBars
+   +label(left-6,track2Y+11,T.trBoiler,"end","#c2410c")
+   +`<rect x="${left}" y="${track2Y-1}" width="${span}" height="${track2H+2}" fill="transparent"/>`
+   +`</g>`;
+ }
+
+ graph.innerHTML=`<svg viewBox="0 0 ${width} ${viewH}" font-size="${mobile?11:12}" role="img" aria-label="${esc(T.chartTitle)}">${svg}<g id="cursor"></g></svg>`;
  const rooms=rows.map(r=>r.room).filter(Number.isFinite);
  $("summary").textContent=rooms.length?T.sumRange(fmt(Math.min(...rooms)),fmt(Math.max(...rooms))):T.chartNoData;
  $("mae").textContent=valid.length?T.maeText(fmt2(valid.reduce((s,r)=>s+Math.abs(r.err),0)/valid.length),valid.length)
   :archive?T.maeNone:T.maeUnavail;
+
+ if($("decisionSummary")){
+  if(hasPastDec){
+   let rlM=0,appH=0,appP=0,bM=0;
+   for(const r of rows){
+    const d=decisions.get(r.t);
+    if(!d)continue;
+    if(d.rl_heat===true)rlM+=10;
+    if(d.applied==="heat")appH+=10;
+    else if(d.applied==="pause")appP+=10;
+    if(d.boiler_on===true)bM+=10;
+   }
+   $("decisionSummary").textContent=T.decSum(rlM,appH,appP,bM);
+  }else if(decisionSummary&&Number.isFinite(decisionSummary.boiler_on_min)&&decisionSummary.slots_with_rl>0){
+   $("decisionSummary").textContent=T.decSum(
+    decisionSummary.rl_heat_min||0,decisionSummary.applied_heat_min||0,
+    decisionSummary.applied_pause_min||0,decisionSummary.boiler_on_min||0
+   );
+  }else{
+   $("decisionSummary").textContent="";
+  }
+ }
+
  const keyFuture=hasSc?future.filter((_,i)=>i===0||i===2||i===5):future;
  $("caveat").textContent=(usingRecovery?T.cavRec:(modelId===0?T.cavSched:T.cavHold))
   +tzName(tzOffsetHours)+". "
   +(keyFuture.length?T.cavRight+keyFuture.map(r=>clock(r.t)+" — "+(hasSc?`${T.rdRl}${fmt(r.rl)} / ${T.rdNat}${fmt(r.nat)} / ${T.rdOff}${fmt(r.off)}`:(Number.isFinite(r.lo)?fmt2(r.lo)+"…"+fmt2(r.hi):fmt(r.p)))).join("; ")+".":T.cavNoFresh);
+
  const all=rows.concat(future);
+ function setLineHighlight(key){
+  if(typeof graph.querySelectorAll!=="function")return;
+  const isCurve=CURVE_KEYS.includes(key);
+  for(const el of graph.querySelectorAll("[data-line]")){
+   const k=el.getAttribute("data-line");
+   el.style.opacity=isCurve?(k===key?"1":"0.3"):"";
+  }
+ }
+ function showGraphTip(key,e,r,rawT){
+  const tip=$("graphTip");
+  if(!tip)return;
+  const info=key?T.seriesInfo?.[key]:null;
+  if(!info){tip.hidden=true;setLineHighlight(null);return}
+  const col=PAL[key]||PAL.room;
+  let extra="", headTime=r?clock(r.t):"";
+  if(key==="track_rl"&&Number.isFinite(rawT)&&rawT>end&&hasFuturePlan){
+   const hi=Math.min(5,Math.max(0,Math.floor((rawT-end)/hour)));
+   const mins=Number.isFinite(sc.rl_plan_min[hi])?sc.rl_plan_min[hi]:0;
+   const sup=Array.isArray(sc.rl_plan_supply)&&Number.isFinite(sc.rl_plan_supply[hi])&&sc.rl_plan_supply[hi]>0?sc.rl_plan_supply[hi]:null;
+   headTime=`${clock(end+hi*hour)}–${clock(end+(hi+1)*hour)}`;
+   extra=mins>0?T.rdPlanHeat(mins,sup!==null?fmt(sup):"—"):T.rdPlanOff;
+  }else if(r){
+   const historic=r.t<=end, d=historic?decisions?.get(r.t):null;
+   if(key==="room"&&Number.isFinite(r.room))extra=fmt2(r.room);
+   else if(key==="set"&&Number.isFinite(r.set))extra=fmt(r.set);
+   else if((key==="past"||key==="future")&&Number.isFinite(r.p))extra=fmt2(r.p);
+   else if(key==="rl"&&Number.isFinite(r.rl))extra=fmt2(r.rl)+(Number.isFinite(r.planMin)&&r.planMin>0?" · "+T.rdPlanHeat(r.planMin,Number.isFinite(r.planSup)&&r.planSup>0?fmt(r.planSup):"—"):"");
+   else if(key==="nat"&&Number.isFinite(r.nat))extra=fmt2(r.nat);
+   else if(key==="off"&&Number.isFinite(r.off))extra=fmt2(r.off);
+   else if(key==="track_rl"){
+    if(historic&&d)extra=d.rl_heat===true?T.rdDecRlHeat(Number.isFinite(d.rl_supply)?fmt(d.rl_supply):"—"):(d.rl_heat===false?T.rdDecRlOff:"");
+    else if(!historic&&Number.isFinite(r.planMin))extra=r.planMin>0?T.rdPlanHeat(r.planMin,Number.isFinite(r.planSup)&&r.planSup>0?fmt(r.planSup):"—"):T.rdPlanOff;
+   }else if(key==="track_boiler"&&historic&&d){
+    const parts=[];
+    if(d.boiler_on===true)parts.push(T.rdDecBoilerOn(Number.isFinite(d.boiler_flow)?fmt(d.boiler_flow):"",Number.isFinite(d.boiler_req)?fmt(d.boiler_req):""));
+    else if(d.boiler_on===false)parts.push(T.rdDecBoilerOff(Number.isFinite(d.boiler_flow)?fmt(d.boiler_flow):""));
+    if(d.applied==="heat")parts.push(T.rdDecAppHeat(Number.isFinite(d.applied_c)?fmt(d.applied_c):"—"));
+    else if(d.applied==="pause")parts.push(T.rdDecAppPause);
+    else if(d.boiler_on===true)parts.push(T.rdDecAppZont);
+    extra=parts.join(" · ");
+   }
+  }
+  const head=headTime?`${info.name} · ${headTime}`:info.name;
+  const sub=extra?`${extra} — ${info.desc}`:info.desc;
+  tip.innerHTML=`<span class="gtDot" style="background:${col}"></span><div class="gtBody"><b>${esc(head)}</b><span>${esc(sub)}</span></div>`;
+  tip.hidden=false;
+  setLineHighlight(key);
+  if(e&&typeof graph.getBoundingClientRect==="function"){
+   const rect=graph.getBoundingClientRect();
+   const relX=(e.clientX||0)-rect.left, relY=(e.clientY||0)-rect.top;
+   const boxW=rect.width||width, tw=tip.offsetWidth||240, th=tip.offsetHeight||58;
+   const lx=relX+14+tw>boxW?relX-tw-14:relX+14;
+   const ly=relY-th-12<4?relY+16:relY-th-12;
+   tip.style.left=Math.round(Math.max(6,Math.min(boxW-tw-6,lx)))+"px";
+   tip.style.top=Math.round(Math.max(4,ly))+"px";
+  }
+ }
  function show(r){
   const historic=r.t<=end;
   let text=clock(r.t);
-  let marks=`<path stroke="#9baeba" d="M${X(r.t)} ${top}V${bottom}"/>`;
+  let marks=`<path stroke="#9baeba" d="M${X(r.t)} ${top}V${cursorBottom}"/>`;
   if(historic){
    text+=" · "+T.rdFact+fmt2(r.room);
-   if(Number.isFinite(r.room))marks+=dot(r.t,r.room,green);
+   if(Number.isFinite(r.room))marks+=dot(r.t,r.room,PAL.room);
    if(Number.isFinite(r.p)){
-    marks+=dot(r.t,r.p,blue);
+    marks+=dot(r.t,r.p,PAL.past);
     text+=" · "+T.rdFrom(clock(r.issued))+fmt2(r.p);
     if(r.err!==null)text+=" · "+T.rdErr+diff(r.err);
    }else text+=" · "+T.rdNoFc(horizon);
    text+=" · "+T.rdSet+fmt(r.set);
+   const d=decisions?.get(r.t);
+   if(d){
+    if(d.rl_heat===true)text+=" · "+T.rdDecRlHeat(Number.isFinite(d.rl_supply)?fmt(d.rl_supply):"—");
+    else if(d.rl_heat===false)text+=" · "+T.rdDecRlOff;
+    if(d.applied==="heat")text+=" · "+T.rdDecAppHeat(Number.isFinite(d.applied_c)?fmt(d.applied_c):"—");
+    else if(d.applied==="pause")text+=" · "+T.rdDecAppPause;
+    else if(d.boiler_on===true)text+=" · "+T.rdDecAppZont;
+    if(d.boiler_on===true){
+     text+=" · "+T.rdDecBoilerOn(Number.isFinite(d.boiler_flow)?fmt(d.boiler_flow):"",Number.isFinite(d.boiler_req)?fmt(d.boiler_req):"");
+    }else if(d.boiler_on===false){
+     text+=" · "+T.rdDecBoilerOff(Number.isFinite(d.boiler_flow)?fmt(d.boiler_flow):"");
+    }
+   }
   }else if(hasSc&&Number.isFinite(r.rl)){
-   marks+=dot(r.t,r.off,brown,3.5)+dot(r.t,r.nat,blue,3.8)+dot(r.t,r.rl,rlGreen,4.5);
+   marks+=dot(r.t,r.off,PAL.off,3.5)+dot(r.t,r.nat,PAL.nat,3.8)+dot(r.t,r.rl,PAL.rl,4.6);
    text+=" · "+T.rdRl+fmt2(r.rl)+" · "+T.rdNat+fmt2(r.nat)+" · "+T.rdOff+fmt2(r.off);
    if(Number.isFinite(r.lo)&&Number.isFinite(r.hi))text+=" · "+T.rdBand+fmt2(r.lo)+"…"+fmt2(r.hi);
    if(Number.isFinite(r.set))text+=" · "+T.rdSet+fmt(r.set);
+   if(Number.isFinite(r.planMin)){
+    text+=" · "+(r.planMin>0?T.rdPlanHeat(r.planMin,Number.isFinite(r.planSup)&&r.planSup>0?fmt(r.planSup):"—"):T.rdPlanOff);
+   }
   }else{
    if(Number.isFinite(r.p)){
-    marks+=dot(r.t,r.p,blue);
+    marks+=dot(r.t,r.p,PAL.future);
     text+=Number.isFinite(r.lo)?" · "+T.rdBand+fmt2(r.lo)+"…"+fmt2(r.hi):" · "+T.rdFrom(clock(end))+fmt2(r.p);
    }else text+=" · "+T.rdNoFc(horizon);
   }
@@ -2132,10 +2410,16 @@ function renderGraph(){
  if(selected!==null&&selected<begin)selected=null;
  show(selected===null?initial:pick(selected));
  graph.onpointermove=graph.onpointerdown=e=>{
-  const t=begin+(e.clientX-graph.getBoundingClientRect().left-left)/span*30*hour;
+  const rect=typeof graph.getBoundingClientRect==="function"?graph.getBoundingClientRect():{left:0,top:0,width};
+  const t=begin+((e.clientX||0)-rect.left-left)/span*30*hour;
   const r=pick(t);selected=r.t;show(r);
+  const hit=e.target&&typeof e.target.closest==="function"?e.target.closest("[data-series]"):null;
+  showGraphTip(hit?hit.getAttribute("data-series"):null,e,r,t);
  };
- graph.onpointerleave=e=>{if(e.pointerType==="mouse"){selected=null;show(initial)}};
+ graph.onpointerleave=e=>{
+  showGraphTip(null,null,null,NaN);
+  if(!e||e.pointerType==="mouse"){selected=null;show(initial)}
+ };
  graph.onkeydown=e=>{
   if(!["ArrowLeft","ArrowRight"].includes(e.key))return;
   e.preventDefault();
@@ -2383,8 +2667,11 @@ async function plot(){
  loading=true;
  try{
   const options={cache:"no-store",signal:AbortSignal.timeout(9000)};
-  const [r,history]=await Promise.all([fetch("10min.csv",options),fetch("api/accuracy?series=1",options)
-   .then(resp=>resp.ok?resp.json():null).catch(()=>null)]);
+  const [r,history,dec]=await Promise.all([
+   fetch("10min.csv",options),
+   fetch("api/accuracy?series=1",options).then(resp=>resp.ok?resp.json():null).catch(()=>null),
+   fetch("api/decisions",options).then(resp=>resp.ok?resp.json():null).catch(()=>null)
+  ]);
   if(!r.ok)throw Error();
   const number=s=>s?.trim()&&Number.isFinite(+s)?+s:null;
   const data=(await r.text()).trim().split(/\r?\n/).slice(1).map(line=>{
@@ -2394,10 +2681,13 @@ async function plot(){
   if(!data.length)throw Error();
   points=data.filter(r=>r.t>=data.at(-1).t-24*hour);
   archive=Array.isArray(history?.series)?new Map(history.series.map(r=>[r.t,r])):null;
+  decisions=Array.isArray(dec?.slots)?new Map(dec.slots.map(s=>[s.t,s])):null;
+  decisionSummary=dec?.summary||null;
   renderGraph();
  }catch{
-  points=[];archive=null;
-  for(const id of ["graph","readout","mae","caveat"])$(id).textContent="";
+  points=[];archive=null;decisions=null;decisionSummary=null;
+  for(const id of ["graph","readout","mae","caveat","decisionSummary"]){const el=$(id);if(el)el.textContent=""}
+  if($("graphTip"))$("graphTip").hidden=true;
   $("summary").textContent=tr().archUnavail;
  }finally{loading=false}
 }

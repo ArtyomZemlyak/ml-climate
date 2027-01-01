@@ -192,6 +192,20 @@ fn live_http_server_status_headers_csrf_read_only_and_flock() {
     assert!(learn_json.pointer("/active_policy/version").and_then(|v| v.as_i64()).is_some());
     assert!(learn_json.pointer("/active_policy/features").and_then(|v| v.as_array()).is_some());
 
+    // 2c. GET /api/decisions returns 200 OK with finite JSON containing slots & summary
+    let dec_resp = send_raw_http(
+        Arc::clone(&ctx),
+        "GET /api/decisions HTTP/1.1\r\nHost: 127.0.0.1:8766\r\n\r\n",
+    );
+    assert!(
+        dec_resp.starts_with("HTTP/1.1 200 OK"),
+        "GET /api/decisions must succeed, got: {dec_resp}"
+    );
+    let dec_body = dec_resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let dec_json: Value = serde_json::from_str(dec_body).expect("valid decisions json");
+    assert!(dec_json.get("slots").and_then(|v| v.as_array()).is_some());
+    assert!(dec_json.pointer("/summary/rl_heat_min").and_then(|v| v.as_u64()).is_some());
+
     // 3. Invalid Host -> 403 Forbidden
     let bad_host = send_raw_http(
         Arc::clone(&ctx),
@@ -377,8 +391,10 @@ fn observer_evaluate_sim_snapshot_and_journal_scoring() {
     assert!(
         status.pointer("/forecast_scenarios/rl/5").and_then(|v| v.as_f64()).is_some()
             && status.pointer("/forecast_scenarios/native/5").and_then(|v| v.as_f64()).is_some()
-            && status.pointer("/forecast_scenarios/no_heat/5").and_then(|v| v.as_f64()).is_some(),
-        "evaluate_sim_snapshot must populate rl, native, and no_heat 6h forecast scenarios"
+            && status.pointer("/forecast_scenarios/no_heat/5").and_then(|v| v.as_f64()).is_some()
+            && status.pointer("/forecast_scenarios/rl_plan_min/5").and_then(|v| v.as_u64()).is_some()
+            && status.pointer("/forecast_scenarios/rl_plan_supply/5").and_then(|v| v.as_f64()).is_some(),
+        "evaluate_sim_snapshot must populate rl, native, no_heat, and hourly rl_plan scenarios"
     );
     assert!(dir.join("10min.csv").exists());
     assert!(dir.join("online-rl-v1.json").exists());
@@ -395,6 +411,127 @@ fn observer_evaluate_sim_snapshot_and_journal_scoring() {
     assert!(rows.is_empty());
     let score = score_transfer(&journal, None).expect("score_transfer");
     assert!(score.is_object());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chart_decisions_merges_predictions_and_sqlite_execution_bins() {
+    use backend_zont::config::ZontConfig;
+    use climate_core::telemetry::save_flat_points;
+    use ml_climate::observer::chart_decisions;
+
+    let dir = temp_dir("decisions");
+    let zont = ZontConfig::example();
+    let now = 1_767_225_600i64; // aligned to 600s
+    let slot_heat = now - 1200;
+    let slot_pause = now - 600;
+    let slot_native = now;
+
+    // Write native.json layout mapping preset mode IDs ("0" -> pause, "48" -> 48°C heat)
+    let native_json = json!({
+        "revision": 1,
+        "enabled": true,
+        "layout": {
+            "wid": 8722,
+            "ids": { "0": 8723, "48": 8727 }
+        }
+    });
+    save_json_atomic(&dir.join("native.json"), &native_json).expect("save native.json");
+
+    // Populate SQLite with boiler ch/bt/cs and air circuit mode_id across 3 distinct 10-min bins
+    let ch_p = format!("z3k_boiler_adapter/{}/s/ch", zont.adapter_id);
+    let bt_p = format!("z3k_boiler_adapter/{}/bt", zont.adapter_id);
+    let cs_p = format!("z3k_boiler_adapter/{}/cs", zont.adapter_id);
+    let air_m = format!("z3k_heating_circuit/{}/mode_id", zont.air_circuit_id);
+    let pts: Vec<(&str, i64, Option<f64>)> = vec![
+        // Slot 1: RL heat command (48°C) actually fired boiler at 47.4°C / 48.0°C
+        (&ch_p, slot_heat + 60, Some(1.0)),
+        (&bt_p, slot_heat + 60, Some(47.4)),
+        (&cs_p, slot_heat + 60, Some(48.0)),
+        (&air_m, slot_heat + 60, Some(8727.0)),
+        // Slot 2: RL pause command (mode 8723 -> 0°C) kept boiler off
+        (&ch_p, slot_pause + 60, Some(0.0)),
+        (&bt_p, slot_pause + 60, Some(33.2)),
+        (&cs_p, slot_pause + 60, Some(10.0)),
+        (&air_m, slot_pause + 60, Some(8723.0)),
+        // Slot 3: Native ZONT (normal_mode_id, not in layout) ran boiler at 49.0°C
+        (&ch_p, slot_native + 60, Some(1.0)),
+        (&bt_p, slot_native + 60, Some(49.0)),
+        (&cs_p, slot_native + 60, Some(50.0)),
+        (&air_m, slot_native + 60, Some(zont.normal_mode_id as f64)),
+    ];
+    save_flat_points(&dir, &pts).expect("save_flat_points");
+
+    // Populate predictions.jsonl with full + recovery decisions
+    let fmt_iso = |ts: i64| climate_core::config::format_local_minute(0, ts);
+    let lines = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "mode": "live",
+            "origin": fmt_iso(slot_heat),
+            "heat_shadow": {
+                "dispatch": {
+                    "actor": { "heat": true, "supply": 48.2 },
+                    "water_shadow": { "heat": true, "supply": 49.0 }
+                }
+            }
+        }),
+        json!({
+            "mode": "live",
+            "origin": fmt_iso(slot_pause),
+            "heat_shadow": {
+                "dispatch": {
+                    "actor": { "heat": false, "supply": 36.0 },
+                    "water_shadow": { "heat": false }
+                }
+            }
+        }),
+        json!({
+            "mode": "live",
+            "origin": fmt_iso(slot_native),
+            "recovery": { "choice": 50.0, "rl_on": 2, "rl_n": 2, "ml_on": 4, "ml_n": 4, "ml_supply": 52.0 }
+        }),
+    );
+    std::fs::write(dir.join("predictions.jsonl"), lines).expect("write predictions.jsonl");
+
+    let out = chart_decisions(&dir, now, Some(&zont), &dir).expect("chart_decisions");
+    let slots = out["slots"].as_array().expect("slots array");
+    let by_t = |ts: i64| {
+        slots
+            .iter()
+            .find(|s| s["t"].as_i64() == Some(ts))
+            .expect("slot present")
+    };
+
+    let s1 = by_t(slot_heat);
+    assert_eq!(s1["rl_heat"], true);
+    assert_eq!(s1["rl_supply"], 48.2);
+    assert_eq!(s1["rl_source"], "full");
+    assert_eq!(s1["applied"], "heat");
+    assert_eq!(s1["applied_c"], 48.0);
+    assert_eq!(s1["boiler_on"], true);
+    assert_eq!(s1["boiler_flow"], 47.4);
+
+    let s2 = by_t(slot_pause);
+    assert_eq!(s2["rl_heat"], false);
+    assert_eq!(s2["applied"], "pause");
+    assert_eq!(s2["applied_c"], 0.0);
+    assert_eq!(s2["boiler_on"], false);
+
+    let s3 = by_t(slot_native);
+    assert_eq!(s3["rl_heat"], true);
+    assert_eq!(s3["rl_supply"], 50.0);
+    assert_eq!(s3["rl_source"], "recovery");
+    assert_eq!(s3["applied"], "none");
+    assert_eq!(s3["boiler_on"], true);
+    assert_eq!(s3["boiler_flow"], 49.0);
+
+    assert_eq!(out["summary"]["rl_heat_min"], 20);
+    assert_eq!(out["summary"]["applied_heat_min"], 10);
+    assert_eq!(out["summary"]["applied_pause_min"], 10);
+    assert_eq!(out["summary"]["boiler_on_min"], 20);
+    assert_eq!(out["summary"]["slots_with_rl"], 3);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

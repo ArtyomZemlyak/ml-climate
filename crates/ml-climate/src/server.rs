@@ -2,8 +2,9 @@
 //! (16 workers, 32-slot accept queue, 8s deadline, mandatory `Connection: close`, strict CSRF & CSP).
 //! Preserves 100% drop-in API compatibility with `/api/status`, `/api/accuracy`, `/api/automation`,
 //! `/api/schedule`, `/10min.csv`, `/replay.js`, `/`, and `/schedule.html`.
-use crate::observer::{chart_forecasts, stale_frame};
+use crate::observer::{chart_decisions, chart_forecasts, stale_frame};
 use backend_sim::default_sim_actor;
+use backend_zont::config::ZontConfig;
 use backend_zont::native::{submit_request, NativeState};
 use backend_zont::supervisor::{
     automation_status_with_assets, can_enable_with_assets, read_schedule,
@@ -559,6 +560,25 @@ pub fn handle_connection(ctx: &AppContext, mut stream: TcpStream) {
             }
             "/api/learning" => {
                 respond_json(&mut stream, &build_learning_payload(ctx, now), 200);
+            }
+            "/api/decisions" => {
+                let Some(folder) = &ctx.live_folder else {
+                    respond_json(
+                        &mut stream,
+                        &json!({ "at": now, "slots": [], "summary": { "rl_heat_min": 0, "applied_heat_min": 0, "applied_pause_min": 0, "boiler_on_min": 0, "slots_with_rl": 0 } }),
+                        200,
+                    );
+                    return;
+                };
+                let zont = if ctx.site.backend.kind == "zont" {
+                    ZontConfig::from_site_config(&ctx.site).ok()
+                } else {
+                    None
+                };
+                match chart_decisions(folder, now, zont.as_ref(), &ctx.state_root) {
+                    Ok(val) => respond_json(&mut stream, &val, 200),
+                    Err(_) => respond_json(&mut stream, &json!({}), 503),
+                }
             }
             "/api/accuracy" => {
                 if query == "series=1" {

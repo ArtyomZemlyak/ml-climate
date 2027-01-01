@@ -739,6 +739,10 @@ pub struct ForecastScenarios {
     pub native_heat_min_6h: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rl_next_supply: Option<f64>,
+    #[serde(default)]
+    pub rl_plan_min: [u8; 6],
+    #[serde(default)]
+    pub rl_plan_supply: [f64; 6],
 }
 
 /// Simulate 3 deterministic 6-hour room trajectories (`rl`, `native`, `no_heat`) from the same
@@ -793,6 +797,9 @@ pub fn forecast_scenarios(
     let mut rl_pts = [0.0; 6];
     let mut rl_heat_min_6h = 0u16;
     let mut rl_next_supply: Option<f64> = None;
+    let mut rl_plan_min = [0u8; 6];
+    let mut rl_plan_sum = [0.0f64; 6];
+    let mut rl_plan_cnt = [0u8; 6];
 
     // 2. Native thermostat relay + PZA trajectory
     let mut s_nat = s0;
@@ -851,7 +858,11 @@ pub fn forecast_scenarios(
         dwell = if eff_call == was_rl { dwell + 1 } else { 1 };
         prev_cap = eff_cap;
         if eff_call {
+            let h_idx = j / 6;
             rl_heat_min_6h = rl_heat_min_6h.saturating_add(10);
+            rl_plan_min[h_idx] = rl_plan_min[h_idx].saturating_add(10);
+            rl_plan_sum[h_idx] += eff_cap;
+            rl_plan_cnt[h_idx] = rl_plan_cnt[h_idx].saturating_add(1);
             if rl_next_supply.is_none() {
                 rl_next_supply = Some(round_digits(eff_cap, 1));
             }
@@ -909,6 +920,13 @@ pub fn forecast_scenarios(
         }
     }
 
+    let mut rl_plan_supply = [0.0f64; 6];
+    for h_idx in 0..6 {
+        if rl_plan_cnt[h_idx] > 0 {
+            rl_plan_supply[h_idx] = round_digits(rl_plan_sum[h_idx] / (rl_plan_cnt[h_idx] as f64), 1);
+        }
+    }
+
     Some(ForecastScenarios {
         at: stamp,
         model_version: actor.version,
@@ -919,6 +937,8 @@ pub fn forecast_scenarios(
         rl_heat_min_6h,
         native_heat_min_6h,
         rl_next_supply,
+        rl_plan_min,
+        rl_plan_supply,
     })
 }
 

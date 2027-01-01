@@ -565,3 +565,201 @@ pub fn boiler_state(folder: &Path, cut: i64) -> Result<BTreeMap<String, AdapterS
     }
     Ok(devices)
 }
+
+/// Aggregated actual boiler and applied-mode execution state for one 10-minute slot.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionBin {
+    pub boiler_on: Option<bool>,
+    pub boiler_flow: Option<f64>,
+    pub boiler_req: Option<f64>,
+    pub applied: String,
+    pub applied_c: Option<f64>,
+}
+
+/// Read-only 10-minute boiler heating + applied ML/RL command timeline from `points.sqlite`.
+/// Returns an empty map if `points.sqlite` does not exist (e.g. virtual simulator mode).
+#[allow(clippy::too_many_arguments)]
+pub fn read_recent_execution_bins(
+    folder: &Path,
+    start_ts: i64,
+    end_ts: i64,
+    ch_path: &str,
+    bt_path: &str,
+    cs_path: &str,
+    air_mode_path: &str,
+    mode_to_preset: &std::collections::HashMap<i64, i64>,
+) -> Result<BTreeMap<i64, ExecutionBin>> {
+    let db_path = folder.join("points.sqlite");
+    if !db_path.is_file() || end_ts < start_ts {
+        return Ok(BTreeMap::new());
+    }
+    let db = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _ = db.pragma_update(None, "temp_store", "MEMORY");
+    let lo = start_ts.saturating_sub(1800);
+    let hi = end_ts.saturating_add(600);
+    let ch_rows = query_series(&db, ch_path, lo, hi)?;
+    let bt_rows = query_series(&db, bt_path, lo, hi)?;
+    let cs_rows = query_series(&db, cs_path, lo, hi)?;
+    let mode_rows = if !mode_to_preset.is_empty() {
+        query_series(&db, air_mode_path, lo, hi)?
+    } else {
+        Vec::new()
+    };
+
+    let mut out = BTreeMap::new();
+    let mut t = start_ts;
+    let mut ch_idx = 0usize;
+    let mut bt_idx = 0usize;
+    let mut cs_idx = 0usize;
+    let mut m_idx = 0usize;
+    let mut last_ch: Option<(i64, f64)> = None;
+    let mut last_bt: Option<(i64, f64)> = None;
+    let mut last_cs: Option<(i64, f64)> = None;
+    let mut last_mode: Option<(i64, i64)> = None;
+
+    while t <= end_ts {
+        let t_next = t.saturating_add(600);
+
+        // Advance ch_rows through [t, t_next)
+        while ch_idx < ch_rows.len() && ch_rows[ch_idx].0 < t {
+            if let Some(v) = ch_rows[ch_idx].1
+                && v.is_finite()
+            {
+                last_ch = Some((ch_rows[ch_idx].0, v));
+            }
+            ch_idx += 1;
+        }
+        let mut saw_ch = false;
+        let mut ch_on = false;
+        while ch_idx < ch_rows.len() && ch_rows[ch_idx].0 < t_next {
+            if let Some(v) = ch_rows[ch_idx].1
+                && v.is_finite()
+            {
+                saw_ch = true;
+                if v > 0.5 {
+                    ch_on = true;
+                }
+                last_ch = Some((ch_rows[ch_idx].0, v));
+            }
+            ch_idx += 1;
+        }
+        let boiler_on = if saw_ch {
+            Some(ch_on)
+        } else if let Some((ts, v)) = last_ch
+            && t.saturating_sub(ts) <= 900
+        {
+            Some(v > 0.5)
+        } else {
+            None
+        };
+
+        // Advance bt_rows through [t, t_next)
+        while bt_idx < bt_rows.len() && bt_rows[bt_idx].0 < t {
+            if let Some(v) = bt_rows[bt_idx].1
+                && v.is_finite()
+            {
+                last_bt = Some((bt_rows[bt_idx].0, v));
+            }
+            bt_idx += 1;
+        }
+        let mut bt_sum = 0.0;
+        let mut bt_cnt = 0usize;
+        while bt_idx < bt_rows.len() && bt_rows[bt_idx].0 < t_next {
+            if let Some(v) = bt_rows[bt_idx].1
+                && v.is_finite()
+            {
+                bt_sum += v;
+                bt_cnt += 1;
+                last_bt = Some((bt_rows[bt_idx].0, v));
+            }
+            bt_idx += 1;
+        }
+        let boiler_flow = if bt_cnt > 0 {
+            Some(((bt_sum / (bt_cnt as f64)) * 10.0).round() / 10.0)
+        } else if let Some((ts, v)) = last_bt
+            && t.saturating_sub(ts) <= 900
+        {
+            Some((v * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+
+        // Advance cs_rows through [t, t_next)
+        while cs_idx < cs_rows.len() && cs_rows[cs_idx].0 < t_next {
+            if let Some(v) = cs_rows[cs_idx].1
+                && v.is_finite()
+            {
+                last_cs = Some((cs_rows[cs_idx].0, v));
+            }
+            cs_idx += 1;
+        }
+        let boiler_req = last_cs.and_then(|(ts, v)| {
+            if t_next.saturating_sub(ts) <= 1500 {
+                Some((v * 10.0).round() / 10.0)
+            } else {
+                None
+            }
+        });
+
+        // Advance air_mode_rows through [t, t_next) to detect actual applied RL heat/pause commands
+        while m_idx < mode_rows.len() && mode_rows[m_idx].0 < t {
+            if let Some(v) = mode_rows[m_idx].1
+                && v.is_finite()
+            {
+                last_mode = Some((mode_rows[m_idx].0, v.round() as i64));
+            }
+            m_idx += 1;
+        }
+        let mut heat_preset: Option<i64> = None;
+        let mut saw_pause = false;
+        let mut saw_mode = false;
+        while m_idx < mode_rows.len() && mode_rows[m_idx].0 < t_next {
+            if let Some(v) = mode_rows[m_idx].1
+                && v.is_finite()
+            {
+                saw_mode = true;
+                let mid = v.round() as i64;
+                last_mode = Some((mode_rows[m_idx].0, mid));
+                if let Some(&preset) = mode_to_preset.get(&mid) {
+                    if preset > 0 {
+                        heat_preset = Some(preset);
+                    } else {
+                        saw_pause = true;
+                    }
+                }
+            }
+            m_idx += 1;
+        }
+        if !saw_mode
+            && let Some((ts, mid)) = last_mode
+            && t.saturating_sub(ts) <= 660
+            && let Some(&preset) = mode_to_preset.get(&mid)
+        {
+            if preset > 0 {
+                heat_preset = Some(preset);
+            } else {
+                saw_pause = true;
+            }
+        }
+        let (applied, applied_c) = if let Some(p) = heat_preset {
+            ("heat".to_string(), Some(p as f64))
+        } else if saw_pause {
+            ("pause".to_string(), Some(0.0))
+        } else {
+            ("none".to_string(), None)
+        };
+
+        out.insert(
+            t,
+            ExecutionBin {
+                boiler_on,
+                boiler_flow,
+                boiler_req,
+                applied,
+                applied_c,
+            },
+        );
+        t = t_next;
+    }
+    Ok(out)
+}

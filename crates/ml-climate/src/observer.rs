@@ -25,7 +25,9 @@ use climate_core::models::transfer::{
     planner_shadow, transfer_shadow, transition_scenarios, TransitionRow,
 };
 use climate_core::models::{heat_shadow_snapshot, ModelBundle};
-use climate_core::telemetry::{boiler_state, save_points, snapshot, write_snapshot_csv};
+use climate_core::telemetry::{
+    boiler_state, read_recent_execution_bins, save_points, snapshot, write_snapshot_csv,
+};
 use climate_core::weather::{fetch_or_load_weather_docs, weather_grid_from_docs};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -1196,6 +1198,231 @@ pub fn chart_forecasts(folder: &Path, now: i64) -> Result<Vec<Value>> {
         );
     }
     Ok(rows.into_values().collect())
+}
+
+/// Extract 24-hour aligned timeline of model decisions (from `predictions.jsonl`) paired with
+/// actual boiler heating and applied ZONT mode execution (from read-only `points.sqlite`).
+pub fn chart_decisions(
+    folder: &Path,
+    now: i64,
+    zont: Option<&ZontConfig>,
+    state_root: &Path,
+) -> Result<Value> {
+    let end = now.div_euclid(600) * 600;
+    let start_ts = end - 25 * 3600;
+    let summary_start = end - 24 * 3600;
+
+    #[derive(Default)]
+    struct PredRow {
+        rl_heat: Option<bool>,
+        rl_supply: Option<f64>,
+        rl_source: Option<&'static str>,
+        ml_heat: Option<bool>,
+        ml_supply: Option<f64>,
+    }
+
+    let mut preds: BTreeMap<i64, PredRow> = BTreeMap::new();
+    let jpath = folder.join("predictions.jsonl");
+    if jpath.is_file()
+        && let Ok(mut f) = fs::File::open(&jpath)
+        && let Ok(len) = f.seek(SeekFrom::End(0))
+    {
+        let offset = len.saturating_sub(4 * 1024 * 1024);
+        if f.seek(SeekFrom::Start(offset)).is_ok() {
+            let mut buf = Vec::new();
+            if f.read_to_end(&mut buf).is_ok() {
+                let slice = if offset > 0 {
+                    buf.iter()
+                        .position(|&b| b == b'\n')
+                        .map(|p| &buf[p + 1..])
+                        .unwrap_or(&[])
+                } else {
+                    &buf[..]
+                };
+                for line in slice.split_inclusive(|&b| b == b'\n') {
+                    if !line.ends_with(b"\n") {
+                        continue;
+                    }
+                    let Ok(r) = serde_json::from_slice::<Value>(line) else {
+                        continue;
+                    };
+                    if r.get("mode").and_then(|v| v.as_str()) != Some("live")
+                        || r.get("stale").and_then(|v| v.as_bool()).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let Some(origin) = r.get("origin").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Ok(t) = parse_iso_timestamp(origin) else {
+                        continue;
+                    };
+                    let slot = t.div_euclid(600) * 600;
+                    if slot < start_ts || slot > end {
+                        continue;
+                    }
+                    let mut row = PredRow::default();
+                    if let Some(act) = r.pointer("/heat_shadow/dispatch/actor")
+                        && let Some(heat) = act.get("heat").and_then(|v| v.as_bool())
+                    {
+                        row.rl_heat = Some(heat);
+                        row.rl_supply = act
+                            .get("supply")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .map(|v| round_digits(v, 1));
+                        row.rl_source = Some("full");
+                    } else if let Some(rec) = r.get("recovery") {
+                        if let Some(ch) = rec.get("choice").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+                            row.rl_heat = Some(ch > 0.0);
+                            row.rl_supply = if ch > 0.0 {
+                                Some(round_digits(ch, 1))
+                            } else {
+                                None
+                            };
+                            row.rl_source = Some("recovery");
+                        } else if let (Some(on), Some(n)) = (
+                            rec.get("rl_on").and_then(|v| v.as_u64()),
+                            rec.get("rl_n").and_then(|v| v.as_u64()),
+                        ) && n > 0
+                        {
+                            if on == 0 {
+                                row.rl_heat = Some(false);
+                                row.rl_source = Some("recovery");
+                            } else if on == n {
+                                row.rl_heat = Some(true);
+                                row.rl_supply = rec
+                                    .pointer("/rl_range/0")
+                                    .and_then(|v| v.as_f64())
+                                    .filter(|v| v.is_finite())
+                                    .map(|v| round_digits(v, 1));
+                                row.rl_source = Some("recovery");
+                            }
+                        }
+                    }
+
+                    if let Some(ml) = r.pointer("/heat_shadow/dispatch/water_shadow")
+                        && let Some(heat) = ml.get("heat").and_then(|v| v.as_bool())
+                    {
+                        row.ml_heat = Some(heat);
+                        row.ml_supply = ml
+                            .get("supply")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .map(|v| round_digits(v, 1));
+                    } else if let Some(rec) = r.get("recovery")
+                        && let (Some(on), Some(n)) = (
+                            rec.get("ml_on").and_then(|v| v.as_u64()),
+                            rec.get("ml_n").and_then(|v| v.as_u64()),
+                        )
+                        && n > 0
+                    {
+                        if on == 0 {
+                            row.ml_heat = Some(false);
+                        } else if on == n {
+                            row.ml_heat = Some(true);
+                            row.ml_supply = rec
+                                .get("ml_supply")
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite())
+                                .map(|v| round_digits(v, 1));
+                        }
+                    }
+                    preds.insert(slot, row);
+                }
+            }
+        }
+    }
+
+    let exec_bins = if let Some(z) = zont {
+        let mut mode_to_preset = std::collections::HashMap::new();
+        if let Ok(ns) = NativeState::read(state_root)
+            && let Some(lay) = ns.layout
+        {
+            for (k, mid) in lay.ids {
+                if let Ok(temp) = k.parse::<i64>() {
+                    mode_to_preset.insert(mid, temp);
+                }
+            }
+        }
+        let ch_p = format!("z3k_boiler_adapter/{}/s/ch", z.adapter_id);
+        let bt_p = format!("z3k_boiler_adapter/{}/bt", z.adapter_id);
+        let cs_p = format!("z3k_boiler_adapter/{}/cs", z.adapter_id);
+        let air_m = format!("z3k_heating_circuit/{}/mode_id", z.air_circuit_id);
+        read_recent_execution_bins(
+            folder,
+            start_ts,
+            end,
+            &ch_p,
+            &bt_p,
+            &cs_p,
+            &air_m,
+            &mode_to_preset,
+        )
+        .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut slots = Vec::with_capacity(151);
+    let mut rl_heat_min = 0u32;
+    let mut applied_heat_min = 0u32;
+    let mut applied_pause_min = 0u32;
+    let mut boiler_on_min = 0u32;
+    let mut slots_with_rl = 0u32;
+
+    let mut t = start_ts;
+    while t <= end {
+        let p = preds.get(&t);
+        let ex = exec_bins.get(&t);
+        if p.is_some() || ex.is_some() {
+            let rl_heat = p.and_then(|x| x.rl_heat);
+            let applied = ex.map(|x| x.applied.as_str()).unwrap_or("none");
+            let boiler_on = ex.and_then(|x| x.boiler_on);
+            if t >= summary_start {
+                if rl_heat.is_some() {
+                    slots_with_rl += 1;
+                }
+                if rl_heat == Some(true) {
+                    rl_heat_min += 10;
+                }
+                if applied == "heat" {
+                    applied_heat_min += 10;
+                } else if applied == "pause" {
+                    applied_pause_min += 10;
+                }
+                if boiler_on == Some(true) {
+                    boiler_on_min += 10;
+                }
+            }
+            slots.push(json!({
+                "t": t,
+                "rl_heat": rl_heat,
+                "rl_supply": p.and_then(|x| x.rl_supply),
+                "rl_source": p.and_then(|x| x.rl_source),
+                "ml_heat": p.and_then(|x| x.ml_heat),
+                "ml_supply": p.and_then(|x| x.ml_supply),
+                "applied": applied,
+                "applied_c": ex.and_then(|x| x.applied_c),
+                "boiler_on": boiler_on,
+                "boiler_flow": ex.and_then(|x| x.boiler_flow),
+                "boiler_req": ex.and_then(|x| x.boiler_req),
+            }));
+        }
+        t += 600;
+    }
+
+    Ok(json!({
+        "at": end,
+        "slots": slots,
+        "summary": {
+            "rl_heat_min": rl_heat_min,
+            "applied_heat_min": applied_heat_min,
+            "applied_pause_min": applied_pause_min,
+            "boiler_on_min": boiler_on_min,
+            "slots_with_rl": slots_with_rl,
+        }
+    }))
 }
 
 fn quantile(sorted: &[f64], q: f64) -> f64 {
