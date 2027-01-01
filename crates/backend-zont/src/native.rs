@@ -385,6 +385,18 @@ pub struct NativeState {
     pub observed: Option<ObservedState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tested: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_timeouts: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_read_errs: Option<u8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_i64_lenient"
+    )]
+    pub lease_read_err_since: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -434,6 +446,10 @@ impl Default for NativeState {
             boiler_sample: None,
             observed: None,
             tested: None,
+            auto_resume: None,
+            cloud_timeouts: Vec::new(),
+            lease_read_errs: None,
+            lease_read_err_since: None,
             extra: BTreeMap::new(),
         }
     }
@@ -999,6 +1015,9 @@ pub fn fail_state<F: FnMut(&NativeState) -> Result<()>>(
 ) -> Result<()> {
     s.armed = None;
     s.enabled = false;
+    s.auto_resume = None;
+    s.lease_read_errs = None;
+    s.lease_read_err_since = None;
     s.alarm = Some(true);
     s.message = "Прямая подача остановлена. Проверьте контуры и расписание в ZONT".into();
     s.revision += 1;
@@ -1257,20 +1276,38 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
 
     let (mut a, mut b, mut w, mut restored, mut manual) = if read_only_grace {
         let started = Instant::now();
-        let mut last = check_restored()?;
-        for attempt in 0..4 {
-            if last.3
-                || last.4
-                || attempt == 3
+        let mut last = None;
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match check_restored() {
+                Ok(res) => {
+                    let done = res.3 || res.4;
+                    last = Some(res);
+                    if done {
+                        break;
+                    }
+                }
+                Err(e) if e.is_transient() => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+            if attempt == 4
                 || started.elapsed() + Duration::from_secs(3)
                     > Duration::from_secs(safety.natural_grace_secs)
             {
                 break;
             }
             device.api.sleep_secs(3);
-            last = check_restored()?;
         }
-        last
+        match last {
+            Some(res) => res,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    ClimateError::CloudTimeout("Transient error during restore grace".into())
+                }));
+            }
+        }
     } else {
         check_restored()?
     };
@@ -1290,38 +1327,55 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
             }
             if need_w {
                 if let Err(e) = activate_circuit_mode(device, parked, layout.wid) {
-                    match e {
-                        ClimateError::Validation(_) => err = Some(e),
-                        other => return Err(other),
+                    if matches!(e, ClimateError::Validation(_)) || e.is_transient() {
+                        err = Some(e);
+                    } else {
+                        return Err(e);
                     }
                 }
-                let (fresh_a, _, _) = read_circuits(device)?;
-                a = fresh_a;
+                match read_circuits(device) {
+                    Ok((fresh_a, _, _)) => a = fresh_a,
+                    Err(e) if e.is_transient() => {
+                        if err.is_none() {
+                            err = Some(e);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if a.get("current_mode").and_then(|v| v.as_i64()) == Some(mid)
                 && let Err(e) =
                     activate_circuit_mode(device, normal_id, device.zont.air_circuit_id)
             {
-                match e {
-                    ClimateError::Validation(_) => {
-                        if err.is_none() {
-                            err = Some(e);
-                        }
+                if matches!(e, ClimateError::Validation(_)) || e.is_transient() {
+                    if err.is_none() {
+                        err = Some(e);
                     }
-                    other => return Err(other),
+                } else {
+                    return Err(e);
                 }
             }
             let started = Instant::now();
             for attempt in 0..9 {
-                let res = check_restored()?;
-                a = res.0;
-                b = res.1;
-                w = res.2;
-                restored = res.3;
-                manual = res.4;
-                if restored
-                    || manual_settled(&a, &w, manual)
-                    || attempt == 8
+                match check_restored() {
+                    Ok(res) => {
+                        a = res.0;
+                        b = res.1;
+                        w = res.2;
+                        restored = res.3;
+                        manual = res.4;
+                        if restored || manual_settled(&a, &w, manual) {
+                            break;
+                        }
+                    }
+                    Err(e) if e.is_transient() => {
+                        if err.is_none() {
+                            err = Some(e);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+                if attempt == 8
                     || started.elapsed() + Duration::from_secs(3)
                         > Duration::from_secs(safety.return_wait_secs)
                 {
@@ -1334,6 +1388,9 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
 
     if manual_settled(&a, &w, manual) {
         s.enabled = false;
+        s.auto_resume = None;
+        s.lease_read_errs = None;
+        s.lease_read_err_since = None;
         s.alarm = Some(true);
         s.message = "Режим изменён вручную. Приоритет у владельца".into();
         s.until = None;
@@ -1365,10 +1422,18 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
     }
 
     update_sample(s, &a, &b, now)?;
+    s.lease_read_errs = None;
+    s.lease_read_err_since = None;
     let sent = s.sent.unwrap_or(0);
     if !s.ack.unwrap_or(false) && now < sent + 720 {
         s.enabled = false;
-        s.message = "Проверяю возврат после неподтверждённой команды".into();
+        s.returning = None;
+        s.return_since = None;
+        s.message = if s.auto_resume == Some(true) {
+            "Проверяю возврат после таймаута ZONT (автовозобновление через 12 мин)".into()
+        } else {
+            "Проверяю возврат после неподтверждённой команды".into()
+        };
     } else {
         s.until = None;
         s.returning = None;
@@ -1380,6 +1445,8 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
         }
         if s.alarm.unwrap_or(false) {
             s.message = "Расписание восстановлено. Прямая подача остановлена до проверки".into();
+        } else if s.auto_resume == Some(true) {
+            s.message = "Расписание подтверждено. Автовозобновление на следующем шаге".into();
         } else {
             s.message = "Расписание восстановлено. Водяной контур отключён".into();
         }
@@ -1759,6 +1826,9 @@ pub fn submit_request(
         s.pending = None;
         s.armed = None;
         s.enabled = false;
+        s.auto_resume = None;
+        s.lease_read_errs = None;
+        s.lease_read_err_since = None;
         s.message = if s.until.is_none() {
             "Прямое управление отключено".into()
         } else {
@@ -1789,9 +1859,24 @@ pub fn confirm_mode<T: ZontTransport>(
     let mut air_ready = false;
     let mut last_a = Value::Null;
     let mut last_w = Value::Null;
+    let mut last_transient: Option<ClimateError> = None;
 
     for attempt in 0..8 {
-        let (a, b, cs) = read_circuits(device)?;
+        let (a, b, cs) = match read_circuits(device) {
+            Ok(v) => v,
+            Err(e) if e.is_transient() => {
+                last_transient = Some(e);
+                if attempt == 7
+                    || started.elapsed() + Duration::from_secs(3)
+                        > Duration::from_secs(device.site.safety.return_wait_secs)
+                {
+                    break;
+                }
+                device.api.sleep_secs(3);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let w = one_by_id(&cs, layout.wid)?.clone();
         let am = a.get("current_mode").and_then(|v| v.as_i64());
         let wm = w.get("current_mode").and_then(|v| v.as_i64());
@@ -1830,6 +1915,12 @@ pub fn confirm_mode<T: ZontTransport>(
             break;
         }
         device.api.sleep_secs(3);
+    }
+
+    if last_a.is_null()
+        && let Some(e) = last_transient
+    {
+        return Err(e);
     }
 
     let zone = if air_ready { "Подача" } else { "Воздух" };
@@ -1913,6 +2004,8 @@ pub fn inspect_lease<T: ZontTransport>(
     }
 
     s.ack = Some(true);
+    s.lease_read_errs = None;
+    s.lease_read_err_since = None;
     s.message = "ZONT принял режим. Проверяю задание на шине".into();
     let sent = s.sent.unwrap_or(0);
     if device.bus_at > sent {
@@ -2931,6 +3024,116 @@ pub fn timed_pair_with_prior<T: ZontTransport, P: FnMut() -> bool, B: FnMut(i64)
     Ok(true)
 }
 
+/// Shared safe execution of a bounded timed lease (`2..=10` min), used by both `supervise` and
+/// `ZontBackend::apply_command`. Never retries the write on cloud/HTTP timeout; instead runs
+/// strictly read-only `confirm_mode` verification, adjusts `s.until` if a delayed command landed
+/// cleanly on hardware, and immediately restores if `can_send()` or DHW changed during the wait.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_timed_lease<T, P, F>(
+    s: &mut NativeState,
+    device: &DeviceSession<'_, T>,
+    now: i64,
+    slot: i64,
+    desired: i64,
+    mid: i64,
+    duration_mins: i64,
+    prior_lease: Option<&NativeState>,
+    can_send: &mut P,
+    persist: &mut F,
+) -> Result<bool>
+where
+    T: ZontTransport,
+    P: FnMut() -> bool,
+    F: FnMut(&NativeState) -> Result<()>,
+{
+    let mins = duration_mins.clamp(2, 10);
+    let mut pending = s.clone();
+    pending.slot = Some(slot);
+    pending.desired = Some(desired);
+    pending.sent = Some(now);
+
+    let mut sent_at: Option<i64> = None;
+    let mut before_send = |current: i64| -> Result<()> {
+        sent_at = Some(current);
+        s.diagnostic = None;
+        s.mismatch = None;
+        s.standby = None;
+        s.bus = None;
+        s.reached = None;
+        s.return_since = None;
+        s.restored_at = None;
+        s.lease_read_errs = None;
+        s.lease_read_err_since = None;
+        s.slot = Some(slot);
+        s.desired = Some(desired);
+        s.until = Some(current + mins * 60);
+        s.sent = Some(current);
+        s.confirmed = None;
+        s.ack = Some(false);
+        s.message = "Проверяю таймер ZONT".into();
+        persist(s)
+    };
+
+    let timed_out_activate = match timed_pair_with_prior(
+        device,
+        &pending,
+        mid,
+        can_send,
+        &mut before_send,
+        prior_lease,
+        mins,
+    ) {
+        Ok(false) => return Ok(false),
+        Ok(true) => false,
+        Err(e) if e.is_transient() && sent_at.is_some() => true,
+        Err(e) => return Err(e),
+    };
+
+    let (ca, cb, ccs) = match confirm_mode(s, device, mid) {
+        Ok(v) => v,
+        Err(confirm_err) => {
+            if timed_out_activate {
+                // Manual override or unexpected circuit state stays hard fail-closed Validation.
+                if matches!(confirm_err, ClimateError::Validation(ref msg) if msg == "Unexpected circuit state")
+                {
+                    return Err(confirm_err);
+                }
+                return Err(ClimateError::CloudTimeout(
+                    "ZONT activate timeout (unconfirmed)".into(),
+                ));
+            }
+            return Err(confirm_err);
+        }
+    };
+
+    let live_now = device.api.now_secs().max(now);
+    if timed_out_activate {
+        let base = sent_at.unwrap_or(live_now);
+        s.until = Some(live_now.min(base.saturating_add(36)) + mins * 60);
+    }
+    inspect_lease(s, device, live_now, &ca, &cb, &ccs)?;
+    persist(s)?;
+
+    // Re-check DHW and user/schedule permissions after the wait (they do not hold controller_lock).
+    let dhw_ok = one_by_id(&ccs, device.zont.dhw_circuit_id)
+        .ok()
+        .is_some_and(|d| {
+            d.get("active").and_then(|v| v.as_bool()) == Some(false)
+                && d.get("status").and_then(|v| v.as_str()) == Some("ok")
+        });
+    if !dhw_ok {
+        restore(s, device, live_now, persist, false)?;
+        return Err(ClimateError::HotWaterDemand);
+    }
+    if !can_send() {
+        s.enabled = false;
+        s.auto_resume = None;
+        restore(s, device, live_now, persist, false)?;
+        return Ok(true);
+    }
+    Ok(true)
+}
+
 /// Verify pending ZONT configuration save (`prepare` or `bands`) after explicit hardware sync.
 pub fn verify_setup<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
     s: &mut NativeState,
@@ -3184,6 +3387,22 @@ pub fn configure<
     Ok(())
 }
 
+fn is_structural_schedule_error(err: &ClimateError) -> bool {
+    match err {
+        ClimateError::Http(_) => true,
+        ClimateError::Validation(msg) => matches!(
+            msg.as_str(),
+            "ML water circuit not parked"
+                | "Hardware mode table mismatch"
+                | "Layout or timezone mismatch"
+                | "PZA or boiler control mismatch"
+                | "Hysteresis mismatch"
+                | "Boiler adapter fault"
+        ),
+        _ => false,
+    }
+}
+
 /// Complete direct water supervisor tick.
 pub fn supervise<T, Fetch, Persist, Backup, CanSend>(
     s: &mut NativeState,
@@ -3240,10 +3459,25 @@ where
         return Ok(false);
     }
 
+    if s.auto_resume == Some(true)
+        && s.until.is_none()
+        && !s.alarm.unwrap_or(false)
+        && s.pending.is_none()
+        && s.stage.is_none()
+    {
+        s.auto_resume = None;
+        if permitted {
+            s.enabled = true;
+            s.message = "Автовозобновление после чистого возврата ZONT".into();
+        }
+        persist(s)?;
+    }
+
     let mut frame: Option<Value> = None;
     if !permitted && (s.armed.unwrap_or(false) || s.enabled) && s.until.is_none() {
         s.armed = None;
         s.enabled = false;
+        s.auto_resume = None;
         s.revision += 1;
         s.message = "Управление отключено. Работает расписание".into();
         persist(s)?;
@@ -3256,7 +3490,10 @@ where
         && !s.alarm.unwrap_or(false)
         && s.sync_since.is_none()
     {
-        if observe_schedule(s, device, now).is_err() {
+        if let Err(err) = observe_schedule(s, device, now) {
+            if is_structural_schedule_error(&err) {
+                return Err(err);
+            }
             s.link = Some("unverified".into());
             s.message = "Нет подтверждения показаний ZONT. Команды приостановлены".into();
         }
@@ -3419,6 +3656,10 @@ where
             }
             s.sync_since = None;
             s.alarm = Some(false);
+            s.auto_resume = None;
+            s.cloud_timeouts.clear();
+            s.lease_read_errs = None;
+            s.lease_read_err_since = None;
             s.message = "Расписание ZONT подтверждено".into();
             persist(s)?;
             return Ok(true);
@@ -3724,38 +3965,17 @@ where
         .ok_or_else(|| ClimateError::Validation("Missing preset id".into()))?;
 
     let prior = s.clone();
-    let mut pending = s.clone();
-    pending.slot = Some(stamp);
-    pending.desired = Some(chosen);
-    pending.sent = Some(now);
-
-    let mut before_send = |current: i64| -> Result<()> {
-        s.diagnostic = None;
-        s.mismatch = None;
-        s.standby = None;
-        s.bus = None;
-        s.reached = None;
-        s.return_since = None;
-        s.restored_at = None;
-        s.slot = Some(stamp);
-        s.desired = Some(chosen);
-        s.until = Some(current + 600);
-        s.sent = Some(current);
-        s.confirmed = None;
-        s.ack = Some(false);
-        s.message = "Проверяю таймер ZONT".into();
-        persist(s)?;
-        Ok(())
-    };
-
-    if !timed_pair_with_prior(
+    if !execute_timed_lease(
+        s,
         device,
-        &pending,
+        now,
+        stamp,
+        chosen,
         mid,
-        can_send,
-        &mut before_send,
-        Some(&prior),
         10,
+        Some(&prior),
+        can_send,
+        persist,
     )? {
         s.slot = Some(stamp);
         s.message = "Перед отправкой изменились условия. Команда отменена".into();
@@ -3766,8 +3986,5 @@ where
         persist(s)?;
         return Ok(true);
     }
-    let (ca, cb, ccs) = confirm_mode(s, device, mid)?;
-    inspect_lease(s, device, now, &ca, &cb, &ccs)?;
-    persist(s)?;
     Ok(true)
 }

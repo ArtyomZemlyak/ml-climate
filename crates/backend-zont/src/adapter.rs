@@ -1,8 +1,8 @@
 //! First-class `HeatingBackend` + `TelemetrySource` implementation for ZONT SMART 2.0 PRO.
 use crate::config::ZontConfig;
 use crate::native::{
-    self, confirm_mode, inspect_lease, read_boiler_sample, read_circuits, restore,
-    setpoint_mask_for_folder, timed_pair_with_prior, NativeState,
+    self, execute_timed_lease, read_boiler_sample, read_circuits, restore,
+    setpoint_mask_for_folder, NativeState,
 };
 use crate::transport::{DeviceSession, ZontTransport};
 use climate_core::backend::{
@@ -176,46 +176,24 @@ impl<T: ZontTransport> HeatingBackend for ZontBackend<T> {
                 let mut device = DeviceSession::new(&self.api, &self.site, &self.zont, true);
                 let _room = device.check(now, false, Some(&lay))?;
                 let slot = now.div_euclid(600) * 600;
-                let mut pending = s.clone();
-                pending.slot = Some(slot);
-                pending.desired = Some(desired);
-                pending.sent = Some(now);
                 let lease_secs = duration_secs.clamp(120, 600);
                 let duration_mins = ((lease_secs + 59) / 60).clamp(2, 10);
-                let mut before_send = |current: i64| -> Result<()> {
-                    s.slot = Some(slot);
-                    s.desired = Some(desired);
-                    s.sent = Some(current);
-                    s.until = Some(current + duration_mins * 60);
-                    s.confirmed = None;
-                    s.bus = None;
-                    s.standby = None;
-                    s.mismatch = None;
-                    s.reached = None;
-                    s.diagnostic = None;
-                    s.ack = Some(false);
-                    s.restored_at = None;
-                    s.return_since = None;
-                    s.message = "Проверяю таймер ZONT".into();
-                    persist(&s)
-                };
-                let sent = timed_pair_with_prior(
+                let sent = execute_timed_lease(
+                    &mut s,
                     &device,
-                    &pending,
+                    now,
+                    slot,
+                    desired,
                     mid,
-                    &mut || true,
-                    &mut before_send,
-                    None,
                     duration_mins,
+                    None,
+                    &mut || true,
+                    &mut persist,
                 )?;
                 if !sent {
                     s.message = "Перед отправкой изменились условия. Команда отменена".into();
                     persist(&s)?;
-                    return Ok(Self::state_to_lease(&s));
                 }
-                let (ca, cb, ccs) = confirm_mode(&mut s, &device, mid)?;
-                inspect_lease(&mut s, &device, now, &ca, &cb, &ccs)?;
-                persist(&s)?;
                 Ok(Self::state_to_lease(&s))
             }
         }

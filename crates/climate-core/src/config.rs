@@ -39,10 +39,22 @@ pub enum ClimateError {
     Sql(#[from] rusqlite::Error),
     #[error("HTTP error: {0}")]
     Http(String),
+    #[error("Transient HTTP error: {0}")]
+    TransientHttp(String),
+    #[error("Cloud timeout: {0}")]
+    CloudTimeout(String),
     #[error("Hot water demand active")]
     HotWaterDemand,
     #[error("{0}")]
     Validation(String),
+}
+
+impl ClimateError {
+    /// Returns true only for transient network/cloud timeouts safe for bounded read-only retry.
+    #[inline]
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::CloudTimeout(_) | Self::TransientHttp(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ClimateError>;

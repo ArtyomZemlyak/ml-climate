@@ -1131,6 +1131,40 @@ const RU_TO_EN={
  "Нагрев запрещён настройками":"Heating disabled in permissions",
  "Пауза запрещена настройками":"Early shutoff disabled in permissions",
  "Задание на шине (котёл в паузе/антицикле)":"Setpoint confirmed on bus (boiler anti-cycling standby)",
+ "Задание подтверждено по шине":"Setpoint confirmed on OpenTherm bus",
+ "Пауза подтверждена по шине":"Hold-off confirmed on OpenTherm bus",
+ "ZONT принял режим. Проверяю задание на шине":"ZONT accepted mode; verifying OpenTherm bus",
+ "Приоритет горячей воды":"Hot water (DHW) has priority",
+ "Приоритет горячей воды. Запрос ML приостановлен":"Hot water (DHW) active; ML command paused",
+ "Нет связи с контроллером. Коррекция выключена":"Lost link to ZONT; automation paused",
+ "Нет связи с контроллером. Команды остановлены":"Lost link to ZONT; commands stopped",
+ "Жду подтверждения режимов от устройства":"Waiting for mode confirmation from controller",
+ "Устройство на связи. Необходимо сверить расписание":"Controller online; schedule verification required",
+ "Нет подтверждения показаний ZONT. Команды приостановлены":"ZONT telemetry unverified; commands paused",
+ "Проверьте память ZONT. Команды приостановлены":"Check ZONT flash memory; commands paused",
+ "Прямая подача остановлена. Проверьте контуры и расписание в ZONT":"Direct control stopped; verify ZONT circuits & schedule",
+ "Режим изменён вручную. Приоритет у владельца":"Mode changed manually; owner has priority",
+ "Жду подтверждения возврата расписания от ZONT":"Waiting for ZONT schedule return confirmation",
+ "Проверяю возврат после неподтверждённой команды":"Verifying clean schedule return after unconfirmed command",
+ "Проверяю возврат после таймаута ZONT (автовозобновление через 12 мин)":"Verifying clean return after ZONT cloud timeout (auto-resumes in 12 min)",
+ "Таймаут облака ZONT. Возвращаю расписание (автовозобновление через 12 мин)":"ZONT cloud timeout; restoring schedule (auto-resumes in 12 min)",
+ "Расписание подтверждено. Автовозобновление на следующем шаге":"Schedule verified; auto-resuming on next check",
+ "Автовозобновление после чистого возврата ZONT":"Auto-resumed after clean ZONT schedule verification",
+ "Расписание восстановлено. Водяной контур отключён":"Native schedule restored; virtual circuit parked",
+ "Расписание восстановлено. Прямая подача остановлена до проверки":"Schedule restored; direct control locked until verified",
+ "Временный таймаут облака ZONT. Повторю проверку":"Transient ZONT cloud timeout; retrying check",
+ "Временный сбой связи ZONT. Повторяю проверку аренды":"Transient ZONT link blip; retrying lease check",
+ "Временный сбой ZONT при возврате. Повторяю возврат":"Transient ZONT blip during return; retrying",
+ "Временный сбой ZONT при контроле возврата. Повторю проверку":"Transient ZONT blip during return watch; retrying",
+ "Управление отключено. Работает расписание":"Automation off; native schedule active",
+ "Прямое управление отключено":"Direct supply control disabled",
+ "Прямая подача выключена. Работает расписание":"Direct supply off; native schedule active",
+ "Возвращаю расписание":"Returning to native schedule",
+ "Перед отправкой изменились условия. Команда отменена":"Conditions changed before send; command cancelled",
+ "Заявка принята. Ожидаю проверку ZONT":"Request accepted; waiting for ZONT check",
+ "ML и RL ждут данные. Работает расписание":"Waiting for fresh ML/RL data; schedule active",
+ "ML и RL ждут непрерывную историю. Работает расписание":"Waiting for continuous history; schedule active",
+ "Нет свежих показаний ZONT":"No fresh ZONT telemetry",
  "Ошибка чтения native.json":"Error reading native.json",
 };
 const HUMAN_RU={
@@ -1145,6 +1179,9 @@ const HUMAN_RU={
  "Защита ML: риск переохлаждения. Работает расписание":"Защита отменила остановку (риск остыть) — работает ZONT",
  "Проверяю таймер ZONT":"Проверяем, что ZONT принял команду на 10 мин",
  "Задание на шине (котёл в паузе/антицикле)":"Котёл подтвердил уставку на шине (пауза горелки / антицикл)",
+ "Проверяю возврат после таймаута ZONT (автовозобновление через 12 мин)":"Облако ZONT подвисло — проверяем чистый возврат (автоматика вернётся через 12 мин)",
+ "Таймаут облака ZONT. Возвращаю расписание (автовозобновление через 12 мин)":"Облако ZONT не ответило вовремя — возвращаем расписание (автовозобновление через 12 мин)",
+ "Временный таймаут облака ZONT. Повторю проверку":"Краткий таймаут облака ZONT — скоро проверим снова",
 };
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const trBackend=msg=>typeof msg!=="string"?msg:(lang==="en"?(RU_TO_EN[msg]||msg):(HUMAN_RU[msg]||msg));
@@ -1773,6 +1810,8 @@ function renderStatus(x){
   ownerHeadline=T.ownOff; ctrlLayer=T.layerOff; ctrlPill=T.pillOff; ctrlTone="bad";
  }else if(s.alarm){
   ownerHeadline=T.ownAlarm; ctrlLayer=T.layerAlarm; ctrlPill=T.pillAlarm; ctrlTone="bad";
+ }else if(s.until&&(s.returning||!s.enabled)){
+  ownerHeadline=T.ownAlarm; ctrlLayer=T.returning; ctrlPill=T.returning; ctrlTone="warn";
  }else if(s.until){
   ownerHeadline=s.desired?T.ownHeat(fmt(s.desired)):T.ownPause;
   ctrlLayer=T.layerLease(clock(s.until));

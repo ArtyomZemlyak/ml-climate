@@ -808,6 +808,35 @@ function makeHarness({ search = "", storage = {} } = {}) {
     assert.doesNotMatch(el.get("nlmsScoreRows").innerHTML, /<b>/);
   }
 
+  // 8. Verify Returning authority banner (warn, never green active heat) + EN/RU cloud-timeout translations
+  {
+    const hRet = makeHarness();
+    const { elements: el, device: dev, origin: org, context: ctx, content: txt } = hRet;
+    dev.automation.native = {
+      revision: 9,
+      prepared: true,
+      enabled: false,
+      alarm: false,
+      returning: true,
+      desired: 48,
+      sent: org - 30,
+      until: org + 570,
+      ack: false,
+      checked: Math.floor(Date.now() / 1000),
+      link: "verified",
+      message: "Проверяю возврат после таймаута ZONT (автовозобновление через 12 мин)",
+      temperatures: [36, 40, 44, 48, 50, 56],
+    };
+    await vm.runInContext("refresh()", ctx);
+    assert.equal(txt("pill"), "Returning");
+    assert.match(el.get("pill").className, /\bwarn\b/);
+    assert.equal(txt("nativeStatus"), "Returning");
+    assert.match(txt("reason"), /ZONT cloud timeout \(auto-resumes in 12 min\)/);
+    el.get("langRu").onclick();
+    assert.equal(txt("pill"), "Возврат к ZONT");
+    assert.match(txt("reason"), /автоматика вернётся через 12 мин/);
+  }
+
   console.log("All ml-climate web portal & simulator tests passed (EN + RU)");
 })().catch(err => {
   console.error(err);

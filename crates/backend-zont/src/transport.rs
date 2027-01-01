@@ -37,6 +37,15 @@ fn read_json_bounded(resp: ureq::Response) -> std::result::Result<Value, Bounded
 
 fn extract_history_response(v: &Value, ident: i64, kinds: &[&str]) -> Result<Value> {
     if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+        let code = v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .filter(|s| !s.is_empty());
+        if code.is_some_and(|c| c.eq_ignore_ascii_case("timeout")) {
+            return Err(ClimateError::CloudTimeout(
+                "ZONT declined history request: timeout".into(),
+            ));
+        }
         return Err(ClimateError::Validation(
             "ZONT declined history request".into(),
         ));
@@ -111,7 +120,8 @@ impl ZontHttpClient {
         }
         let agent_fast = ureq::AgentBuilder::new()
             .redirects(0)
-            .timeout(Duration::from_secs(12))
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(18))
             .build();
         let agent_hist = ureq::AgentBuilder::new()
             .redirects(0)
@@ -178,30 +188,38 @@ impl ZontHttpClient {
                         ));
                     }
                     Err(BoundedJsonError::Io(e)) => {
-                        last_err = Some(ClimateError::Http(e.to_string()));
+                        last_err = Some(ClimateError::TransientHttp(e.to_string()));
                         if attempt == 3 {
                             break;
                         }
                         std::thread::sleep(Duration::from_secs(10 * (1u64 << attempt)));
                     }
                     Err(BoundedJsonError::Json(e)) => {
-                        if e.is_eof() && attempt < 3 {
-                            last_err = Some(ClimateError::Json(e));
-                            std::thread::sleep(Duration::from_secs(10 * (1u64 << attempt)));
-                            continue;
+                        if e.is_eof() {
+                            last_err = Some(ClimateError::TransientHttp(e.to_string()));
+                            if attempt < 3 {
+                                std::thread::sleep(Duration::from_secs(10 * (1u64 << attempt)));
+                                continue;
+                            }
+                            break;
                         }
                         return Err(ClimateError::Json(e));
                     }
                 },
                 Err(ureq::Error::Status(code, _)) => {
-                    last_err = Some(ClimateError::Http(format!("HTTP {code}")));
-                    if attempt == 3 || !matches!(code, 429 | 500 | 502 | 503 | 504) {
+                    let retryable = matches!(code, 429 | 500 | 502 | 503 | 504);
+                    last_err = Some(if retryable {
+                        ClimateError::TransientHttp(format!("HTTP {code}"))
+                    } else {
+                        ClimateError::Http(format!("HTTP {code}"))
+                    });
+                    if attempt == 3 || !retryable {
                         break;
                     }
                     std::thread::sleep(Duration::from_secs(10 * (1u64 << attempt)));
                 }
                 Err(e) => {
-                    last_err = Some(ClimateError::Http(e.to_string()));
+                    last_err = Some(ClimateError::TransientHttp(e.to_string()));
                     if attempt == 3 {
                         break;
                     }
@@ -234,7 +252,13 @@ impl ZontTransport for ZontHttpClient {
                 .set("X-ZONT-Token", &self.token)
                 .call(),
         }
-        .map_err(|e| ClimateError::Http(e.to_string()))?;
+        .map_err(|e| match e {
+            ureq::Error::Transport(_) => ClimateError::TransientHttp(e.to_string()),
+            ureq::Error::Status(429 | 500 | 502 | 503 | 504, _) => {
+                ClimateError::TransientHttp(e.to_string())
+            }
+            other => ClimateError::Http(other.to_string()),
+        })?;
 
         let x: Value = match read_json_bounded(resp) {
             Ok(v) => v,
@@ -243,7 +267,12 @@ impl ZontTransport for ZontHttpClient {
                     "HTTP response exceeded 16 MiB limit".into(),
                 ));
             }
-            Err(BoundedJsonError::Io(e)) => return Err(ClimateError::Http(e.to_string())),
+            Err(BoundedJsonError::Io(e)) => {
+                return Err(ClimateError::TransientHttp(e.to_string()));
+            }
+            Err(BoundedJsonError::Json(e)) if e.is_eof() => {
+                return Err(ClimateError::TransientHttp(e.to_string()));
+            }
             Err(BoundedJsonError::Json(e)) => return Err(ClimateError::Json(e)),
         };
         if x.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -251,6 +280,9 @@ impl ZontTransport for ZontHttpClient {
                 .get("error")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty());
+            if err.is_some_and(|code| code.eq_ignore_ascii_case("timeout")) {
+                return Err(ClimateError::CloudTimeout("ZONT declined: timeout".into()));
+            }
             return Err(ClimateError::Validation(match err {
                 Some(code) => format!("ZONT declined: {code}"),
                 None => "ZONT declined".into(),

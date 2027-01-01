@@ -11,7 +11,7 @@
 - **Offline training:** Minimal Python + NumPy (`numpy>=1.26` only, zero PyTorch/GPU) trainer (`--version 2` or `--version 3`) and 18-scenario stress evaluator in [`tools/`](tools/README.md).
 
 > **Full Documentation (GitHub Pages):** https://artyomzemlyak.github.io/ml-climate/
-> ([Tutorials](docs/tutorials.html) · [How-To Guides](docs/how-to.html) · [Explanation](docs/explanation.html) · [Reference](docs/reference.html) · [13 Production Field Lessons](docs/troubleshooting.html))
+> ([Tutorials](docs/tutorials.html) · [How-To Guides](docs/how-to.html) · [Explanation](docs/explanation.html) · [Reference](docs/reference.html) · [14 Production Field Lessons](docs/troubleshooting.html))
 
 ---
 
@@ -99,7 +99,7 @@ Open `http://127.0.0.1:8766/` in your browser (or `http://127.0.0.1:8766/?lang=r
 | `web/` | Bilingual (`EN / RU`) live dashboard (`portal.html`) with live Online RL diagnostics, 24h schedule simulator (`schedule.html`, `replay.js`), and Node.js contract tests (`test-portal.js`). |
 | `tools/` | Offline NumPy RL v2/v3 trainer (`train_policy.py`), 18-scenario stress evaluator (`evaluate_policy.py`), and automated secret/PII scanner (`check_no_leaks.py`). |
 | `deploy/` | Parameterized `systemd` service, 2-minute backup restore timer, weekly shadow retrain timer, and Caddy reverse-proxy templates. |
-| `docs/` | Complete static GitHub Pages documentation site (Diátaxis framework + 13 production field lessons). |
+| `docs/` | Complete static GitHub Pages documentation site (Diátaxis framework + 14 production field lessons). |
 
 ---
 
@@ -114,7 +114,7 @@ node web/test-portal.js
 python tools/check_no_leaks.py
 ```
 
-Before deploying to real hardware, read [SECURITY.md](SECURITY.md), keep `http.bind_host` on `127.0.0.1`, start in `--read-only` shadow mode, and review the [13 Real-World Heating & ZONT Field Lessons](docs/troubleshooting.html).
+Before deploying to real hardware, read [SECURITY.md](SECURITY.md), keep `http.bind_host` on `127.0.0.1`, start in `--read-only` shadow mode, and review the [14 Real-World Heating & ZONT Field Lessons](docs/troubleshooting.html).
 
 ## License
 
