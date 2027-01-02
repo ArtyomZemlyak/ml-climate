@@ -742,13 +742,17 @@ pub fn project_inertia_plan(
         };
     }
     let end = n - 1;
+    let active_now = z.status[end] > 0.5;
     let supply = z.cs[end];
-    if z.dhw[end] > 0.0 || !(z.duty[end] + supply + z.water[end]).is_finite() {
+    if z.dhw[end] > 0.0
+        || !(z.duty[end] + z.water[end]).is_finite()
+        || (active_now && !supply.is_finite())
+    {
         return InertiaPlanResult::Blocked {
             blocked: "telemetry".into(),
         };
     }
-    if z.call[end] > 0.0 && (supply < 31.0 || z.water[end] - supply > 12.0) {
+    if active_now && z.call[end] > 0.0 && (supply < 20.0 || z.water[end] - supply > 12.0) {
         return InertiaPlanResult::Blocked {
             blocked: "supply".into(),
         };
@@ -1069,6 +1073,59 @@ impl LearningState {
             last: None,
         }
     }
+
+    fn is_sane(&self) -> bool {
+        if self.version != 1 || self.at < 0 || self.learned < 0 || self.skipped < 0 {
+            return false;
+        }
+        for (k, wt) in &self.weights {
+            if !matches!(k.as_str(), "1" | "3" | "6") || !wt.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+        }
+        for (k, &(cnt, a, b, c)) in &self.metrics {
+            if !matches!(k.as_str(), "1" | "3" | "6")
+                || cnt < 0
+                || !a.is_finite()
+                || !b.is_finite()
+                || !c.is_finite()
+            {
+                return false;
+            }
+        }
+        for q in &self.queue {
+            if !matches!(q.key.as_str(), "1" | "3" | "6")
+                || !q.features.iter().all(|v| v.is_finite())
+                || !q.target.is_finite()
+                || !q.values.iter().all(|v| v.is_finite())
+                || !q.base_val.is_none_or(|v| v.is_finite())
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn load_learning_state_or_reset(path: &Path) -> LearningState {
+    match read_json_opt::<LearningState>(path) {
+        Ok(Some(st)) if st.is_sane() => st,
+        Ok(Some(_)) => {
+            eprintln!(
+                "Warning: resetting invalid thermal learning state at {}",
+                path.display()
+            );
+            LearningState::new_state()
+        }
+        Ok(None) => LearningState::new_state(),
+        Err(e) => {
+            eprintln!(
+                "Warning: resetting corrupt thermal learning state at {}: {e}",
+                path.display()
+            );
+            LearningState::new_state()
+        }
+    }
 }
 
 /// Advance online inertia calibration state atomically.
@@ -1102,47 +1159,32 @@ pub fn live_tick(
     if !legacy_hold.iter().all(|v| v.is_finite()) || !v2_hold.iter().all(|v| v.is_finite()) {
         return Err(ClimateError::Validation("Non-finite hold forecast".into()));
     }
-    let state_path = folder.join("thermal-learning-v1.json");
-    let mut state: LearningState =
-        read_json_opt(&state_path)?.unwrap_or_else(LearningState::new_state);
-
-    if state.version != 1 || stamp <= 0 || stamp % 600 != 0 || stamp < state.at {
+    if stamp <= 0 || stamp % 600 != 0 {
         return Err(ClimateError::Validation(
             "Wrong learning state or timestamp".into(),
         ));
     }
-    for (k, wt) in &state.weights {
-        if !matches!(k.as_str(), "1" | "3" | "6") || !wt.iter().all(|v| v.is_finite()) {
-            return Err(ClimateError::Validation(
-                "Invalid weights in thermal learning state".into(),
-            ));
-        }
+    let state_path = folder.join("thermal-learning-v1.json");
+    let mut state = load_learning_state_or_reset(&state_path);
+    for h in ["1", "3", "6"] {
+        state.weights.entry(h.to_string()).or_insert([0.0; 6]);
+        state
+            .metrics
+            .entry(h.to_string())
+            .or_insert((0, 0.0, 0.0, 0.0));
     }
-    for (k, &(cnt, a, b, c)) in &state.metrics {
-        if !matches!(k.as_str(), "1" | "3" | "6")
-            || cnt < 0
-            || !a.is_finite()
-            || !b.is_finite()
-            || !c.is_finite()
+
+    if stamp < state.at {
+        if state.at - stamp <= 3600
+            && let Some(last) = state.last
         {
-            return Err(ClimateError::Validation(
-                "Invalid metrics in thermal learning state".into(),
-            ));
+            return Ok(last);
         }
-    }
-    for q in &state.queue {
-        if !matches!(q.key.as_str(), "1" | "3" | "6")
-            || !q.features.iter().all(|v| v.is_finite())
-            || !q.target.is_finite()
-            || !q.values.iter().all(|v| v.is_finite())
-            || !q.base_val.is_none_or(|v| v.is_finite())
-        {
-            return Err(ClimateError::Validation(
-                "Invalid queue entry in thermal learning state".into(),
-            ));
-        }
-    }
-    if stamp == state.at
+        // Large backward jump (or bogus future state.at): clear pending queue and resume cleanly.
+        state.queue.clear();
+        state.at = 0;
+        state.last = None;
+    } else if stamp == state.at
         && let Some(last) = state.last
     {
         return Ok(last);
@@ -1156,7 +1198,9 @@ pub fn live_tick(
     let mut future = Vec::with_capacity(state.queue.len());
     for q in state.queue.drain(..) {
         if q.due > stamp {
-            future.push(q);
+            if q.due <= stamp.saturating_add(21_600) {
+                future.push(q);
+            }
             continue;
         }
         let h: usize = match q.key.as_str() {
@@ -1189,7 +1233,8 @@ pub fn live_tick(
         let clean_rd = z.r[start..]
             .iter()
             .zip(&z.duty[start..])
-            .all(|(&r, &d)| (r + d).is_finite());
+            .all(|(&r, &d)| (r + d).is_finite())
+            && z.r[start..].windows(2).all(|w| (w[1] - w[0]).abs() <= 0.6);
         if q.due != stamp || !clean_u || !clean_dhw || !clean_rd {
             state.skipped += 1;
             continue;
@@ -1263,6 +1308,10 @@ pub fn live_tick(
             values: [legacy_hold[idx], base, pred],
             base_val: Some(val),
         });
+    }
+    if state.queue.len() > 128 {
+        let drop_n = state.queue.len() - 128;
+        state.queue.drain(0..drop_n);
     }
 
     let mut scores = BTreeMap::new();
@@ -1424,5 +1473,17 @@ mod tests {
             "h=6 NLMS steady-state retention must remain >84% of +0.05 bias, got {}",
             wt6[0]
         );
+
+        // 4. Corrupt thermal-learning-v1.json self-heals via load_learning_state_or_reset
+        let tmp = std::env::temp_dir().join(format!(
+            "ml_climate_nlms_heal_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, "{truncated corrupt").unwrap();
+        let healed = load_learning_state_or_reset(&tmp);
+        assert_eq!(healed.version, 1);
+        assert_eq!(healed.at, 0);
+        assert!(healed.is_sane());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

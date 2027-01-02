@@ -736,14 +736,14 @@ fn cmd_daemon(args: &[String]) {
         let client_obs = Arc::clone(&client);
         let mut models_obs = loaded_models;
         let mdir_obs = mdir.clone();
-        let mut last_v3_mtime: Option<std::time::SystemTime> = [
+        let mut last_v3_sig: Option<(u64, std::time::SystemTime)> = [
             mdir_obs.join("heat/supply-v3.json"),
             mdir_obs.join("supply-v3.json"),
         ]
         .into_iter()
         .find(|p| p.is_file())
         .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok());
+        .and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
         let site_obs = site.clone();
         let zont_obs = zont.clone();
         let folder_obs = folder.clone();
@@ -751,11 +751,12 @@ fn cmd_daemon(args: &[String]) {
         let obs_hb_bg = Arc::clone(&obs_hb);
         std::thread::spawn(move || loop {
             obs_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
-            if models_obs.reload_actor_v3_if_changed(&mdir_obs, &mut last_v3_mtime) {
+            if models_obs.reload_actor_v3_if_changed(&mdir_obs, &mut last_v3_sig) {
                 eprintln!(
-                    "{} Hot-reloaded validated supply-v3.json from {}",
+                    "{} Hot-reloaded actor policy from {} (active v{})",
                     site_obs.format_local_minute(unix_now()),
-                    mdir_obs.display()
+                    mdir_obs.display(),
+                    models_obs.active_actor().map(|a| a.version).unwrap_or(0)
                 );
             }
             let profile = read_schedule(&state_obs, &site_obs);

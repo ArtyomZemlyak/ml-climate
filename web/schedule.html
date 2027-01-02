@@ -248,7 +248,8 @@ function plot() {
   get("prev").disabled = day === 0;
   get("next").disabled = day === DAYS - 1;
   const svg = get("chart");
-  const W = Math.max(290, svg.clientWidth || 860);
+  const W = Math.max(290, Math.round(svg.getBoundingClientRect?.().width || svg.clientWidth || 860));
+  lastChartW = W;
   const H = 280;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   const vals = b.flatMap((r, i) => [r.goal - 0.5, r.goal + 0.5, r.command, r.room, a[i].room]);
@@ -278,10 +279,15 @@ function plot() {
     get("cursorInfo").textContent = tr().cursor(clock(i), fmt(r.goal, 1), fmt(r.command, 1), fmt(a[i].room), fmt(r.room));
   }
   point(selected);
-  svg.onpointermove = e => {
-    selected = clamp(Math.floor(((e.clientX - svg.getBoundingClientRect().left - 40) * 24) / (W - 52)), 0, 23);
+  const onPointer = e => {
+    const rect = svg.getBoundingClientRect();
+    const scaleX = W / (rect.width || W);
+    const svgX = (e.clientX - rect.left) * scaleX;
+    selected = clamp(Math.floor(((svgX - 40) * 24) / (W - 52)), 0, 23);
     point(selected);
   };
+  svg.onpointermove = onPointer;
+  svg.onpointerdown = onPointer;
   get("hourly").innerHTML = b
     .map(
       (r, i) =>
@@ -311,6 +317,18 @@ get("csv").onclick = () => {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
-window.onresize = plot;
+let resizeRaf = 0;
+let lastChartW = 0;
+window.onresize = () => {
+  const svg = get("chart");
+  const curW = Math.max(290, Math.round(svg?.getBoundingClientRect?.().width || svg?.clientWidth || 0));
+  if (!curW || curW === lastChartW) return;
+  lastChartW = curW;
+  if (resizeRaf) return;
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    plot();
+  });
+};
 applyLang();
 </script></html>

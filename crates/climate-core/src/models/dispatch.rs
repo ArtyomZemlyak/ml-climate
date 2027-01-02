@@ -568,14 +568,15 @@ pub fn project(
         future[k][0] += air_diff * decay12[k];
     }
     let valid_status = z.status[end] == 0.0 || z.status[end] == 1.0;
+    let active_now = z.status[end] > 0.5;
     if !state.iter().all(|v| v.is_finite())
         || !air_diff.is_finite()
         || !future.iter().all(|r| r.iter().all(|v| v.is_finite()))
         || z.dhw[end] != 0.0
         || !valid_status
         || !(5.0 < state[5] && state[5] < 65.0)
-        || !(31.0..=63.0).contains(&z.pza[end])
-        || !z.cs[end].is_finite()
+        || !(15.0..=70.0).contains(&z.pza[end])
+        || (active_now && !z.cs[end].is_finite())
         || !z.r[end - 6].is_finite()
     {
         return DispatchOutput::Blocked {
@@ -583,11 +584,12 @@ pub fn project(
         };
     }
     state[6] = z.status[end];
+    let cs_now = if active_now { z.cs[end] } else { 0.0 };
     let mut goals = [0.0; 37];
     for k in 0..37 {
         goals[k] = goal_at(schedule, tz_offset_hours, stamp + 600 * (k as i64));
     }
-    match solve(fit, state, &future, &goals, z.cs[end], true, band, pza_curve) {
+    match solve(fit, state, &future, &goals, cs_now, true, band, pza_curve) {
         Some((pza, water_shadow)) => DispatchOutput::Ready {
             at: stamp,
             band,

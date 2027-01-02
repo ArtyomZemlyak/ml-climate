@@ -659,5 +659,42 @@ fn prune_predictions_journal_and_read_cache_invalidation() {
     let b2: Value = serde_json::from_str(r2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(b2["series"].as_array().unwrap().len(), 2);
 
+    // Verify record_once self-heals a corrupt '\n'-terminated tail line (archives to partial.log,
+    // truncates it, and appends the fresh valid record cleanly).
+    let heal_dir = temp_dir("journal_corrupt_tail");
+    let heal_jpath = heal_dir.join("predictions.jsonl");
+    let t1 = keep_ts2;
+    let t2 = keep_ts2 + 600;
+    std::fs::write(
+        &heal_jpath,
+        format!("{{\"origin\":\"{}\"}}\n{{\"corrupt_json\0\0\n", fmt_iso(t1)),
+    )
+    .expect("write corrupt tail");
+    let mut frame = json!({
+        "mode": "live",
+        "origin": fmt_iso(t2),
+        "checked": t2 + 15,
+        "forecast": [{"h": 3, "value": 23.4, "error": 0.2}, {"h": 6, "value": 23.5, "error": 0.3}],
+        "phase6": 23.4,
+        "prev": [23.4, -10.0, 23.0, 24.0],
+        "current": [23.4, -10.0, 23.0, 24.0],
+        "outlook": [{"forecast": -10.0, "weather": [5.0, 50.0, 0.0, 0.0, 0.0]}],
+        "weights": [[1.0, 0.0]],
+        "thresholds": [0.1, 0.2],
+        "values": [23.4, -10.0, 23.0, 24.0]
+    });
+    let written = ml_climate::observer::record_once(&heal_dir, &mut frame, [23.0; 24], true)
+        .expect("record_once must self-heal corrupt newline-terminated tail");
+    assert!(written);
+    let healed = std::fs::read_to_string(&heal_jpath).unwrap();
+    assert_eq!(healed.lines().count(), 2);
+    assert!(
+        healed.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()),
+        "all retained lines must be valid JSON"
+    );
+    let partial = std::fs::read_to_string(heal_dir.join("partial.log")).unwrap();
+    assert!(partial.contains("corrupt_json"));
+    let _ = std::fs::remove_dir_all(&heal_dir);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

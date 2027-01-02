@@ -571,11 +571,19 @@ fn model_bundle_prefers_valid_v3_ignores_invalid_v3_and_hot_reloads() {
     });
     std::thread::sleep(std::time::Duration::from_millis(20));
     save_json_atomic(&dir.join("supply-v3.json"), &ok_v3).unwrap();
-    let mut last_mtime = None;
-    assert!(bundle.reload_actor_v3_if_changed(&dir, &mut last_mtime));
+    let mut last_sig = None;
+    assert!(bundle.reload_actor_v3_if_changed(&dir, &mut last_sig));
     assert_eq!(bundle.active_actor().unwrap().version, 3);
     // Repeated check without file change returns false
-    assert!(!bundle.reload_actor_v3_if_changed(&dir, &mut last_mtime));
+    assert!(!bundle.reload_actor_v3_if_changed(&dir, &mut last_sig));
+    // Removing supply-v3.json cleanly falls back to supply-v2.json
+    std::fs::remove_file(dir.join("supply-v3.json")).unwrap();
+    assert!(bundle.reload_actor_v3_if_changed(&dir, &mut last_sig));
+    assert_eq!(bundle.active_actor().unwrap().version, 2);
+    // Re-adding restores v3
+    save_json_atomic(&dir.join("supply-v3.json"), &ok_v3).unwrap();
+    assert!(bundle.reload_actor_v3_if_changed(&dir, &mut last_sig));
+    assert_eq!(bundle.active_actor().unwrap().version, 3);
 
     // Also verify 16-corner gap recovery end-to-end with v3 actor + OnlinePlantRls
     let site = SiteConfig::default_sim();

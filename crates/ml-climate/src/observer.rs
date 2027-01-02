@@ -129,7 +129,7 @@ pub fn rolling_estimate(
         };
         let hour = local_hour(tz_offset_hours, last_ts);
         match transition_scenarios(fit, &hourly, &w, hour, &prof, stepped) {
-            Ok(sc) => {
+            Ok(sc) if !sc.is_empty() => {
                 out.insert("transition_v1".into(), serde_json::to_value(&sc).unwrap());
                 out.insert(
                     "transition_model".into(),
@@ -137,7 +137,7 @@ pub fn rolling_estimate(
                 );
                 out.insert("profile".into(), json!(prof));
             }
-            Err(_) => {
+            _ => {
                 out.insert(
                     "transition_warning".into(),
                     json!("Сценарии расписания недоступны."),
@@ -287,7 +287,7 @@ pub fn evaluate_local_snapshot(
         }
         Err(_) => {
             let mut found = None;
-            for age in 1..=3 {
+            for age in 1..=36 {
                 if let Ok(w) = fetch_or_load_weather_docs(
                     folder,
                     &site.weather,
@@ -372,15 +372,18 @@ pub fn evaluate_local_snapshot(
                 let hist = coverage(&z, last_ts);
                 let complete = hist.complete;
                 result.insert("thermal_history".into(), serde_json::to_value(&hist)?);
-                let has_transition = result.get("transition_v1").and_then(|v| {
-                    serde_json::from_value::<BTreeMap<String, TransitionRow>>(v.clone()).ok()
-                });
+                let has_transition = result
+                    .get("transition_v1")
+                    .and_then(|v| {
+                        serde_json::from_value::<BTreeMap<String, TransitionRow>>(v.clone()).ok()
+                    })
+                    .unwrap_or_default();
                 let weather_pair = weather_grid_from_docs(&weather_docs, last_ts, &stamps);
                 let mut latest_rls: Option<OnlinePlantRls> = None;
-                if let Some(trans) = has_transition
-                    && complete == 216
-                    && models.direct.is_some()
-                    && models.plant_coef.is_some()
+                if complete == 216
+                    && (models.rls_coef().is_some() || models.plant_coef.is_some())
+                    && (models.direct.is_some()
+                        || (models.inertia.is_some() && models.active_actor().is_some()))
                 {
                     match &weather_pair {
                         Ok((w_grid, w_ts)) => {
@@ -391,7 +394,7 @@ pub fn evaluate_local_snapshot(
                                 &z,
                                 w_grid,
                                 w_ts,
-                                &trans,
+                                &has_transition,
                                 models,
                                 air_band,
                                 &sched,
@@ -1033,17 +1036,68 @@ pub fn record_once(
         fp.set_len(start + cut as u64)?;
         tail.truncate(cut);
     }
-    if !tail.is_empty()
-        && let Some(last_line) = tail.split(|&b| b == b'\n').rfind(|l| !l.is_empty())
-    {
-        let last_val: Value = serde_json::from_slice(last_line)?;
-        if last_val
-            .get("origin")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            >= origin_str.as_str()
-        {
-            return Ok(false);
+    // Scan backward over complete `\n`-terminated lines in `tail`, archiving and truncating any
+    // corrupt `\n`-terminated tail line (e.g. NUL bytes from abrupt power loss) instead of
+    // permanently wedging predictions.jsonl appends.
+    let min_complete_start = if start > 0 {
+        tail.iter().position(|&b| b == b'\n').map(|p| p + 1)
+    } else {
+        Some(0)
+    };
+    let origin_ts = parse_iso_timestamp(&origin_str).ok();
+    let mut truncated = false;
+    while !tail.is_empty() {
+        let Some(floor_idx) = min_complete_start else {
+            break;
+        };
+        if tail.len() <= floor_idx {
+            break;
+        }
+        let without_nl = tail.strip_suffix(b"\n").unwrap_or(&tail);
+        let line_start = without_nl
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        if line_start < floor_idx {
+            break;
+        }
+        let last_line = &without_nl[line_start..];
+        if last_line.is_empty() {
+            fp.set_len(start + line_start as u64)?;
+            tail.truncate(line_start);
+            truncated = true;
+            continue;
+        }
+        match serde_json::from_slice::<Value>(last_line) {
+            Ok(last_val) if last_val.is_object() => {
+                let last_origin = last_val
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let already_recorded = match (parse_iso_timestamp(last_origin).ok(), origin_ts) {
+                    (Some(last_t), Some(cur_t)) => last_t >= cur_t,
+                    _ => last_origin >= origin_str.as_str(),
+                };
+                if already_recorded {
+                    if truncated {
+                        fp.sync_all()?;
+                    }
+                    return Ok(false);
+                }
+                break;
+            }
+            _ => {
+                let mut bad = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(folder.join("partial.log"))?;
+                bad.write_all(last_line)?;
+                bad.write_all(b"\n")?;
+                fp.set_len(start + line_start as u64)?;
+                tail.truncate(line_start);
+                truncated = true;
+            }
         }
     }
     fp.seek(SeekFrom::End(0))?;
@@ -1108,37 +1162,6 @@ pub fn update_once<T: ZontTransport>(
                             );
                         }
                     }
-                    // Daily storage hygiene: prune old SQLite (>180d), forecast archives (>95d),
-                    // and compact oversized predictions.jsonl (>6 MiB -> trailing 35d).
-                    let prune_stamp = folder.join("last-prune.txt");
-                    let need_prune = fs::metadata(&prune_stamp)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.elapsed().ok())
-                        .map(|d| d.as_secs() > 86_400)
-                        .unwrap_or(true);
-                    if need_prune {
-                        let mut prune_ok = true;
-                        if let Err(e) = prune_old_points(folder, 180, now_ts) {
-                            prune_ok = false;
-                            eprintln!(
-                                "{} Prune points.sqlite failed: {e}",
-                                format_local_minute(site.timezone_offset_hours, now_ts)
-                            );
-                        }
-                        let _ = prune_old_forecasts(folder, 95, now_ts);
-                        if let Err(e) = prune_predictions_journal(&journal_path, 35, now_ts) {
-                            prune_ok = false;
-                            eprintln!(
-                                "{} Prune predictions.jsonl failed: {e}",
-                                format_local_minute(site.timezone_offset_hours, now_ts)
-                            );
-                        }
-                        if prune_ok {
-                            let _ =
-                                write_bytes_atomic(&prune_stamp, format!("{now_ts}\n").as_bytes());
-                        }
-                    }
                 }
             }
         }
@@ -1154,6 +1177,41 @@ pub fn update_once<T: ZontTransport>(
                     json!("Не удалось сохранить расчёт. Проверьте журнал и свободное место."),
                 );
                 obj.remove("simulated_setting");
+            }
+        }
+    }
+    // Daily storage hygiene decoupled from transition_v1/record_once so SQLite (>180d),
+    // forecast archives (>95d), and predictions.jsonl (>6 MiB -> 35d) stay bounded even during
+    // telemetry gaps or journal recovery.
+    if persist {
+        let now_ts = unix_now();
+        let prune_stamp = folder.join("last-prune.txt");
+        let need_prune = fs::metadata(&prune_stamp)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs() > 86_400)
+            .unwrap_or(true);
+        if need_prune {
+            let journal_path = folder.join("predictions.jsonl");
+            let mut prune_ok = true;
+            if let Err(e) = prune_old_points(folder, 180, now_ts) {
+                prune_ok = false;
+                eprintln!(
+                    "{} Prune points.sqlite failed: {e}",
+                    format_local_minute(site.timezone_offset_hours, now_ts)
+                );
+            }
+            let _ = prune_old_forecasts(folder, 95, now_ts);
+            if let Err(e) = prune_predictions_journal(&journal_path, 35, now_ts) {
+                prune_ok = false;
+                eprintln!(
+                    "{} Prune predictions.jsonl failed: {e}",
+                    format_local_minute(site.timezone_offset_hours, now_ts)
+                );
+            }
+            if prune_ok {
+                let _ = write_bytes_atomic(&prune_stamp, format!("{now_ts}\n").as_bytes());
             }
         }
     }
@@ -1622,6 +1680,7 @@ pub fn prune_predictions_journal(journal_path: &Path, keep_days: i64, now: i64) 
 struct ScoreFrame {
     checked: i64,
     hour: u8,
+    minute: u8,
     room: Option<f64>,
     target: Option<f64>,
     short: [Option<f64>; 3],
@@ -1675,6 +1734,11 @@ pub fn score_transfer(journal_path: &Path, since: Option<i64>) -> Result<Value> 
             .get(11..13)
             .and_then(|s| s.parse::<u8>().ok())
             .unwrap_or(0);
+        let minute = origin
+            .get(14..16)
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|&m| m < 60)
+            .unwrap_or(0);
         let short_obj = r.get("short");
         let short = [
             short_obj.and_then(|m| m.get("1")).and_then(|v| v.as_f64()),
@@ -1721,6 +1785,7 @@ pub fn score_transfer(journal_path: &Path, since: Option<i64>) -> Result<Value> 
             ScoreFrame {
                 checked: value_i64_lenient(r.get("checked")).unwrap_or(-1),
                 hour,
+                minute,
                 room: vals.and_then(|a| a.first()).and_then(|v| v.as_f64()),
                 target: vals.and_then(|a| a.get(2)).and_then(|v| v.as_f64()),
                 short,
@@ -1842,11 +1907,17 @@ fn compare_plan(frames: &BTreeMap<i64, ScoreFrame>, hi: usize, h: i64) -> Value 
             && let Some(profile) = f.profile
         {
             let hour = f.hour as usize;
-            let planned: Vec<f64> = (0..steps).map(|j| profile[(hour + j / 6) % 24]).collect();
-            if observed
-                .iter()
-                .zip(planned.iter())
-                .all(|(&o, &p)| (o - p).abs() <= 0.05)
+            let start_min = hour * 60 + (f.minute as usize);
+            let planned: Vec<f64> = (0..steps)
+                .map(|j| profile[((start_min + j * 10) / 60) % 24])
+                .collect();
+            let model_planned_match = (0..steps)
+                .all(|j| (planned[j] - profile[(hour + j / 6) % 24]).abs() <= 0.05);
+            if model_planned_match
+                && observed
+                    .iter()
+                    .zip(planned.iter())
+                    .all(|(&o, &p)| (o - p).abs() <= 0.05)
             {
                 prof_s.push(base);
                 prof_m.push(prof_v - actual);

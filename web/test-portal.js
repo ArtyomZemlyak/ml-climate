@@ -476,7 +476,7 @@ function makeHarness({ search = "", storage = {} } = {}) {
     enabled: false,
     link: "verified",
     last_received: origin,
-    checked: Math.floor(Date.now() / 1000),
+    checked: origin,
     memory: 84,
     observed: { room: 23.1, room_at: origin - 60, dhw: 50, target: 24, outside: -10.8, boiler_room: 28.7 },
     boiler_sample: { at: origin - 24, request: 51, flow: 51.4, flame: true, ch: true, fault: false, dhw: false },
@@ -1027,6 +1027,28 @@ function makeHarness({ search = "", storage = {} } = {}) {
     await vm.runInContext("refresh()", ctx);
     await new Promise(r => setTimeout(r, 15));
     assert.ok(vm.runInContext("points.length", ctx) > 0, "refresh() must retry plot() when points is empty");
+
+    // Wave 4 portal hardening: partial heat_shadow payload must NOT crash renderStatus or fake offline,
+    // and new Wave 3 backend messages translate cleanly to English
+    dev.heat_shadow = {
+      flow: 44.0,
+      pza: 50.0,
+      prediction: { 1: null, 3: { hold: 23.2 } },
+      inertia: { hold: null, water_10min: 44.0, updates: 1, skipped: 0, scores: { 1: { n: 3, mae: null } } },
+    };
+    dev.automation.native.alarm = false;
+    dev.automation.healthy = true;
+    await vm.runInContext("refresh()", ctx);
+    assert.notEqual(txt("zontPill"), "Server offline", "partial heat_shadow must never fake Server offline");
+    assert.equal(txt("actualScores"), "");
+    assert.equal(
+      vm.runInContext(`trBackend("Заявка устарела и отменена")`, ctx),
+      "Pending request expired and was cancelled"
+    );
+    assert.equal(
+      vm.runInContext(`trBackend("Запуск отменён: нет разрешения на прямое управление")`, ctx),
+      "Start cancelled: direct control permission disabled"
+    );
   }
 
   console.log("All ml-climate web portal & simulator tests passed (EN + RU)");

@@ -268,12 +268,8 @@ pub fn calculate_with_rls(
         || (z.r[216] - z.r[215]).abs() > 0.6
         || !(safety.room_min_c < z.r[216] && z.r[216] < safety.room_max_c)
         || !(5.0 < z.water[216] && z.water[216] < 65.0)
-        || !(31.0..=63.0).contains(&z.pza[216])
-        || !(if z.status[216] == 1.0 {
-            (30.0..=70.0).contains(&z.cs[216])
-        } else {
-            (15.0..=70.0).contains(&z.cs[216])
-        })
+        || !(15.0..=70.0).contains(&z.pza[216])
+        || (z.status[216] == 1.0 && !(30.0..=70.0).contains(&z.cs[216]))
         || z.u[216] != expected_goal
     {
         return None;
@@ -294,7 +290,7 @@ pub fn calculate_with_rls(
     let r = z.r[216];
     let water = z.water[216];
     let active = z.status[216];
-    let cs = z.cs[216];
+    let cs = if active > 0.5 { z.cs[216] } else { 0.0 };
 
     let known_lag = z.r[210].is_finite() && complete >= 7;
     let lag_pair = if known_lag {

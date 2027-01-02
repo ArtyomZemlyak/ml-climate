@@ -341,7 +341,7 @@ pub fn build_grid(
     let r = asof_slice(&raw[9], stamps, 1200);
     let air = asof_slice(&raw[7], stamps, 900);
     let u = asof_slice(&raw[10], stamps, 36 * 3600);
-    let b = asof_slice(&raw[8], stamps, 180);
+    let b = asof_slice(&raw[8], stamps, 1800);
     let mut status = asof_slice(&raw[11], stamps, 36 * 3600);
 
     if let Some(wr) = water_request {
@@ -466,7 +466,7 @@ pub fn load_measurements_window(
             1800
         };
         let rows = query_series(&db, path, stamps[0] - age, stamp)?;
-        if rows.is_empty() {
+        if rows.is_empty() && key != "rml" {
             return Err(ClimateError::Validation(format!("Missing channel {key}")));
         }
         raw[idx] = rows;

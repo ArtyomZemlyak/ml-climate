@@ -30,10 +30,70 @@ fn weather_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
             .timeout(Duration::from_secs(25))
+            .max_idle_connections(0)
             .redirects(0)
             .build()
     })
+}
+
+fn fetch_open_meteo_json(agent: &ureq::Agent, url: &str) -> Result<Value> {
+    for attempt in 0..2 {
+        match agent.get(url).call() {
+            Ok(resp) => {
+                let status = resp.status();
+                if !(200..300).contains(&status) {
+                    if attempt == 0 {
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                    return Err(ClimateError::TransientHttp(format!(
+                        "Open-Meteo HTTP {status}"
+                    )));
+                }
+                match read_bounded(resp.into_reader(), MAX_WEATHER_BYTES, "Open-Meteo response") {
+                    Ok(body) => match serde_json::from_slice::<Value>(&body) {
+                        Ok(doc) => return Ok(doc),
+                        Err(e) if attempt == 0 => {
+                            let _ = e;
+                            std::thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    },
+                    Err(e) if attempt == 0 => {
+                        let _ = e;
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                let transient = code == 429 || code == 408 || code >= 500;
+                if transient && attempt == 0 {
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                return Err(if transient {
+                    ClimateError::TransientHttp(format!("Open-Meteo HTTP {code}"))
+                } else {
+                    ClimateError::Http(format!("Open-Meteo HTTP {code}"))
+                });
+            }
+            Err(ureq::Error::Transport(e)) => {
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                return Err(ClimateError::TransientHttp(e.to_string()));
+            }
+        }
+    }
+    Err(ClimateError::TransientHttp(
+        "Open-Meteo retries exhausted".into(),
+    ))
 }
 
 fn read_bounded(reader: impl Read, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
@@ -249,11 +309,27 @@ fn build_forcing_timeline(hours: &[i64]) -> Result<Vec<i64>> {
     Ok((first..=last).collect())
 }
 
+/// Build `[temp, wind, cloud, se, nw]` hourly rows for an exact `timeline` of unix hours from in-memory docs.
+pub fn forcing_exact_from_docs(docs: &[Value; 2], timeline: &[i64]) -> Result<Vec<[f64; 5]>> {
+    let meteo = weather_doc(&docs[0], &METEO_KEYS, timeline)?;
+    let nw = weather_doc(&docs[1], &[SOLAR_KEY], timeline)?;
+    let mut out = Vec::with_capacity(timeline.len());
+    for i in 0..timeline.len() {
+        out.push([meteo[0][i], meteo[1][i], meteo[2][i], meteo[3][i], nw[0][i]]);
+    }
+    Ok(out)
+}
+
 /// Build `[temp, wind, cloud, se, nw]` hourly rows for `[hours[0] ..= hours.last() + 24]` from in-memory docs.
 pub fn forcing_from_docs(docs: &[Value; 2], hours: &[i64]) -> Result<Vec<[f64; 5]>> {
     let timeline = build_forcing_timeline(hours)?;
-    let meteo = weather_doc(&docs[0], &METEO_KEYS, &timeline)?;
-    let nw = weather_doc(&docs[1], &[SOLAR_KEY], &timeline)?;
+    forcing_exact_from_docs(docs, &timeline)
+}
+
+/// Build `[temp, wind, cloud, se, nw]` hourly rows for an exact `timeline` of unix hours from disk files.
+pub fn forcing_exact(folder: &Path, timeline: &[i64]) -> Result<Vec<[f64; 5]>> {
+    let meteo = weather_file(&folder.join("meteo.json"), &METEO_KEYS, timeline)?;
+    let nw = weather_file(&folder.join("northwest.json"), &[SOLAR_KEY], timeline)?;
     let mut out = Vec::with_capacity(timeline.len());
     for i in 0..timeline.len() {
         out.push([meteo[0][i], meteo[1][i], meteo[2][i], meteo[3][i], nw[0][i]]);
@@ -264,13 +340,7 @@ pub fn forcing_from_docs(docs: &[Value; 2], hours: &[i64]) -> Result<Vec<[f64; 5
 /// Build `[temp, wind, cloud, se, nw]` hourly rows for `[hours[0] ..= hours.last() + 24]`.
 pub fn forcing(folder: &Path, hours: &[i64]) -> Result<Vec<[f64; 5]>> {
     let timeline = build_forcing_timeline(hours)?;
-    let meteo = weather_file(&folder.join("meteo.json"), &METEO_KEYS, &timeline)?;
-    let nw = weather_file(&folder.join("northwest.json"), &[SOLAR_KEY], &timeline)?;
-    let mut out = Vec::with_capacity(timeline.len());
-    for i in 0..timeline.len() {
-        out.push([meteo[0][i], meteo[1][i], meteo[2][i], meteo[3][i], nw[0][i]]);
-    }
-    Ok(out)
+    forcing_exact(folder, &timeline)
 }
 
 /// Build Open-Meteo query URL from `WeatherConfig`.
@@ -287,6 +357,27 @@ pub fn open_meteo_url(cfg: &WeatherConfig, azimuth: i32, hourly_keys: &[&str]) -
     )
 }
 
+fn read_cached_weather_docs(path: &Path) -> Result<[Value; 2]> {
+    let raw = read_bounded(
+        GzDecoder::new(File::open(path)?),
+        MAX_WEATHER_BYTES,
+        "weather archive",
+    )?;
+    let mut parsed: Value = serde_json::from_slice(&raw)?;
+    let docs_arr = parsed
+        .get_mut("docs")
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(|| ClimateError::Validation("Expected two facade forecast docs".into()))?;
+    if docs_arr.len() != 2 {
+        return Err(ClimateError::Validation(
+            "Expected two facade forecast docs".into(),
+        ));
+    }
+    let d1 = docs_arr.pop().unwrap();
+    let d0 = docs_arr.pop().unwrap();
+    Ok([d0, d1])
+}
+
 /// Fetch or load cached Open-Meteo forecast for `origin` (unix hour), returning `(forcing, [meteo_doc, nw_doc])`.
 /// When `allow_writes` is false, performs ZERO filesystem writes (`forecast-*.json.gz`, `meteo.json`, `northwest.json`).
 pub fn fetch_or_load_weather_docs(
@@ -296,76 +387,6 @@ pub fn fetch_or_load_weather_docs(
     cached_hour: Option<i64>,
     allow_writes: bool,
 ) -> Result<(Vec<[f64; 5]>, [Value; 2])> {
-    let key_hour = cached_hour.unwrap_or(origin);
-    let gz_name = format!("forecast-{key_hour}.json.gz");
-    let path = folder.join(&gz_name);
-
-    let mut fetched_fresh = false;
-    let docs: [Value; 2] = if path.is_file() {
-        let raw = read_bounded(
-            GzDecoder::new(File::open(&path)?),
-            MAX_WEATHER_BYTES,
-            "weather archive",
-        )?;
-        let mut parsed: Value = serde_json::from_slice(&raw)?;
-        let docs_arr = parsed
-            .get_mut("docs")
-            .and_then(|v| v.as_array_mut())
-            .ok_or_else(|| ClimateError::Validation("Expected two facade forecast docs".into()))?;
-        if docs_arr.len() != 2 {
-            return Err(ClimateError::Validation(
-                "Expected two facade forecast docs".into(),
-            ));
-        }
-        let d1 = docs_arr.pop().unwrap();
-        let d0 = docs_arr.pop().unwrap();
-        [d0, d1]
-    } else {
-        if cached_hour.is_some() {
-            return Err(ClimateError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Cached forecast missing",
-            )));
-        }
-        let agent = weather_agent();
-        let mut fetched = Vec::with_capacity(2);
-        let [az0, az1] = weather_cfg.facade_azimuths;
-        for (azimuth, names) in [(az0, METEO_KEYS.as_slice()), (az1, &[SOLAR_KEY][..])] {
-            let url = open_meteo_url(weather_cfg, azimuth, names);
-            let resp = agent
-                .get(&url)
-                .call()
-                .map_err(|e| ClimateError::Http(e.to_string()))?;
-            let body = read_bounded(resp.into_reader(), MAX_WEATHER_BYTES, "Open-Meteo response")?;
-            let mut doc: Value = serde_json::from_slice(&body)?;
-            for section in ["hourly", "hourly_units"] {
-                if let Some(obj) = doc.get_mut(section).and_then(|v| v.as_object_mut()) {
-                    for &k in names {
-                        let short = k.strip_suffix("_previous_day1").unwrap_or(k);
-                        if let Some(v) = obj.remove(short) {
-                            obj.insert(k.to_string(), v);
-                        }
-                    }
-                }
-            }
-            fetched.push(doc);
-        }
-        let d1 = fetched.pop().unwrap();
-        let d0 = fetched.pop().unwrap();
-        let docs = [d0, d1];
-        if allow_writes {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            let payload = serde_json::to_vec(&json!({ "received": now, "docs": &docs }))?;
-            write_gzip_atomic(folder, &gz_name, &payload)?;
-            let _ = prune_old_forecasts(folder, 95, now);
-        }
-        fetched_fresh = true;
-        docs
-    };
-
     let h_start = origin
         .checked_sub(24)
         .ok_or_else(|| ClimateError::Validation("Weather origin underflow".into()))?;
@@ -373,7 +394,76 @@ pub fn fetch_or_load_weather_docs(
         .checked_add(1)
         .ok_or_else(|| ClimateError::Validation("Weather origin overflow".into()))?;
     let hours: Vec<i64> = (h_start..=h_end).collect();
-    let grid = forcing_from_docs(&docs, &hours)?;
+
+    let key_hour = cached_hour.unwrap_or(origin);
+    let gz_name = format!("forecast-{key_hour}.json.gz");
+    let path = folder.join(&gz_name);
+
+    let mut fetched_fresh = false;
+    let cached_valid = if path.is_file() {
+        match read_cached_weather_docs(&path)
+            .and_then(|docs| forcing_from_docs(&docs, &hours).map(|grid| (grid, docs)))
+        {
+            Ok(pair) => Some(pair),
+            Err(e) if cached_hour.is_some() => return Err(e),
+            Err(e) => {
+                eprintln!(
+                    "Warning: cached weather archive {} failed validation ({e}); refetching",
+                    path.display()
+                );
+                None
+            }
+        }
+    } else if cached_hour.is_some() {
+        return Err(ClimateError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Cached forecast missing",
+        )));
+    } else {
+        None
+    };
+
+    let (grid, docs) = match cached_valid {
+        Some(pair) => pair,
+        None => {
+            let agent = weather_agent();
+            let mut fetched = Vec::with_capacity(2);
+            let [az0, az1] = weather_cfg.facade_azimuths;
+            for (azimuth, names) in [(az0, METEO_KEYS.as_slice()), (az1, &[SOLAR_KEY][..])] {
+                let url = open_meteo_url(weather_cfg, azimuth, names);
+                let mut doc = fetch_open_meteo_json(agent, &url)?;
+                for section in ["hourly", "hourly_units"] {
+                    if let Some(obj) = doc.get_mut(section).and_then(|v| v.as_object_mut()) {
+                        for &k in names {
+                            let short = k.strip_suffix("_previous_day1").unwrap_or(k);
+                            if let Some(v) = obj.remove(short) {
+                                obj.insert(k.to_string(), v);
+                            }
+                        }
+                    }
+                }
+                fetched.push(doc);
+            }
+            let d1 = fetched.pop().unwrap();
+            let d0 = fetched.pop().unwrap();
+            let docs = [d0, d1];
+            // Validate strictly BEFORE writing any cache file so a bad Open-Meteo response
+            // can never poison forecast-<hour>.json.gz or overwrite healthy meteo.json.
+            let grid = forcing_from_docs(&docs, &hours)?;
+            if allow_writes {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                let payload = serde_json::to_vec(&json!({ "received": now, "docs": &docs }))?;
+                write_gzip_atomic(folder, &gz_name, &payload)?;
+                let _ = prune_old_forecasts(folder, 95, now);
+            }
+            fetched_fresh = true;
+            (grid, docs)
+        }
+    };
+
     if allow_writes
         && (fetched_fresh
             || !folder.join("meteo.json").is_file()
@@ -440,10 +530,12 @@ fn validate_grid_bounds(stamp: i64, stamps: &[i64]) -> Result<(i64, i64, i64)> {
         ));
     }
     let h0 = stamps[0].div_euclid(3600);
-    let h_end = stamp
-        .div_euclid(3600)
-        .checked_add(1)
-        .ok_or_else(|| ClimateError::Validation("Weather hour overflow".into()))?;
+    // Only require the exact hourly bracket needed to interpolate up to `end_ts = stamp + 6h`,
+    // instead of demanding an unused +24h tail (extends offline weather archive runway by ~18h).
+    let h_end = end_ts
+        .checked_add(3599)
+        .ok_or_else(|| ClimateError::Validation("Weather hour overflow".into()))?
+        .div_euclid(3600);
     let hour_span = h_end
         .checked_sub(h0)
         .ok_or_else(|| ClimateError::Validation("Weather hour overflow".into()))?;
@@ -520,7 +612,7 @@ pub fn weather_grid_from_docs(
 ) -> Result<(Vec<[f64; 5]>, Vec<i64>)> {
     let (h0, h_end, end_ts) = validate_grid_bounds(stamp, stamps)?;
     let hours: Vec<i64> = (h0..=h_end).collect();
-    let hourly = forcing_from_docs(docs, &hours)?;
+    let hourly = forcing_exact_from_docs(docs, &hours)?;
     interpolate_weather_grid(&hourly, h0, end_ts, stamps)
 }
 
@@ -532,7 +624,7 @@ pub fn weather_grid(
 ) -> Result<(Vec<[f64; 5]>, Vec<i64>)> {
     let (h0, h_end, end_ts) = validate_grid_bounds(stamp, stamps)?;
     let hours: Vec<i64> = (h0..=h_end).collect();
-    let hourly = forcing(folder, &hours)?;
+    let hourly = forcing_exact(folder, &hours)?;
     interpolate_weather_grid(&hourly, h0, end_ts, stamps)
 }
 

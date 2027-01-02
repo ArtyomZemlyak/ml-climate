@@ -306,6 +306,9 @@ pub fn recommend_with_rls(
     {
         return blocked("telemetry");
     }
+    if crate::models::online_rl::is_room_sensor_flatlined_at(z, w, n - 1, &coef) {
+        return blocked("sensor_flatline");
+    }
 
     let mut obs = 0.0;
     for j in 0..36 {

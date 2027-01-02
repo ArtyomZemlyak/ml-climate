@@ -821,6 +821,7 @@ const I18N={
   draftUnsaved:"Draft not yet written to controller.", sending:"Sending request…",
   errBusy:"Supervisor is busy. Retry in a few seconds.", errChanged:"State changed. Refreshing.",
   errUnavail:"Action unavailable right now. Check controller link and master switch.",
+  errReadOnly:"Server is in read-only mode.", errStorage:"Server storage error. Check disk space and logs.",
   errRejected:"Request rejected.", errNoResp:"Server did not respond. Check status before retrying.",
   confirmArm:"Arm direct control to start automatically once history is complete?",
   confirmBands:(a,b)=>`Write air hysteresis ±${a}C and boiler hysteresis ${b}C to the controller?`,
@@ -1041,6 +1042,7 @@ const I18N={
   draftUnsaved:"Черновик ещё не записан в контроллер.", sending:"Отправляю заявку…",
   errBusy:"Регулятор занят. Повторите через несколько секунд.", errChanged:"Состояние изменилось. Обновляю данные.",
   errUnavail:"Операция сейчас недоступна. Проверьте связь с ZONT и общий рубильник.",
+  errReadOnly:"Сервер работает в режиме только чтения.", errStorage:"Ошибка хранилища на сервере. Проверьте диск и логи.",
   errRejected:"Заявка отклонена.", errNoResp:"Сервер не ответил. Проверьте статус перед повтором.",
   confirmArm:"Включить ожидание накопления данных? После набора истории запустится прямая подача.",
   confirmBands:(a,b)=>`Записать в контроллер гистерезис воздуха ±${a}C и котла ${b}C?`,
@@ -1269,6 +1271,8 @@ const RU_TO_EN={
  "Подача · состояние не подтверждено":"Water circuit · state unconfirmed",
  "Нет запаса памяти для сохранения настроек":"Insufficient controller memory to save settings",
  "Ожидание первого опроса ZONT.":"Waiting for the first ZONT poll.",
+ "Заявка устарела и отменена":"Pending request expired and was cancelled",
+ "Запуск отменён: нет разрешения на прямое управление":"Start cancelled: direct control permission disabled",
 };
 const HUMAN_RU={
  "RL выбрал паузу. Запрос уже снят":"Модель: греть не нужно, котёл уже выключен",
@@ -1455,7 +1459,7 @@ if($("hystDetails"))$("hystDetails").ontoggle=()=>{if($("hystArrow"))$("hystArro
 if($("weightsDetails"))$("weightsDetails").ontoggle=()=>{if($("weightsArrow"))$("weightsArrow").textContent=$("weightsDetails").open?"▴":"▾"};
 
 let enabled=false,sending=false,serial=0;
-let nativeState=null,nativeDraft=null,nativeReady=false,directReady=false;
+let nativeState=null,nativeDraft=null,nativeReady=false,directReady=false,directNoticeRev=null;
 let savedOptions=null,draftChanged=false,editConflict=false,settingsOnline=false,pendingRevision=null;
 const optionInputs=["bandChoice","allowBoth","allowHeat","allowPause"];
 
@@ -1501,7 +1505,7 @@ function drawSchedule(sched,nowEpoch){
  }
 }
 
-function drawNative(a,active,stale,gap,hasRecovery,passive=false,isSim=false){
+function drawNative(a,active,stale,gap,hasRecovery,passive=false,isSim=false,nowSec=Date.now()/1000){
  const T=tr(), s=nativeState=a.native;
  if(!s){
   setPill("nativeStatus",passive?T.permReadOnly:T.noData,passive?"info":"warn");
@@ -1511,11 +1515,16 @@ function drawNative(a,active,stale,gap,hasRecovery,passive=false,isSim=false){
   if($("nativeHelp"))$("nativeHelp").textContent=isSim?"":passive?T.layerReadOnly:"";
   return;
  }
- const fresh=!!s.checked&&Math.abs(Date.now()/1000-s.checked)<750&&(!s.link||s.link==="verified");
+ const refNow=Number.isFinite(nowSec)?nowSec:Date.now()/1000;
+ const fresh=!!s.checked&&Math.abs(refNow-s.checked)<750&&(!s.link||s.link==="verified");
  const busy=!!(s.pending||s.stage), direct=!!(s.enabled||s.until||s.armed);
  const conflict=nativeDraft!==null&&nativeDraft!==s.revision;
  nativeReady=!!(!passive&&fresh&&!stale&&!gap&&!busy&&!direct&&!sending);
  directReady=!!(!passive&&fresh&&!stale&&(!gap||hasRecovery)&&!busy&&!direct&&!sending);
+ if(!sending&&!s.pending&&$("directNotice")&&$("directNotice").textContent&&directNoticeRev!==null&&directNoticeRev!==s.revision){
+  $("directNotice").textContent="";
+  directNoticeRev=null;
+ }
 
  if(passive)setPill("nativeStatus",T.permReadOnly,"info");
  else if(s.alarm)setPill("nativeStatus",T.blocked,"bad");
@@ -1604,16 +1613,26 @@ async function nativeCommand(action){
  sending=true;serial++;editButtons();
  for(const k of ["directBtn","nativeSave","airNative","boilerNative","nativeReset"])$(k).disabled=true;
  noticeEl.textContent=T.sending;
+ if(noticeEl===$("directNotice"))directNoticeRev=null;
+ let keepDirectNotice=false;
  try{
   const r=await fetch("api/automation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({native}),signal:AbortSignal.timeout(9000)});
   const body=await r.json();
   if(!r.ok){
-   noticeEl.textContent=({busy:T.errBusy,changed:T.errChanged,unavailable:T.errUnavail})[body.error]||T.errRejected;
+   noticeEl.textContent=({busy:T.errBusy,changed:T.errChanged,unavailable:T.errUnavail,readonly:T.errReadOnly,storage:T.errStorage})[body.error]||T.errRejected;
+   keepDirectNotice=noticeEl===$("directNotice");
    return;
   }
   nativeDraft=null;noticeEl.textContent="";
- }catch{noticeEl.textContent=T.errNoResp}
- finally{sending=false;await refresh()}
+ }catch{
+  noticeEl.textContent=T.errNoResp;
+  keepDirectNotice=noticeEl===$("directNotice");
+ }
+ finally{
+  sending=false;
+  await refresh();
+  if(keepDirectNotice)directNoticeRev=nativeState?.revision??null;
+ }
 }
 
 function drawSettings(a,active,stale,passive=false){
@@ -1657,7 +1676,7 @@ $("saveSettings").onclick=async()=>{
   const res=await fetch("api/automation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({settings}),signal:AbortSignal.timeout(9000)});
   const body=await res.json();
   if(!res.ok){
-   $("settingsMsg").textContent=({busy:T.errBusy,changed:T.errChanged,unavailable:T.errUnavail})[body.error]||T.errRejected;
+   $("settingsMsg").textContent=({busy:T.errBusy,changed:T.errChanged,unavailable:T.errUnavail,readonly:T.errReadOnly,storage:T.errStorage})[body.error]||T.errRejected;
    return;
   }
   if(!body.settings||["band","heat","pause"].some(k=>settings[k]!==body.settings[k]))throw Error();
@@ -1740,7 +1759,7 @@ function drawModel(x,a,stale,ot,passive=false){
   $("historyBox").hidden=true;
  }
 
- if(disp){
+ if(disp&&!disp.blocked){
   setPill("modelBadge",T.badgeFull,"good");
   const ml=disp.water_shadow, vote=disp.actor;
   $("dispatch").textContent=describe(ml);
@@ -1911,7 +1930,10 @@ function renderStatus(x){
  else if(s.link==="unverified")setPill("zontPill",T.ctrlCheck,"warn");
  else setPill("zontPill",T.ctrlOnline,"good");
 
- const p=a.pilot, expired=!!(p&&Number.isFinite(p.end)&&Date.now()/1000>=p.end-720);
+ const hbFresh=a.healthy&&Number.isFinite(a.heartbeat)?a.heartbeat:null;
+ const chkFresh=!x.stale&&Number.isFinite(x.checked)?x.checked:null;
+ const nowSec=hbFresh!==null&&chkFresh!==null?Math.max(hbFresh,chkFresh):(hbFresh??chkFresh??Date.now()/1000);
+ const p=a.pilot, expired=!!(p&&Number.isFinite(p.end)&&nowSec>=p.end-720);
  const active=!!(enabled&&(!p||(!expired&&!p.stop)));
  const observing=!!(active&&a.settings&&!a.settings.heat&&!a.settings.pause);
 
@@ -1971,21 +1993,26 @@ function renderStatus(x){
  const originSec=typeof x.origin==="string"?Date.parse(x.origin)/1000:NaN;
  drawSchedule(x.schedule,originSec);
  drawSettings(a,active,ctrlStale,passive);
- drawNative(a,active,ctrlStale,gap,hasRecovery,passive,x.backend==="sim");
+ drawNative(a,active,ctrlStale,gap,hasRecovery,passive,x.backend==="sim",nowSec);
  drawModel(x,a,modelStale,ot,passive);
 
  const heat=modelStale?null:x.heat_shadow, plan=heat?.scenario;
- $("thermal").innerHTML=heat?.prediction?[1,3,6].map(hr=>`<div><small>${T.inH(hr)}</small><b>${fmt(heat.prediction[hr].hold)}</b><small>${T.flameMin(Math.round(heat.prediction[hr].flame_minutes))}</small></div>`).join(""):`<small>${T.wait216}</small>`;
+ const hasPred=!!(heat?.prediction&&[1,3,6].some(hr=>Number.isFinite(heat.prediction[hr]?.hold)));
+ $("thermal").innerHTML=hasPred?[1,3,6].map(hr=>{
+  const row=heat.prediction[hr];
+  const flm=Number.isFinite(row?.flame_minutes)?T.flameMin(Math.round(row.flame_minutes)):"—";
+  return `<div><small>${T.inH(hr)}</small><b>${fmt(row?.hold)}</b><small>${flm}</small></div>`;
+ }).join(""):`<small>${T.wait216}</small>`;
  $("water").textContent=heat?T.flowPza(fmt(heat.flow),fmt(heat.pza)):"";
  $("scenario").textContent=plan?(plan.request_min?T.scenOn(plan.request_min,fmt(plan.supply_target),fmt(plan.simulated_1h)):T.scenOff(fmt(plan.simulated_1h))):"";
 
  const im=heat?.inertia, sc=im?.plan;
- $("adaptive").innerHTML=im?[1,3,6].map(hr=>`<div><small>${T.inH(hr)}</small><b>${fmt(im.hold[hr])}</b></div>`).join(""):`<small>${T.wait216}</small>`;
+ $("adaptive").innerHTML=im?[1,3,6].map(hr=>`<div><small>${T.inH(hr)}</small><b>${fmt(im.hold?.[hr])}</b></div>`).join(""):`<small>${T.wait216}</small>`;
  $("predictWater").textContent=!im?"":sc?.blocked?T.boilerOob:T.flow10(fmt(im.water_10min));
  $("online").textContent=im?T.onlineUpd(im.updates,im.skipped):"";
  $("newPlan").textContent=!sc?"":sc.blocked==="supply"?T.planHidden:sc.blocked?T.planNoData:T.planLine(sc.request_min,fmt(sc.supply_target),fmt(sc.simulated_1h));
  const paired=im?.scores?.["1"];
- $("actualScores").textContent=paired?.n?T.maeLine(paired.n,paired.mae[0].toFixed(3),paired.mae[2].toFixed(3)):"";
+ $("actualScores").textContent=paired?.n&&Array.isArray(paired.mae)&&Number.isFinite(paired.mae[0])&&Number.isFinite(paired.mae[2])?T.maeLine(paired.n,paired.mae[0].toFixed(3),paired.mae[2].toFixed(3)):"";
 
  const orl=x.online_rl||heat?.online_rl||null;
  if($("onlineRlCard")){
@@ -2012,13 +2039,12 @@ function renderStatus(x){
 
 async function refresh(){
  const seq=++serial;
+ const wasOffline=latest===null;
+ let x=null;
  try{
   const r=await fetch("api/status",{cache:"no-store",signal:AbortSignal.timeout(9000)});
   if(!r.ok)throw Error();
-  const x=await r.json();
-  if(seq!==serial)return;
-  latest=x;
-  renderStatus(x);
+  x=await r.json();
  }catch{
   if(seq!==serial)return;
   const T=tr();
@@ -2040,13 +2066,23 @@ async function refresh(){
   setPill("modelBadge",T.noConn,"bad");
   $("problem").textContent=T.alertConn;
   $("problem").className="alert bad";
+  renderGraph();
+  return;
+ }
+ if(seq!==serial)return;
+ latest=x;
+ if(wasOffline){plotFailCount=0;plotRetryAfter=0;plotAttemptedOrigin=null}
+ try{
+  renderStatus(x);
+ }catch(e){
+  if(typeof console!=="undefined"&&console.error)console.error("renderStatus error:",e);
  }
  const originTs=latest?.origin?Date.parse(latest.origin)/1000:NaN;
  const pageVisible=typeof document==="undefined"||!document.hidden;
  if(Number.isFinite(originTs)&&pageVisible){
   if(!points.length){
    if(Date.now()>=plotRetryAfter)void plot();
-  }else if(points.at(-1).t!==originTs&&plotAttemptedOrigin!==originTs){
+  }else if(points.at(-1).t!==originTs&&plotAttemptedOrigin!==originTs&&Date.now()>=plotRetryAfter){
    plotAttemptedOrigin=originTs;
    void plot();
   }else renderGraph();
@@ -2056,12 +2092,30 @@ async function refresh(){
 $("switch").onclick=async()=>{
  if(sending)return;
  if(enabled&&!confirm(tr().confirmDisableAll))return;
+ const T=tr(), noticeEl=$("directNotice")||$("nativeNotice");
  sending=true;serial++;$("switch").disabled=true;editButtons();
+ if(noticeEl===$("directNotice"))directNoticeRev=null;
+ let keepSwitchNotice=false;
  try{
   const r=await fetch("api/automation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:!enabled}),signal:AbortSignal.timeout(9000)});
-  if(!r.ok)throw Error();
- }catch{alert(tr().confirmFail)}
- finally{sending=false;await refresh()}
+  let body=null;
+  try{body=await r.json()}catch{}
+  if(!r.ok){
+   const msg=({busy:T.errBusy,changed:T.errChanged,unavailable:T.errUnavail,readonly:T.errReadOnly,storage:T.errStorage})[body?.error]||T.confirmFail;
+   if(noticeEl){noticeEl.textContent=msg;keepSwitchNotice=noticeEl===$("directNotice")}
+   else $("problem").textContent=msg;
+   return;
+  }
+  if(noticeEl)noticeEl.textContent="";
+ }catch{
+  if(noticeEl){noticeEl.textContent=T.confirmFail;keepSwitchNotice=noticeEl===$("directNotice")}
+  else $("problem").textContent=T.confirmFail;
+ }
+ finally{
+  sending=false;
+  await refresh();
+  if(keepSwitchNotice)directNoticeRev=nativeState?.revision??null;
+ }
 };
 
 const horizons=[1,3,6],hour=3600,step=600;
@@ -2102,6 +2156,7 @@ function compare(rows,issued,h,m){
  });
 }
 function renderGraph(){
+ if($("graphTip"))$("graphTip").hidden=true;
  if(!points.length)return;
  const T=tr(), end=points.at(-1).t, begin=end-24*hour;
  const rows=compare(points,archive,horizon,modelId);
@@ -2478,14 +2533,18 @@ function renderGraph(){
  show(selected===null?initial:pick(selected));
  graph.onpointermove=graph.onpointerdown=e=>{
   const rect=typeof graph.getBoundingClientRect==="function"?graph.getBoundingClientRect():{left:0,top:0,width};
-  const t=begin+((e.clientX||0)-rect.left-left)/span*30*hour;
+  const scaleX=width/(rect.width||width);
+  const svgX=((e.clientX||0)-rect.left)*scaleX;
+  const t=begin+(svgX-left)/span*30*hour;
   const r=pick(t);selected=r.t;show(r);
   const hit=e.target&&typeof e.target.closest==="function"?e.target.closest("[data-series]"):null;
   showGraphTip(hit?hit.getAttribute("data-series"):null,e,r,t);
  };
  graph.onpointerleave=e=>{
-  showGraphTip(null,null,null,NaN);
-  if(!e||e.pointerType==="mouse"){selected=null;show(initial)}
+  if(!e||e.pointerType==="mouse"){
+   showGraphTip(null,null,null,NaN);
+   selected=null;show(initial);
+  }
  };
  graph.onkeydown=e=>{
   if(!["ArrowLeft","ArrowRight"].includes(e.key))return;
@@ -2555,19 +2614,26 @@ function renderRlsGraph(rawHist){
   const cur=$("rlsCursor");
   if(cur)cur.innerHTML=`<path stroke="#9baeba" d="M${x} ${top}V${bottom}"/><circle cx="${x}" cy="${Yg(h.gain_hat)}" r="5" fill="${rlGreen}" stroke="white" stroke-width="1.8"/><circle cx="${x}" cy="${Yb(h.bias_hat)}" r="4.2" fill="${blue}" stroke="white" stroke-width="1.6"/>`;
  }
- showIdx(rlsSelected!==null?rlsSelected:n-1);
- box.onpointermove=box.onpointerdown=e=>{
-  const rel=(e.clientX-box.getBoundingClientRect().left-left)/span;
-  const idx=n===1?0:Math.round(Math.max(0,Math.min(1,rel))*(n-1));
-  rlsSelected=idx;showIdx(idx);
+ const resolveRlsIdx=()=>{
+  if(rlsSelected===null)return n-1;
+  const found=hist.findIndex(h=>h.stamp===rlsSelected);
+  return found>=0?found:n-1;
  };
- box.onpointerleave=e=>{if(e.pointerType==="mouse"){rlsSelected=null;showIdx(n-1)}};
+ showIdx(resolveRlsIdx());
+ box.onpointermove=box.onpointerdown=e=>{
+  const rect=typeof box.getBoundingClientRect==="function"?box.getBoundingClientRect():{left:0,width};
+  const scaleX=width/(rect.width||width);
+  const rel=(((e.clientX||0)-rect.left)*scaleX-left)/span;
+  const idx=n===1?0:Math.round(Math.max(0,Math.min(1,rel))*(n-1));
+  rlsSelected=hist[idx].stamp;showIdx(idx);
+ };
+ box.onpointerleave=e=>{if(!e||e.pointerType==="mouse"){rlsSelected=null;showIdx(n-1)}};
  box.onkeydown=e=>{
   if(!["ArrowLeft","ArrowRight"].includes(e.key))return;
   e.preventDefault();
-  const cur=rlsSelected!==null?rlsSelected:n-1;
+  const cur=resolveRlsIdx();
   const idx=Math.max(0,Math.min(n-1,cur+(e.key==="ArrowLeft"?-1:1)));
-  rlsSelected=idx;showIdx(idx);
+  rlsSelected=hist[idx].stamp;showIdx(idx);
  };
 }
 
@@ -2726,8 +2792,25 @@ for(const h of horizons)$("h"+h).onclick=()=>{
 };
 $("model").onchange=()=>{modelId=Number($("model").value);selected=null;renderGraph()};
 if(typeof ResizeObserver!=="undefined"){
- new ResizeObserver(()=>renderGraph()).observe($("graph"));
- if($("rlsGraph"))new ResizeObserver(()=>{if(activeTab==="learn"&&learningData)renderRlsGraph(learningData.rls_history||[])}).observe($("rlsGraph"));
+ let lastGraphW=0, graphResizeRaf=0;
+ new ResizeObserver(()=>{
+  const w=$("graph")?.clientWidth||0;
+  if(!w||w===lastGraphW)return;
+  lastGraphW=w;
+  if(graphResizeRaf)return;
+  graphResizeRaf=(typeof requestAnimationFrame==="function"?requestAnimationFrame:fn=>setTimeout(fn,16))(()=>{graphResizeRaf=0;renderGraph()});
+ }).observe($("graph"));
+ if($("rlsGraph")){
+  let lastRlsW=0, rlsResizeRaf=0;
+  new ResizeObserver(()=>{
+   if(activeTab!=="learn"||!learningData)return;
+   const w=$("rlsGraph")?.clientWidth||0;
+   if(!w||w===lastRlsW)return;
+   lastRlsW=w;
+   if(rlsResizeRaf)return;
+   rlsResizeRaf=(typeof requestAnimationFrame==="function"?requestAnimationFrame:fn=>setTimeout(fn,16))(()=>{rlsResizeRaf=0;if(activeTab==="learn"&&learningData)renderRlsGraph(learningData.rls_history||[])});
+  }).observe($("rlsGraph"));
+ }
 }
 
 async function plot(){
@@ -2743,34 +2826,65 @@ async function plot(){
     return {t:Date.parse(stamp)/1000,room:number(room),set:number(target)};
    }).filter(r=>Number.isFinite(r.t));
    if(!data.length)throw Error();
-   const [history,dec]=await Promise.all([
-    fetch("api/accuracy?series=1",options).then(resp=>resp.ok?resp.json():null).catch(()=>null),
-    fetch("api/decisions",options).then(resp=>resp.ok?resp.json():null).catch(()=>null)
+   const fetchAux=url=>fetch(url,options).then(async resp=>{
+    if(resp.ok)return {state:"ok",data:await resp.json()};
+    return {state:Number.isFinite(resp.status)&&resp.status>=500?"keep":"clear",data:null};
+   }).catch(()=>({state:"keep",data:null}));
+   const [historyRes,decRes]=await Promise.all([
+    fetchAux("api/accuracy?series=1"),
+    fetchAux("api/decisions")
    ]);
    points=data.filter(r=>r.t>=data.at(-1).t-24*hour);
-   archive=Array.isArray(history?.series)?new Map(history.series.map(r=>[r.t,r])):null;
-   decisions=Array.isArray(dec?.slots)?new Map(dec.slots.map(s=>[s.t,s])):null;
-   decisionSummary=dec?.summary||null;
+   if(historyRes.state==="ok"){
+    archive=Array.isArray(historyRes.data?.series)?new Map(historyRes.data.series.map(r=>[r.t,r])):null;
+   }else if(historyRes.state==="clear"){
+    archive=null;
+   }
+   if(decRes.state==="ok"){
+    decisions=Array.isArray(decRes.data?.slots)?new Map(decRes.data.slots.map(s=>[s.t,s])):null;
+    decisionSummary=decRes.data?.summary||null;
+   }else if(decRes.state==="clear"){
+    decisions=null;
+    decisionSummary=null;
+   }
    plotFailCount=0;plotRetryAfter=0;
    renderGraph();
   }catch{
    plotFailCount=Math.min(plotFailCount+1,4);
    plotRetryAfter=Date.now()+Math.min(300000,30000*(1<<(plotFailCount-1)));
-   points=[];archive=null;decisions=null;decisionSummary=null;
-   for(const id of ["graph","readout","mae","caveat","decisionSummary"]){const el=$(id);if(el)el.textContent=""}
-   if($("graphTip"))$("graphTip").hidden=true;
-   $("summary").textContent=tr().archUnavail;
+   plotAttemptedOrigin=null;
+   if(!points.length){
+    archive=null;decisions=null;decisionSummary=null;
+    for(const id of ["graph","readout","mae","caveat","decisionSummary"]){const el=$(id);if(el)el.textContent=""}
+    if($("graphTip"))$("graphTip").hidden=true;
+    $("summary").textContent=tr().archUnavail;
+   }else{
+    renderGraph();
+   }
   }finally{plotPromise=null}
  })();
  return plotPromise;
 }
 if(typeof document!=="undefined"&&typeof document.addEventListener==="function"){
+ document.addEventListener("pointerdown",e=>{
+  const tip=$("graphTip"), g=$("graph");
+  if(!tip||tip.hidden)return;
+  if(g&&typeof g.contains==="function"&&g.contains(e.target))return;
+  if(typeof tip.contains==="function"&&tip.contains(e.target))return;
+  tip.hidden=true;
+  if(g&&typeof g.querySelectorAll==="function"){
+   for(const el of g.querySelectorAll("[data-line]"))el.style.opacity="";
+  }
+ });
  document.addEventListener("visibilitychange",()=>{
-  if(!document.hidden&&activeTab==="learn"&&(!learningData||learningFailed||Date.now()-learningLoadedAt>60000))void loadLearning();
+  if(!document.hidden){
+   if(!sending)void refresh();
+   if(activeTab==="learn"&&(!learningData||learningFailed||Date.now()-learningLoadedAt>60000))void loadLearning();
+  }
  });
 }
 wireTooltips();
 applyStaticI18n();
 setTab(activeTab,false);
-refresh();plot();setInterval(()=>{if(!sending)refresh()},30000);setInterval(()=>{if(typeof document==="undefined"||!document.hidden){plotAttemptedOrigin=null;plot()}},300000);setInterval(()=>{if(activeTab==="learn"&&(typeof document==="undefined"||!document.hidden))loadLearning()},60000);
+refresh();plot();setInterval(()=>{if(!sending&&(typeof document==="undefined"||!document.hidden))refresh()},30000);setInterval(()=>{if(typeof document==="undefined"||!document.hidden){plotAttemptedOrigin=null;plot()}},300000);setInterval(()=>{if(activeTab==="learn"&&(typeof document==="undefined"||!document.hidden))loadLearning()},60000);
 </script></html>

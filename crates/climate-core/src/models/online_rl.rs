@@ -96,6 +96,68 @@ pub struct OnlineRlHistoryPoint {
     pub gas_24h: f64,
 }
 
+/// Detect a genuinely frozen/stuck room temperature sensor at grid index `end_idx` using
+/// physics-based net thermal drift: `r_max - r_min < 0.05 °C` across 18 contiguous non-DHW
+/// 10-minute steps (3 h) DESPITE a large expected temperature move (`|sum(dr_heat + dr_base)| >= 0.75 °C`).
+/// Normal steady-state winter modulating equilibrium has `dr_heat + dr_base ≈ 0` and never false-triggers.
+pub fn is_room_sensor_flatlined_at(
+    z: &ThermalGrid,
+    w: &[[f64; 5]],
+    end_idx: usize,
+    coef: &[f64; 7],
+) -> bool {
+    let n = z.len();
+    if end_idx < 18 || end_idx >= n || end_idx >= w.len() || !z.is_well_formed(n) {
+        return false;
+    }
+    if !coef.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let start = end_idx - 17;
+    let mut r_min = f64::INFINITY;
+    let mut r_max = f64::NEG_INFINITY;
+    for i in start..=end_idx {
+        let r = z.r[i];
+        if !r.is_finite() || z.dhw[i] != 0.0 {
+            return false;
+        }
+        r_min = r_min.min(r);
+        r_max = r_max.max(r);
+    }
+    if (r_max - r_min) >= 0.05 {
+        return false;
+    }
+    let mut exp_delta = 0.0;
+    for i in start..=end_idx {
+        let before = state_at(z, i - 1);
+        let (r_prev, fast_prev, slow_prev) =
+            if before[0].is_finite() && before[1].is_finite() && before[2].is_finite() {
+                (before[0], before[1], before[2])
+            } else if z.r[i - 1].is_finite() && z.dose[i - 1].is_finite() {
+                (z.r[i - 1], z.dose[i - 1], z.dose[i - 1])
+            } else {
+                return false;
+            };
+        let mut met_i = w[i];
+        if z.air[i].is_finite() {
+            met_i[0] = z.air[i];
+        }
+        if !met_i.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let [air_n, wind_n, _, se_n, nw_n] = met_i;
+        let loss_n = (air_n - r_prev) / 30.0;
+        let dr_base = (coef[0]
+            + loss_n * (coef[1] + coef[2] * wind_n / 12.0)
+            + coef[5] * se_n / 300.0
+            + coef[6] * nw_n / 150.0)
+            / 6.0;
+        let dr_heat = (coef[3] * fast_prev + coef[4] * slow_prev) / 24.0 / 6.0;
+        exp_delta += dr_base + dr_heat;
+    }
+    exp_delta.is_finite() && exp_delta.abs() >= 0.75
+}
+
 /// Persistent state of the live Orthogonal 1-Hour Integral RLS plant estimator and gas/comfort tracker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnlinePlantRls {
@@ -118,6 +180,11 @@ pub struct OnlinePlantRls {
     pub hours_idle: u64,
     pub skipped_dirty: u64,
     pub gas_index_total: f64,
+    /// Fingerprint of the 7-element plant `coef` array `gain_hat`/`bias_hat` were identified against.
+    /// When a promoted retrain changes `coef`, adaptation resets cleanly to nominal without
+    /// stacking stale drift on top of newly fitted physics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coef_ref: Option<[f64; 7]>,
     #[serde(default)]
     pub ring_24h: VecDeque<OnlineRlStepMetric>,
     #[serde(default)]
@@ -150,8 +217,45 @@ impl OnlinePlantRls {
             hours_idle: 0,
             skipped_dirty: 0,
             gas_index_total: 0.0,
+            coef_ref: None,
             ring_24h: VecDeque::with_capacity(MAX_RING_24H),
             history: VecDeque::with_capacity(MAX_RLS_HISTORY),
+        }
+    }
+
+    /// Ensure online plant adaptation is bound to the active 7-element `coef` vector.
+    /// If a promoted retrain changes `coef`, reset plant adaptation (`gain_hat`/`bias_hat` + partial
+    /// hour accumulator) cleanly to nominal while preserving gas/comfort metrics and history.
+    pub fn sync_coef_ref(&mut self, coef: &[f64; 7]) {
+        if !coef.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        match self.coef_ref {
+            None => {
+                self.coef_ref = Some(*coef);
+            }
+            Some(prev) => {
+                if prev
+                    .iter()
+                    .zip(coef.iter())
+                    .any(|(a, b)| (a - b).abs() > 1e-6)
+                {
+                    self.gain_hat = 1.0;
+                    self.p_gain = 0.04;
+                    self.bias_hat = 0.0;
+                    self.p_bias = 0.015;
+                    self.hours_heating = 0;
+                    self.hours_idle = 0;
+                    self.acc_steps = 0;
+                    self.acc_heat = 0.0;
+                    self.acc_base = 0.0;
+                    self.acc_real = 0.0;
+                    self.acc_dirty = false;
+                    self.acc_call = 0;
+                    self.acc_solar_wm2 = 0.0;
+                    self.coef_ref = Some(*coef);
+                }
+            }
         }
     }
 
@@ -200,6 +304,9 @@ impl OnlinePlantRls {
             && self.acc_real.abs() <= 100.0
             && self.gas_index_total.is_finite()
             && (0.0..=1e12).contains(&self.gas_index_total)
+            && self
+                .coef_ref
+                .is_none_or(|c| c.iter().all(|v| v.is_finite()))
             && self.ring_24h.len() <= MAX_RING_24H
             && self.ring_24h.iter().all(|m| {
                 m.stamp >= 0
@@ -270,6 +377,18 @@ impl OnlinePlantRls {
         {
             self.skipped_dirty = self.skipped_dirty.saturating_add(1);
             return;
+        }
+        // Reject anomalous airing / open-window / disturbance hours before mutating gain_hat or bias_hat.
+        // Includes self.bias_hat so legitimate bias stays symmetric, scales tolerance on high-SNR
+        // heating boosts so initial gain_hat learning is never starved, and guards the severe-frost
+        // idle rule by negative residual so valid frost cooling is preserved.
+        if call_steps.is_some() {
+            let resid = r_1h - b_1h - self.gain_hat * h_1h - self.bias_hat;
+            let tol = 0.75 + 0.35 * h_1h.abs();
+            if resid.abs() > tol || (call_steps == Some(0) && r_1h < -0.9 && resid < -0.35) {
+                self.skipped_dirty = self.skipped_dirty.saturating_add(1);
+                return;
+            }
         }
         let (do_heat, do_idle) = match call_steps {
             None => (h_1h >= 0.25, h_1h <= 0.12),
@@ -354,6 +473,22 @@ impl OnlinePlantRls {
         dhw_active: bool,
         coef: &[f64; 7],
     ) {
+        self.observe_step_inner(stamp, before, after, met_next, goal_c, dhw_active, false, coef);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_step_inner(
+        &mut self,
+        stamp: i64,
+        before: [f64; 5],
+        after: [f64; 5],
+        met_next: [f64; 5],
+        goal_c: f64,
+        dhw_active: bool,
+        sensor_flatline: bool,
+        coef: &[f64; 7],
+    ) {
+        self.sync_coef_ref(coef);
         if stamp <= self.last_stamp {
             return;
         }
@@ -374,7 +509,7 @@ impl OnlinePlantRls {
             && met_next.iter().all(|v| v.is_finite())
             && goal_c.is_finite();
         let jump_ok = finite_ok && (after[0] - before[0]).abs() <= 0.6;
-        let step_clean = finite_ok && jump_ok && !dhw_active;
+        let step_clean = finite_ok && jump_ok && !dhw_active && !sensor_flatline;
 
         // Prune stale (>24h) entries from rolling 24h ring on every advancing timestamp
         while let Some(front) = self.ring_24h.front() {
@@ -461,6 +596,7 @@ impl OnlinePlantRls {
         tz_offset_hours: i32,
         coef: &[f64; 7],
     ) {
+        self.sync_coef_ref(coef);
         let n = z.len();
         if n < 37 || stamps.len() != n || w.len() < n || !z.is_well_formed(n) {
             return;
@@ -478,12 +614,22 @@ impl OnlinePlantRls {
             let before = state_at(z, i - 1);
             let after = state_at(z, i);
             let dhw_active = z.dhw[i - 1] != 0.0 || z.dhw[i] != 0.0;
+            let flatlined = is_room_sensor_flatlined_at(z, w, i, coef);
             let goal_c = goal_at(schedule, tz_offset_hours, stamps[i]);
             let mut met_obs = w[i];
             if z.air[i].is_finite() {
                 met_obs[0] = z.air[i];
             }
-            self.observe_step(stamps[i], before, after, met_obs, goal_c, dhw_active, coef);
+            self.observe_step_inner(
+                stamps[i],
+                before,
+                after,
+                met_obs,
+                goal_c,
+                dhw_active,
+                flatlined,
+                coef,
+            );
         }
     }
 
@@ -3111,5 +3257,88 @@ mod tests {
             sc0.rl_next_supply, sc_bias.rl_next_supply,
             "air_diff decay must NOT inject phantom weather_trend into context()"
         );
+    }
+
+    #[test]
+    fn rls_coef_ref_reset_airing_guard_and_sensor_flatline() {
+        let coef_a = test_coef();
+        let mut coef_b = coef_a;
+        coef_b[3] += 0.05;
+
+        // 1. coef_ref fingerprint resets plant adaptation on promoted coef change while keeping gas & history
+        let mut rls = OnlinePlantRls::new();
+        rls.sync_coef_ref(&coef_a);
+        rls.gain_hat = 1.18;
+        rls.bias_hat = -0.09;
+        rls.hours_heating = 15;
+        rls.hours_idle = 7;
+        rls.gas_index_total = 420.5;
+        rls.last_stamp = 1_768_000_000;
+        rls.sync_coef_ref(&coef_a);
+        assert_eq!(rls.gain_hat, 1.18, "identical coef must preserve gain_hat");
+        rls.sync_coef_ref(&coef_b);
+        assert_eq!(rls.gain_hat, 1.0, "changed coef must reset gain_hat to nominal");
+        assert_eq!(rls.bias_hat, 0.0, "changed coef must reset bias_hat to 0");
+        assert_eq!(rls.hours_heating, 0);
+        assert_eq!(rls.hours_idle, 0);
+        assert_eq!(rls.gas_index_total, 420.5, "gas_index_total must be preserved");
+        assert_eq!(rls.last_stamp, 1_768_000_000, "last_stamp must be preserved");
+        assert_eq!(rls.coef_ref, Some(coef_b));
+        assert!(rls.is_sane());
+
+        // 2. Window-open airing (-1.1 C/h idle drop) is rejected without corrupting bias_hat
+        let skipped_before = rls.skipped_dirty;
+        rls.apply_hour_block_classified(1_768_003_600, 0.0, -0.15, -1.1, Some(0), 0.0);
+        assert_eq!(rls.bias_hat, 0.0, "window airing drop must not poison bias_hat");
+        assert_eq!(rls.hours_idle, 0);
+        assert_eq!(rls.skipped_dirty, skipped_before + 1);
+
+        // 3. Frozen room sensor under strong net thermal surplus trips physics flatline guard,
+        //    while steady-state winter modulating equilibrium (~0 net drift) does NOT false-trigger!
+        let n = 100usize;
+        let w_flat = vec![[-10.0, 5.0, 50.0, 0.0, 0.0]; n + 36];
+        let z_flat = ThermalGrid {
+            r: vec![22.5; n],
+            air: vec![-10.0; n],
+            u: vec![24.0; n],
+            b: vec![22.0; n],
+            status: vec![1.0; n],
+            duty: vec![1.0; n],
+            dose: vec![25.5; n],
+            water: vec![48.0; n],
+            cs: vec![48.0; n],
+            call: vec![1.0; n],
+            dhw: vec![0.0; n],
+            lit: vec![1.0; n],
+            pza: vec![50.0; n],
+        };
+        assert!(
+            is_room_sensor_flatlined_at(&z_flat, &w_flat, n - 1, &coef_a),
+            "frozen sensor during heavy hot-water boost must trip flatline guard"
+        );
+        let mut z_moving = z_flat.clone();
+        z_moving.r[n - 1] = 22.6;
+        assert!(!is_room_sensor_flatlined_at(&z_moving, &w_flat, n - 1, &coef_a));
+        // Steady-state equilibrium at -10 C (dose ~10.5 -> dr_heat + dr_base ≈ 0) MUST NOT trip!
+        let mut z_steady = z_flat.clone();
+        z_steady.dose = vec![10.5; n];
+        z_steady.water = vec![34.5; n];
+        assert!(
+            !is_room_sensor_flatlined_at(&z_steady, &w_flat, n - 1, &coef_a),
+            "steady-state winter equilibrium at 0.1 C quantization must NEVER false-trigger flatline"
+        );
+
+        // 4. advance_from_grid advances last_stamp across flatlined steps (no retroactive replay!)
+        let mut rls_fl = OnlinePlantRls::new();
+        let stamps: Vec<i64> = (0..n).map(|i| 1_768_000_000 + (i as i64) * 600).collect();
+        rls_fl.last_stamp = stamps[n - 19];
+        rls_fl.advance_from_grid(&stamps, &z_flat, &w_flat, &[24.0; 24], 3, &coef_a);
+        assert_eq!(
+            rls_fl.last_stamp,
+            stamps[n - 1],
+            "last_stamp must still advance across flatlined steps to prevent retroactive poisoning"
+        );
+        assert_eq!(rls_fl.hours_heating, 0);
+        assert_eq!(rls_fl.gain_hat, 1.0);
     }
 }

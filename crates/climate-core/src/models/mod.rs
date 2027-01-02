@@ -16,7 +16,7 @@ use direct_actor::{is_valid_v2_model, recommend_with_rls as actor_recommend_with
 use dispatch::{project as dispatch_project, DispatchOutput};
 use heat::{direct_forecast, matrices_base55, matrices_with_horizon, DirectHorizonFit, ThermalGrid};
 use heat_plan::{compare as heat_compare, state_at, ScenarioPlan};
-use inertia::{live_tick, InertiaBundle, InertiaLiveOutput};
+use inertia::{live_tick, project_inertia_plan, InertiaBundle, InertiaLiveOutput};
 use online_rl::{is_valid_v3_model, OnlinePlantRls, OnlineRlSummary};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -215,18 +215,24 @@ impl ModelBundle {
         self.plant_coef
     }
 
-    /// Hot-reload `supply-v3.json` if its mtime changed on disk and the new file passes strict `is_valid_v3_model`.
-    /// Never overwrites a working incumbent with a corrupt or invalid file.
+    /// Hot-reload `supply-v3.json` if its `(len, mtime)` changed on disk and the new file passes
+    /// strict `is_valid_v3_model`. Clears `actor_v3` (falling back to `actor_v2`) if `supply-v3.json`
+    /// is removed while `actor_v2` is loaded. Never overwrites a working incumbent with a corrupt file.
     pub fn reload_actor_v3_if_changed(
         &mut self,
         models_root: &Path,
-        last_mtime: &mut Option<std::time::SystemTime>,
+        last_sig: &mut Option<(u64, std::time::SystemTime)>,
     ) -> bool {
         let candidates = [
             models_root.join("heat/supply-v3.json"),
             models_root.join("supply-v3.json"),
         ];
         let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+            *last_sig = None;
+            if self.actor_v3.is_some() && self.actor_v2.is_some() {
+                self.actor_v3 = None;
+                return true;
+            }
             return false;
         };
         let Ok(meta) = std::fs::metadata(&path) else {
@@ -235,13 +241,14 @@ impl ModelBundle {
         let Ok(mtime) = meta.modified() else {
             return false;
         };
-        if last_mtime.is_some_and(|prev| prev == mtime) {
+        let sig = (meta.len(), mtime);
+        if last_sig.is_some_and(|prev| prev == sig) {
             return false;
         }
         match read_json_opt::<ActorModel>(&path) {
             Ok(Some(m)) if is_valid_v3_model(&m) => {
                 self.actor_v3 = Some(m);
-                *last_mtime = Some(mtime);
+                *last_sig = Some(sig);
                 true
             }
             Ok(_) => {
@@ -249,7 +256,7 @@ impl ModelBundle {
                     "Warning: hot-reload rejected invalid {}; keeping active incumbent",
                     path.display()
                 );
-                *last_mtime = Some(mtime);
+                *last_sig = Some(sig);
                 false
             }
             Err(e) => {
@@ -322,7 +329,9 @@ pub struct HeatShadowOutput {
     pub online_rl: Option<OnlineRlSummary>,
 }
 
-/// Complete thermal `heat_shadow` snapshot pipeline (direct ensemble + 2-store MPC + 4-store inertia + dispatch + RL v2).
+/// Complete thermal `heat_shadow` snapshot pipeline (direct ensemble + 2-store MPC + 4-store inertia + dispatch + RL v2/v3).
+/// Decoupled so missing/NaN diagnostic models (`direct.json`, `transition_v1`, or NLMS state) never block
+/// `OnlinePlantRls`, `dispatch`, or the active RL actor from producing control decisions.
 pub fn heat_shadow_snapshot(
     folder: &Path,
     stamp: i64,
@@ -338,14 +347,10 @@ pub fn heat_shadow_snapshot(
     pza_curve: &PzaCurve,
     persist_inertia_state: bool,
 ) -> Result<HeatShadowOutput> {
-    let direct = models
-        .direct
-        .as_ref()
-        .ok_or_else(|| ClimateError::Validation("Missing direct.json".into()))?;
     let coef = models
-        .plant_coef
-        .as_ref()
-        .ok_or_else(|| ClimateError::Validation("Missing plant.json".into()))?;
+        .rls_coef()
+        .or(models.plant_coef)
+        .ok_or_else(|| ClimateError::Validation("Missing plant coefficients".into()))?;
 
     let n = z.len();
     if n < 216 || !z.is_well_formed(n) || w.len() < n + 36 {
@@ -357,34 +362,48 @@ pub fn heat_shadow_snapshot(
     let mut prediction = BTreeMap::new();
     let mut legacy_hold = [0.0; 3];
     let mut v2_hold = [0.0; 3];
+    let mut direct_ready = false;
 
-    let base55 = matrices_base55(z, w, end);
-    for (idx, h) in [1usize, 3, 6].into_iter().enumerate() {
-        let k = h.to_string();
-        let old_h = old_transition
-            .get(&k)
-            .ok_or_else(|| ClimateError::Validation("Missing transition horizon".into()))?
-            .hold;
-        legacy_hold[idx] = old_h;
-        let x = matrices_with_horizon(&base55, w, end, h, pza_curve);
-        let fit = direct
-            .try_horizon(h)
-            .ok_or_else(|| ClimateError::Validation("Invalid direct horizon".into()))?;
-        let (temp, burn) = direct_forecast(fit, &x, old_h);
-        if !(10.0 < temp && temp < 45.0) || !burn.is_finite() {
-            return Err(ClimateError::Validation(
-                "Unavailable thermal features".into(),
-            ));
+    if let Some(direct) = models.direct.as_ref() {
+        let base55 = matrices_base55(z, w, end);
+        let mut ok_all = true;
+        let mut pred_tmp = BTreeMap::new();
+        for (idx, h) in [1usize, 3, 6].into_iter().enumerate() {
+            let k = h.to_string();
+            let Some(old_row) = old_transition.get(&k) else {
+                ok_all = false;
+                break;
+            };
+            let old_h = old_row.hold;
+            if !old_h.is_finite() {
+                ok_all = false;
+                break;
+            }
+            legacy_hold[idx] = old_h;
+            let x = matrices_with_horizon(&base55, w, end, h, pza_curve);
+            let Some(fit) = direct.try_horizon(h) else {
+                ok_all = false;
+                break;
+            };
+            let (temp, burn) = direct_forecast(fit, &x, old_h);
+            if !(10.0 < temp && temp < 45.0) || !burn.is_finite() {
+                ok_all = false;
+                break;
+            }
+            let rounded_temp = round_digits(temp, 3);
+            v2_hold[idx] = rounded_temp;
+            pred_tmp.insert(
+                k,
+                DirectPrediction {
+                    hold: rounded_temp,
+                    flame_minutes: round_digits(burn * (h as f64) * 60.0, 1),
+                },
+            );
         }
-        let rounded_temp = round_digits(temp, 3);
-        v2_hold[idx] = rounded_temp;
-        prediction.insert(
-            k,
-            DirectPrediction {
-                hold: rounded_temp,
-                flame_minutes: round_digits(burn * (h as f64) * 60.0, 1),
-            },
-        );
+        if ok_all {
+            prediction = pred_tmp;
+            direct_ready = true;
+        }
     }
 
     let s = state_at(z, end);
@@ -392,7 +411,8 @@ pub fn heat_shadow_snapshot(
     for k in 0..36 {
         goals[k] = goal_at(schedule, tz_offset_hours, stamp + 600 * ((k + 1) as i64));
     }
-    let scenario = heat_compare(s, &w[end + 1..end + 37], &goals, coef)?;
+    let plant_c = models.plant_coef.unwrap_or(coef);
+    let scenario = heat_compare(s, &w[end + 1..end + 37], &goals, &plant_c).ok();
     let pza = round_digits(z.pza[end], 1);
     let flow = round_digits(z.water[end], 1);
     if !pza.is_finite() || !flow.is_finite() {
@@ -401,8 +421,7 @@ pub fn heat_shadow_snapshot(
 
     // Advance live Orthogonal 1-Hour Integral RLS plant estimator & gas tracker using consistent coef
     let mut rls = OnlinePlantRls::load_or_default(folder);
-    let rls_c = models.rls_coef().unwrap_or(*coef);
-    rls.advance_from_grid(stamps, z, w, schedule, tz_offset_hours, &rls_c);
+    rls.advance_from_grid(stamps, z, w, schedule, tz_offset_hours, &coef);
     if persist_inertia_state
         && let Err(e) = rls.save_atomic(folder)
     {
@@ -413,7 +432,7 @@ pub fn heat_shadow_snapshot(
 
     let mut out = HeatShadowOutput {
         prediction,
-        scenario: Some(scenario),
+        scenario,
         pza,
         flow,
         mode: "shadow".into(),
@@ -423,60 +442,66 @@ pub fn heat_shadow_snapshot(
     };
 
     if let Some(im) = &models.inertia {
-        match live_tick(
-            folder,
-            stamp,
-            z,
-            w,
-            legacy_hold,
-            v2_hold,
-            im,
-            stamps,
-            air_band,
-            schedule,
-            tz_offset_hours,
-            pza_curve,
-            persist_inertia_state,
-        ) {
-            Ok(live) => {
-                let blocked = live.plan.is_blocked();
-                out.inertia = Some(live);
-                if blocked {
-                    out.scenario = None;
-                } else {
-                    let mut disp = dispatch_project(
-                        &im.plant,
-                        z,
-                        w,
-                        stamp,
-                        air_band,
-                        schedule,
-                        tz_offset_hours,
-                        pza_curve,
-                    );
-                    if let DispatchOutput::Ready { ref mut actor, .. } = disp
-                        && let Some(actor_model) = models.active_actor()
-                    {
-                        let vote = actor_recommend_with_rls(
-                            z,
-                            w,
-                            stamp,
-                            actor_model,
-                            schedule,
-                            tz_offset_hours,
-                            Some(stamps),
-                            Some(weather_ts),
-                            Some(&rls),
-                            Some(pza_curve),
-                        );
-                        *actor = serde_json::to_value(vote).ok();
-                    }
-                    out.dispatch = Some(disp);
+        let mut plan_blocked = None;
+        if direct_ready {
+            match live_tick(
+                folder,
+                stamp,
+                z,
+                w,
+                legacy_hold,
+                v2_hold,
+                im,
+                stamps,
+                air_band,
+                schedule,
+                tz_offset_hours,
+                pza_curve,
+                persist_inertia_state,
+            ) {
+                Ok(live) => {
+                    plan_blocked = Some(live.plan.is_blocked());
+                    out.inertia = Some(live);
+                }
+                Err(e) => {
+                    eprintln!("Inertia shadow error: {e}");
                 }
             }
-            Err(e) => {
-                eprintln!("Inertia shadow error: {e}");
+        }
+        let blocked = plan_blocked.unwrap_or_else(|| {
+            project_inertia_plan(&im.plant, z, w, stamp, schedule, tz_offset_hours).is_blocked()
+        });
+        if blocked {
+            out.scenario = None;
+        } else {
+            let mut disp = dispatch_project(
+                &im.plant,
+                z,
+                w,
+                stamp,
+                air_band,
+                schedule,
+                tz_offset_hours,
+                pza_curve,
+            );
+            if let DispatchOutput::Ready { ref mut actor, .. } = disp
+                && let Some(actor_model) = models.active_actor()
+            {
+                let vote = actor_recommend_with_rls(
+                    z,
+                    w,
+                    stamp,
+                    actor_model,
+                    schedule,
+                    tz_offset_hours,
+                    Some(stamps),
+                    Some(weather_ts),
+                    Some(&rls),
+                    Some(pza_curve),
+                );
+                *actor = serde_json::to_value(vote).ok();
             }
+            out.dispatch = Some(disp);
         }
     }
 
