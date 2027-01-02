@@ -36,6 +36,32 @@ const CONN_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 512;
+const READ_CACHE_BUCKET_SECS: i64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSig {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn file_sig(path: &Path) -> Option<FileSig> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileSig {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+type DecisionsCacheKey = (i64, [Option<FileSig>; 4]);
+type AccuracySeriesCacheKey = (i64, Option<FileSig>);
+
+/// Lightweight in-memory JSON byte cache for heavy read-only portal endpoints.
+/// Invalidated automatically by file length/mtime changes (including SQLite WAL) and 30s time buckets.
+#[derive(Default)]
+pub struct ApiReadCache {
+    decisions: Option<(DecisionsCacheKey, Arc<Vec<u8>>)>,
+    accuracy_series: Option<(AccuracySeriesCacheKey, Arc<Vec<u8>>)>,
+}
 
 pub struct AppContext {
     pub site: SiteConfig,
@@ -50,6 +76,7 @@ pub struct AppContext {
     pub latest_state: RwLock<Value>,
     pub controller_lock: ControllerLock,
     pub state_write_lock: Mutex<()>,
+    pub api_cache: Mutex<ApiReadCache>,
 }
 
 impl AppContext {
@@ -570,13 +597,47 @@ pub fn handle_connection(ctx: &AppContext, mut stream: TcpStream) {
                     );
                     return;
                 };
+                let cache_key: DecisionsCacheKey = (
+                    now.div_euclid(READ_CACHE_BUCKET_SECS),
+                    [
+                        file_sig(&folder.join("predictions.jsonl")),
+                        file_sig(&folder.join("points.sqlite")),
+                        file_sig(&folder.join("points.sqlite-wal")),
+                        file_sig(&ctx.state_root.join("native.json")),
+                    ],
+                );
+                let cached = ctx
+                    .api_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .decisions
+                    .as_ref()
+                    .filter(|(k, _)| *k == cache_key)
+                    .map(|(_, bytes)| Arc::clone(bytes));
+                if let Some(bytes) = cached {
+                    respond_bytes(&mut stream, &bytes, "application/json", 200);
+                    return;
+                }
                 let zont = if ctx.site.backend.kind == "zont" {
                     ZontConfig::from_site_config(&ctx.site).ok()
                 } else {
                     None
                 };
                 match chart_decisions(folder, now, zont.as_ref(), &ctx.state_root) {
-                    Ok(val) => respond_json(&mut stream, &val, 200),
+                    Ok(val) => match serialize_json_finite(&val) {
+                        Ok(body) => {
+                            let bytes = Arc::new(body);
+                            ctx.api_cache
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .decisions = Some((cache_key, Arc::clone(&bytes)));
+                            respond_bytes(&mut stream, &bytes, "application/json", 200);
+                        }
+                        Err(e) => {
+                            eprintln!("HTTP JSON serialization error: {e}");
+                            respond_bytes(&mut stream, b"{}", "application/json", 500);
+                        }
+                    },
                     Err(_) => respond_json(&mut stream, &json!({}), 503),
                 }
             }
@@ -586,8 +647,37 @@ pub fn handle_connection(ctx: &AppContext, mut stream: TcpStream) {
                         respond_json(&mut stream, &json!({ "series": [] }), 200);
                         return;
                     };
+                    let cache_key: AccuracySeriesCacheKey = (
+                        now.div_euclid(READ_CACHE_BUCKET_SECS),
+                        file_sig(&folder.join("predictions.jsonl")),
+                    );
+                    let cached = ctx
+                        .api_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .accuracy_series
+                        .as_ref()
+                        .filter(|(k, _)| *k == cache_key)
+                        .map(|(_, bytes)| Arc::clone(bytes));
+                    if let Some(bytes) = cached {
+                        respond_bytes(&mut stream, &bytes, "application/json", 200);
+                        return;
+                    }
                     match chart_forecasts(folder, now) {
-                        Ok(series) => respond_json(&mut stream, &json!({ "series": series }), 200),
+                        Ok(series) => match serialize_json_finite(&json!({ "series": series })) {
+                            Ok(body) => {
+                                let bytes = Arc::new(body);
+                                ctx.api_cache
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .accuracy_series = Some((cache_key, Arc::clone(&bytes)));
+                                respond_bytes(&mut stream, &bytes, "application/json", 200);
+                            }
+                            Err(e) => {
+                                eprintln!("HTTP JSON serialization error: {e}");
+                                respond_bytes(&mut stream, b"{}", "application/json", 500);
+                            }
+                        },
                         Err(_) => respond_json(&mut stream, &json!({}), 503),
                     }
                 } else {

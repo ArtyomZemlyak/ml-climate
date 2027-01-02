@@ -26,13 +26,17 @@ use climate_core::models::transfer::{
 };
 use climate_core::models::{heat_shadow_snapshot, ModelBundle};
 use climate_core::telemetry::{
-    boiler_state, read_recent_execution_bins, save_points, snapshot, write_snapshot_csv,
+    boiler_state, prune_old_points, read_recent_execution_bins, save_points, snapshot,
+    write_snapshot_csv,
 };
-use climate_core::weather::{fetch_or_load_weather_docs, weather_grid_from_docs};
+use climate_core::weather::{
+    fetch_or_load_weather_docs, prune_old_forecasts, weather_grid_from_docs,
+};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const POLL_DATA_TYPES: [&str; 4] = [
@@ -1065,13 +1069,15 @@ pub fn update_once<T: ZontTransport>(
                     .map(|d| d.as_secs() > 3600)
                     .unwrap_or(true);
                 if stale_acc {
-                    let since = unix_now() - 30 * 86400;
-                    match score_transfer(&folder.join("predictions.jsonl"), Some(since)) {
+                    let now_ts = unix_now();
+                    let since = now_ts - 30 * 86400;
+                    let journal_path = folder.join("predictions.jsonl");
+                    match score_transfer(&journal_path, Some(since)) {
                         Ok(scores) => {
                             if let Err(e) = save_json_atomic(&acc_path, &scores) {
                                 eprintln!(
                                     "{} Accuracy save {}",
-                                    format_local_minute(site.timezone_offset_hours, unix_now()),
+                                    format_local_minute(site.timezone_offset_hours, now_ts),
                                     e
                                 );
                             }
@@ -1079,9 +1085,40 @@ pub fn update_once<T: ZontTransport>(
                         Err(e) => {
                             eprintln!(
                                 "{} Accuracy score {}",
-                                format_local_minute(site.timezone_offset_hours, unix_now()),
+                                format_local_minute(site.timezone_offset_hours, now_ts),
                                 e
                             );
+                        }
+                    }
+                    // Daily storage hygiene: prune old SQLite (>180d), forecast archives (>95d),
+                    // and compact oversized predictions.jsonl (>6 MiB -> trailing 35d).
+                    let prune_stamp = folder.join("last-prune.txt");
+                    let need_prune = fs::metadata(&prune_stamp)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|d| d.as_secs() > 86_400)
+                        .unwrap_or(true);
+                    if need_prune {
+                        let mut prune_ok = true;
+                        if let Err(e) = prune_old_points(folder, 180, now_ts) {
+                            prune_ok = false;
+                            eprintln!(
+                                "{} Prune points.sqlite failed: {e}",
+                                format_local_minute(site.timezone_offset_hours, now_ts)
+                            );
+                        }
+                        let _ = prune_old_forecasts(folder, 95, now_ts);
+                        if let Err(e) = prune_predictions_journal(&journal_path, 35, now_ts) {
+                            prune_ok = false;
+                            eprintln!(
+                                "{} Prune predictions.jsonl failed: {e}",
+                                format_local_minute(site.timezone_offset_hours, now_ts)
+                            );
+                        }
+                        if prune_ok {
+                            let _ =
+                                write_bytes_atomic(&prune_stamp, format!("{now_ts}\n").as_bytes());
                         }
                     }
                 }
@@ -1459,9 +1496,128 @@ fn error_metrics(err: &[f64]) -> Value {
     })
 }
 
-/// Score prospective transfer & transition accuracy from `predictions.jsonl` (streaming).
+/// Compact `predictions.jsonl` atomically when it exceeds 6 MiB, keeping the trailing `keep_days`.
+/// Streams directly to a temp file (O(1) RAM) and skips disk writes if nothing can be reclaimed.
+pub fn prune_predictions_journal(journal_path: &Path, keep_days: i64, now: i64) -> Result<usize> {
+    if !journal_path.is_file() || keep_days < 35 || now <= 0 {
+        return Ok(0);
+    }
+    let len = fs::metadata(journal_path)?.len();
+    if len <= 6 * 1024 * 1024 {
+        return Ok(0);
+    }
+    let cutoff = now.saturating_sub(keep_days.saturating_mul(86_400));
+    #[derive(Deserialize)]
+    struct OriginOnly<'a> {
+        #[serde(default)]
+        origin: Option<&'a str>,
+    }
+    let line_is_kept = |line: &[u8]| -> bool {
+        serde_json::from_slice::<OriginOnly<'_>>(line)
+            .ok()
+            .and_then(|o| o.origin)
+            .and_then(|s| parse_iso_timestamp(s).ok())
+            .is_some_and(|ts| ts >= cutoff)
+    };
+
+    // Pass 1 (read-only): avoid creating or rewriting any file when nothing is droppable
+    // or when compacting would empty the entire journal.
+    let mut dropped = 0usize;
+    let mut kept_count = 0usize;
+    {
+        let mut reader = BufReader::new(fs::File::open(journal_path)?);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if !line.ends_with(b"\n") {
+                continue;
+            }
+            if line_is_kept(&line) {
+                kept_count += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+    }
+    if dropped == 0 || kept_count == 0 {
+        return Ok(0);
+    }
+
+    // Pass 2 (streaming): copy retained lines to an atomic temp file, close both handles, then rename.
+    let parent = journal_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        ".{}.prune.{}.{}.tmp",
+        journal_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("predictions.jsonl"),
+        std::process::id(),
+        unix_now()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res: std::io::Result<()> = (|| {
+        let mut reader = BufReader::new(fs::File::open(journal_path)?);
+        let tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut writer = BufWriter::new(tmp_file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if !line.ends_with(b"\n") {
+                continue;
+            }
+            if line_is_kept(&line) {
+                writer.write_all(&line)?;
+            }
+        }
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp_path, journal_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(dropped)
+}
+
+struct ScoreFrame {
+    checked: i64,
+    hour: u8,
+    room: Option<f64>,
+    target: Option<f64>,
+    short: [Option<f64>; 3],
+    transfer: [Option<(f64, f64, bool)>; 3],
+    transition: [Option<(f64, Option<f64>)>; 3],
+    profile: Option<[f64; 24]>,
+}
+
+fn value_i64_lenient(v: Option<&Value>) -> Option<i64> {
+    let v = v?;
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|x| x.is_finite() && x.abs() <= 4_503_599_627_370_495.0)
+            .map(|x| x as i64)
+    })
+}
+
+/// Score prospective transfer & transition accuracy from `predictions.jsonl` (streaming, compact RAM).
 pub fn score_transfer(journal_path: &Path, since: Option<i64>) -> Result<Value> {
-    let mut frames: BTreeMap<i64, Value> = BTreeMap::new();
+    let mut frames: BTreeMap<i64, ScoreFrame> = BTreeMap::new();
     let file = fs::File::open(journal_path)?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
@@ -1474,26 +1630,85 @@ pub fn score_transfer(journal_path: &Path, since: Option<i64>) -> Result<Value> 
         if !line.ends_with(b"\n") {
             continue;
         }
-        let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+        // Parse one line at a time leniently (so malformed optional subfields or float timestamps
+        // never drop the entire frame) and retain only the compact ~180B ScoreFrame in memory.
+        let Ok(r) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if frame.get("mode").and_then(|v| v.as_str()) != Some("live") {
+        if r.get("mode").and_then(|v| v.as_str()) != Some("live") {
             continue;
         }
-        let Some(origin) = frame.get("origin").and_then(|v| v.as_str()) else {
+        let Some(origin) = r.get("origin").and_then(|v| v.as_str()) else {
             continue;
         };
         let Ok(ts) = parse_iso_timestamp(origin) else {
             continue;
         };
-        if since.is_none_or(|s| ts >= s) {
-            frames.entry(ts).or_insert(frame);
+        if since.is_some_and(|s| ts < s) || frames.contains_key(&ts) {
+            continue;
         }
+        let hour = origin
+            .get(11..13)
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(0);
+        let short_obj = r.get("short");
+        let short = [
+            short_obj.and_then(|m| m.get("1")).and_then(|v| v.as_f64()),
+            short_obj.and_then(|m| m.get("3")).and_then(|v| v.as_f64()),
+            short_obj.and_then(|m| m.get("6")).and_then(|v| v.as_f64()),
+        ];
+        let tf_obj = r.get("transfer_v1");
+        let parse_tf = |k: &str| -> Option<(f64, f64, bool)> {
+            let e = tf_obj?.get(k)?;
+            let blend = e.get("blend")?.as_f64()?;
+            let guarded = e.get("guarded")?.as_f64()?;
+            let extreme = e.get("extreme").and_then(|v| v.as_bool()).unwrap_or(false);
+            Some((blend, guarded, extreme))
+        };
+        let transfer = [parse_tf("1"), parse_tf("3"), parse_tf("6")];
+        let tr_obj = r.get("transition_v1");
+        let parse_tr = |k: &str| -> Option<(f64, Option<f64>)> {
+            let e = tr_obj?.get(k)?;
+            let hold = e.get("hold")?.as_f64()?;
+            let prof = e.get("profile").and_then(|v| v.as_f64());
+            Some((hold, prof))
+        };
+        let transition = [parse_tr("1"), parse_tr("3"), parse_tr("6")];
+        let profile = r
+            .get("profile")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                if arr.len() != 24 {
+                    return None;
+                }
+                let mut out = [0.0f64; 24];
+                for (i, item) in arr.iter().enumerate() {
+                    let x = item.as_f64()?;
+                    if !x.is_finite() {
+                        return None;
+                    }
+                    out[i] = x;
+                }
+                Some(out)
+            });
+        let vals = r.get("values").and_then(|v| v.as_array());
+        frames.insert(
+            ts,
+            ScoreFrame {
+                checked: value_i64_lenient(r.get("checked")).unwrap_or(-1),
+                hour,
+                room: vals.and_then(|a| a.first()).and_then(|v| v.as_f64()),
+                target: vals.and_then(|a| a.get(2)).and_then(|v| v.as_f64()),
+                short,
+                transfer,
+                transition,
+                profile,
+            },
+        );
     }
 
     let mut result = Map::new();
-    for key in ["1", "3", "6"] {
-        let h: i64 = key.parse().unwrap();
+    for (hi, (key, h)) in [("1", 1i64), ("3", 3i64), ("6", 6i64)].into_iter().enumerate() {
         let mut e_short = Vec::new();
         let mut e_blend = Vec::new();
         let mut e_guarded = Vec::new();
@@ -1501,10 +1716,10 @@ pub fn score_transfer(journal_path: &Path, since: Option<i64>) -> Result<Value> 
         let mut candidates = 0usize;
 
         for (&ts, f) in &frames {
-            let Some(stored) = f.pointer(&format!("/transfer_v1/{key}")) else {
+            let Some((blend_v, guard_v, extreme)) = f.transfer[hi] else {
                 continue;
             };
-            let Some(short_v) = f.pointer(&format!("/short/{key}")).and_then(|v| v.as_f64()) else {
+            let Some(short_v) = f.short[hi] else {
                 continue;
             };
             candidates += 1;
@@ -1512,18 +1727,14 @@ pub fn score_transfer(journal_path: &Path, since: Option<i64>) -> Result<Value> 
             let Some(target) = frames.get(&due) else {
                 continue;
             };
-            let fc = f.get("checked").and_then(|v| v.as_i64()).unwrap_or(-1);
-            let tc = target.get("checked").and_then(|v| v.as_i64()).unwrap_or(-1);
-            if !(ts <= fc && fc < (ts + 600).min(due) && due <= tc && tc < due + 600) {
+            if !(ts <= f.checked
+                && f.checked < (ts + 600).min(due)
+                && due <= target.checked
+                && target.checked < due + 600)
+            {
                 continue;
             }
-            let Some(actual) = target.pointer("/values/0").and_then(|v| v.as_f64()) else {
-                continue;
-            };
-            let Some(blend_v) = stored.get("blend").and_then(|v| v.as_f64()) else {
-                continue;
-            };
-            let Some(guard_v) = stored.get("guarded").and_then(|v| v.as_f64()) else {
+            let Some(actual) = target.room else {
                 continue;
             };
             let r0 = short_v - actual;
@@ -1533,11 +1744,7 @@ pub fn score_transfer(journal_path: &Path, since: Option<i64>) -> Result<Value> 
                 e_short.push(r0);
                 e_blend.push(r1);
                 e_guarded.push(r2);
-                if stored
-                    .get("extreme")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
+                if extreme {
                     flagged += 1;
                 }
             }
@@ -1552,14 +1759,13 @@ pub fn score_transfer(journal_path: &Path, since: Option<i64>) -> Result<Value> 
             entry.insert("blend".into(), error_metrics(&e_blend));
             entry.insert("guarded".into(), error_metrics(&e_guarded));
         }
-        entry.insert("transition".into(), compare_plan(&frames, key));
+        entry.insert("transition".into(), compare_plan(&frames, hi, h));
         result.insert(key.into(), Value::Object(entry));
     }
     Ok(Value::Object(result))
 }
 
-fn compare_plan(frames: &BTreeMap<i64, Value>, key: &str) -> Value {
-    let h: i64 = key.parse().unwrap();
+fn compare_plan(frames: &BTreeMap<i64, ScoreFrame>, hi: usize, h: i64) -> Value {
     let steps = (h * 6) as usize;
     let mut hold_s = Vec::new();
     let mut hold_m = Vec::new();
@@ -1569,10 +1775,10 @@ fn compare_plan(frames: &BTreeMap<i64, Value>, key: &str) -> Value {
     let mut sw_m = Vec::new();
 
     for (&ts, f) in frames {
-        let Some(fc) = f.pointer(&format!("/transition_v1/{key}")) else {
+        let Some((hold_v, prof_opt)) = f.transition[hi] else {
             continue;
         };
-        let Some(short_v) = f.pointer(&format!("/short/{key}")).and_then(|v| v.as_f64()) else {
+        let Some(short_v) = f.short[hi] else {
             continue;
         };
         let mut all_ok = true;
@@ -1583,13 +1789,12 @@ fn compare_plan(frames: &BTreeMap<i64, Value>, key: &str) -> Value {
                 all_ok = false;
                 break;
             };
-            let sc = sf.get("checked").and_then(|v| v.as_i64()).unwrap_or(-1);
-            if !(slot <= sc && sc < slot + 600) {
+            if !(slot <= sf.checked && sf.checked < slot + 600) {
                 all_ok = false;
                 break;
             }
             if j < steps {
-                match sf.pointer("/values/2").and_then(|v| v.as_f64()) {
+                match sf.target {
                     Some(v) => observed.push(v),
                     None => {
                         all_ok = false;
@@ -1601,13 +1806,7 @@ fn compare_plan(frames: &BTreeMap<i64, Value>, key: &str) -> Value {
         if !all_ok {
             continue;
         }
-        let Some(actual) = frames[&(ts + h * 3600)]
-            .pointer("/values/0")
-            .and_then(|v| v.as_f64())
-        else {
-            continue;
-        };
-        let Some(hold_v) = fc.get("hold").and_then(|v| v.as_f64()) else {
+        let Some(actual) = frames[&(ts + h * 3600)].room else {
             continue;
         };
         let base = short_v - actual;
@@ -1615,33 +1814,23 @@ fn compare_plan(frames: &BTreeMap<i64, Value>, key: &str) -> Value {
             hold_s.push(base);
             hold_m.push(hold_v - actual);
         }
-        if let Some(prof_v) = fc.get("profile").and_then(|v| v.as_f64()) {
-            let hour = f
-                .get("origin")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.get(11..13))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            if let Some(profile) = f.get("profile").and_then(|v| v.as_array())
-                && profile.len() == 24
+        if let Some(prof_v) = prof_opt
+            && let Some(profile) = f.profile
+        {
+            let hour = f.hour as usize;
+            let planned: Vec<f64> = (0..steps).map(|j| profile[(hour + j / 6) % 24]).collect();
+            if observed
+                .iter()
+                .zip(planned.iter())
+                .all(|(&o, &p)| (o - p).abs() <= 0.05)
             {
-                let planned: Vec<f64> = (0..steps)
-                    .filter_map(|j| profile[(hour + j / 6) % 24].as_f64())
-                    .collect();
-                if planned.len() == steps
-                    && observed
-                        .iter()
-                        .zip(planned.iter())
-                        .all(|(&o, &p)| (o - p).abs() <= 0.05)
-                {
-                    prof_s.push(base);
-                    prof_m.push(prof_v - actual);
-                    let pmin = planned.iter().copied().fold(f64::INFINITY, f64::min);
-                    let pmax = planned.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    if pmax - pmin > 0.05 {
-                        sw_s.push(base);
-                        sw_m.push(prof_v - actual);
-                    }
+                prof_s.push(base);
+                prof_m.push(prof_v - actual);
+                let pmin = planned.iter().copied().fold(f64::INFINITY, f64::min);
+                let pmax = planned.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if pmax - pmin > 0.05 {
+                    sw_s.push(base);
+                    sw_m.push(prof_v - actual);
                 }
             }
         }

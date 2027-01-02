@@ -384,7 +384,22 @@ where
         let mut backup = |cfg: &Value| -> Result<()> {
             save_json_atomic(&root.join(format!("before-native-{now}.json")), cfg)
         };
-        if !restore_only_mode || water.until.is_some() {
+        let sup_hb = x.get("heartbeat").and_then(val_i64_lenient).unwrap_or(0);
+        let main_alive = (0..90).contains(&(now - sup_hb));
+        let (pilot_ok, pilot_end) = pilot_window_permits(x, now);
+        let master_on = read_automation_enabled(root);
+        let sched_ok = !zont.require_schedule_match
+            || read_schedule(root, site) == site.schedule.hourly_target_c;
+        let permitted = master_on && pilot_ok && now >= late_watch && sched_ok;
+        let water_needs_restore_only = water.until.is_some_and(|u| {
+            let disabled_needs_restore =
+                !water.enabled && !(water.auto_resume == Some(true) && main_alive);
+            water.returning.unwrap_or(false)
+                || disabled_needs_restore
+                || !permitted
+                || (now >= u && (!main_alive || now >= u + 60))
+        });
+        if !restore_only_mode || water_needs_restore_only {
             let direct = water.enabled || water.armed.unwrap_or(false) || water.pending.is_some();
             let mut device = DeviceSession::new(api, site, zont, direct);
             let idle = water.pending.is_none()
@@ -393,12 +408,6 @@ where
                 && water.until.is_none()
                 && !water.alarm.unwrap_or(false)
                 && !water.prepared;
-
-            let (pilot_ok, pilot_end) = pilot_window_permits(x, now);
-            let master_on = read_automation_enabled(root);
-            let sched_ok = !zont.require_schedule_match
-                || read_schedule(root, site) == site.schedule.hourly_target_c;
-            let permitted = master_on && pilot_ok && now >= late_watch && sched_ok;
 
             let will_restore = water.until.is_some()
                 && (water.returning.unwrap_or(false) || !permitted || !water.enabled);
@@ -459,6 +468,15 @@ where
             let taken = match res {
                 Ok(t) => t,
                 Err(ClimateError::HotWaterDemand) => {
+                    // Sync fresh OpenTherm dhw=true reading before returning/persisting so portal
+                    // immediately displays DHW priority instead of 60s-old ch=true telemetry.
+                    if device.direct
+                        && device.bus_at > 0
+                        && device.bus.is_finite()
+                        && device.water.is_finite()
+                    {
+                        native::sync_live_telemetry(&mut water, &device, now);
+                    }
                     if water.until.is_some()
                         && let Err(restore_err) =
                             native::restore(&mut water, &device, now, &mut persist, false)
@@ -525,7 +543,10 @@ where
                     {
                         if water.ack == Some(true) {
                             let sent = water.sent.unwrap_or(0);
-                            let in_active_lease = !water.returning.unwrap_or(false) && now < until;
+                            let in_active_lease = !water.returning.unwrap_or(false)
+                                && now < until
+                                && permitted
+                                && water.enabled;
                             let bus_window_ok = water.confirmed.is_some()
                                 || water.standby.unwrap_or(false)
                                 || now.saturating_sub(sent) < 180;
@@ -541,7 +562,11 @@ where
                                     persist(&water)?;
                                     return finish_supervisor(sup_path, x, now, &water.message, true);
                                 }
-                            } else if water.returning.unwrap_or(false) || now >= until {
+                            } else if water.returning.unwrap_or(false)
+                                || now >= until
+                                || !permitted
+                                || !water.enabled
+                            {
                                 let since = *water.return_since.get_or_insert(now);
                                 if (0..site.safety.return_deadline_secs).contains(&(now - since)) {
                                     water.returning = Some(true);

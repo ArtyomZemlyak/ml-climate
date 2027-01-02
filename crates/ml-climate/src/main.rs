@@ -550,6 +550,7 @@ fn cmd_daemon(args: &[String]) {
             latest_state: RwLock::new(initial_frame),
             controller_lock: ControllerLock::for_state_dir(&state_root),
             state_write_lock: Mutex::new(()),
+            api_cache: Mutex::default(),
         });
 
         // Advance virtual simulator every 10 seconds in demo mode so the portal updates live.
@@ -654,6 +655,7 @@ fn cmd_daemon(args: &[String]) {
         })),
         controller_lock,
         state_write_lock: Mutex::new(()),
+        api_cache: Mutex::default(),
     });
 
     // Observer thread (5-minute aligned schedule; +10s offset in --read-only shadow mode).
@@ -782,6 +784,27 @@ fn cmd_daemon(args: &[String]) {
     run_server(ctx).expect("http server");
 }
 
+fn restore_only_has_pending_lease(state_root: &Path, now: i64) -> bool {
+    let native_needs_check = match backend_zont::native::NativeState::read(state_root) {
+        Ok(st) => st.until.is_some() || st.returning.unwrap_or(false),
+        // Never fast-exit if native.json is unreadable or corrupt; let restore_only report it.
+        Err(_) => true,
+    };
+    if native_needs_check {
+        return true;
+    }
+    match climate_core::config::read_json_opt::<Value>(&state_root.join("supervisor.json")) {
+        Ok(Some(v)) => {
+            v.get("until").is_some_and(|u| !u.is_null())
+                || v.get("late_watch")
+                    .and_then(backend_zont::supervisor::val_i64_lenient)
+                    .is_some_and(|lw| lw > now)
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 fn cmd_restore_only(args: &[String]) {
     let site = load_site(args, true);
     let state_root = PathBuf::from(flag_val(args, "--state").unwrap_or_else(|| usage()));
@@ -789,6 +812,10 @@ fn cmd_restore_only(args: &[String]) {
         eprintln!("Invalid backend.zont configuration: {e}");
         std::process::exit(1);
     });
+    // Fast-exit with zero lock contention or credential/network I/O when no lease is active.
+    if !restore_only_has_pending_lease(&state_root, unix_now()) {
+        return;
+    }
     let client = load_live_client(zont.device_id);
     let lock = ControllerLock::for_state_dir(&state_root);
     let _guard = match lock.lock_blocking() {

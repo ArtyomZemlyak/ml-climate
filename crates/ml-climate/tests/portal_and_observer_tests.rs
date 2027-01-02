@@ -134,6 +134,7 @@ fn live_http_server_status_headers_csrf_read_only_and_flock() {
             latest_state: RwLock::new(initial_status.clone()),
             controller_lock: ControllerLock::for_state_dir(&dir),
             state_write_lock: Mutex::new(()),
+            api_cache: Mutex::default(),
         })
     };
 
@@ -349,6 +350,7 @@ fn live_http_server_status_headers_csrf_read_only_and_flock() {
         latest_state: RwLock::new(initial_status.clone()),
         controller_lock: ControllerLock::for_state_dir(&dir),
         state_write_lock: Mutex::new(()),
+        api_cache: Mutex::default(),
     });
     let relaxed_enable = send_raw_http(
         relaxed_ctx,
@@ -532,6 +534,74 @@ fn chart_decisions_merges_predictions_and_sqlite_execution_bins() {
     assert_eq!(out["summary"]["applied_pause_min"], 10);
     assert_eq!(out["summary"]["boiler_on_min"], 20);
     assert_eq!(out["summary"]["slots_with_rl"], 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prune_predictions_journal_and_read_cache_invalidation() {
+    let dir = temp_dir("journal_cache");
+    let now = unix_now();
+    let old_ts = (now - 60 * 86_400).div_euclid(600) * 600;
+    let keep_ts = (now - 2 * 3600).div_euclid(600) * 600;
+    let fmt_iso = |ts: i64| climate_core::config::format_local_minute(0, ts);
+
+    let jpath = dir.join("predictions.jsonl");
+    let old_line = json!({"mode":"live","checked":old_ts + 15,"origin":fmt_iso(old_ts),"transition_v1":{"1":{"profile":23.0,"hold":23.0}}}).to_string();
+    let keep_line = json!({"mode":"live","checked":keep_ts + 15,"origin":fmt_iso(keep_ts),"transition_v1":{"1":{"profile":23.4,"hold":23.5}}}).to_string();
+    // Pad old lines above 6 MiB threshold so compaction triggers cleanly
+    let mut big = String::with_capacity(7_500_000);
+    for _ in 0..65_000 {
+        big.push_str(&old_line);
+        big.push('\n');
+    }
+    big.push_str(&keep_line);
+    big.push('\n');
+    std::fs::write(&jpath, &big).expect("write oversized journal");
+
+    let dropped =
+        ml_climate::observer::prune_predictions_journal(&jpath, 35, now).expect("prune journal");
+    assert_eq!(dropped, 65_000);
+    let remaining = std::fs::read_to_string(&jpath).expect("read compacted journal");
+    assert_eq!(remaining.lines().count(), 1);
+    assert!(remaining.contains("23.4"));
+
+    // Verify /api/accuracy?series=1 caches response and invalidates when predictions.jsonl grows
+    let site = SiteConfig::default_sim();
+    let ctx = Arc::new(AppContext {
+        site,
+        state_root: dir.clone(),
+        live_folder: Some(dir.clone()),
+        assets_dir: dir.clone(),
+        models_dir: None,
+        supervised: false,
+        read_only: false,
+        bind_host: "127.0.0.1".into(),
+        port: 8766,
+        latest_state: RwLock::new(json!({"mode": "live", "checked": now})),
+        controller_lock: ControllerLock::for_state_dir(&dir),
+        state_write_lock: Mutex::new(()),
+        api_cache: Mutex::default(),
+    });
+    let r1 = send_raw_http(
+        Arc::clone(&ctx),
+        "GET /api/accuracy?series=1 HTTP/1.1\r\nHost: 127.0.0.1:8766\r\n\r\n",
+    );
+    assert!(r1.starts_with("HTTP/1.1 200 OK"));
+    let b1: Value = serde_json::from_str(r1.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(b1["series"].as_array().unwrap().len(), 1);
+
+    // Append second prediction line -> cache key length changes -> immediate invalidation!
+    let keep_ts2 = keep_ts + 600;
+    let keep_line2 = json!({"mode":"live","checked":keep_ts2 + 15,"origin":fmt_iso(keep_ts2),"transition_v1":{"1":{"profile":23.8,"hold":23.8}}}).to_string();
+    std::fs::write(&jpath, format!("{keep_line}\n{keep_line2}\n")).expect("append journal");
+    let r2 = send_raw_http(
+        Arc::clone(&ctx),
+        "GET /api/accuracy?series=1 HTTP/1.1\r\nHost: 127.0.0.1:8766\r\n\r\n",
+    );
+    assert!(r2.starts_with("HTTP/1.1 200 OK"));
+    let b2: Value = serde_json::from_str(r2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(b2["series"].as_array().unwrap().len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

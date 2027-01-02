@@ -884,7 +884,7 @@ pub fn read_circuits<T: ZontTransport>(
     if w.get("online").and_then(|v| v.as_bool()) != Some(true)
         || w.pointer("/state/name").and_then(|v| v.as_str()) != Some("online")
     {
-        return Err(ClimateError::Validation("Offline".into()));
+        return Err(ClimateError::TransientHttp("Offline".into()));
     }
     let cs = w
         .get("circuits")
@@ -960,7 +960,9 @@ pub fn read_boiler_sample<T: ZontTransport>(
     }
     let at = pts[0].0;
     if !(0..180).contains(&(end - at)) || pts.iter().any(|(t, _)| *t != at) {
-        return Err(ClimateError::Validation("Unaligned boiler sample".into()));
+        return Err(ClimateError::TransientHttp(
+            "Unaligned boiler sample".into(),
+        ));
     }
     let flags = pts[0]
         .1
@@ -1039,6 +1041,32 @@ pub fn within_tol(a: f64, b: f64, tol: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= tol
 }
 
+pub fn sync_live_telemetry<T: ZontTransport>(
+    s: &mut NativeState,
+    device: &DeviceSession<'_, T>,
+    now: i64,
+) {
+    s.link = Some("verified".into());
+    s.link_checked = Some(now);
+    if let Some(rx) = device.last_rx {
+        s.last_received = Some(rx);
+    }
+    if let Some(mem) = device.memory_pct {
+        s.memory = Some(mem);
+    }
+    if device.direct && device.bus_at > 0 && device.bus.is_finite() && device.water.is_finite() {
+        s.boiler_sample = Some(BoilerSample {
+            at: device.bus_at,
+            request: device.bus,
+            flow: device.water,
+            flame: device.flame,
+            ch: device.ch,
+            dhw: device.dhw,
+            fault: device.fault,
+        });
+    }
+}
+
 /// Check whether `ts` falls inside a confirmed, just-restored prior lease window.
 pub fn lease_active_at(s: &NativeState, ts: i64) -> bool {
     s.ack.unwrap_or(false)
@@ -1048,8 +1076,26 @@ pub fn lease_active_at(s: &NativeState, ts: i64) -> bool {
         )
 }
 
-fn slot_handover(prior_lease: Option<&NativeState>, stamp: i64) -> bool {
-    prior_lease.is_some_and(|s| s.slot == Some(stamp - 600) && lease_active_at(s, stamp))
+fn lease_active_within(s: &NativeState, ts: i64, grace_after: i64) -> bool {
+    s.ack.unwrap_or(false)
+        && matches!(
+            (s.sent, s.restored_at),
+            (Some(sent), Some(restored_at)) if sent <= ts && ts <= restored_at.saturating_add(grace_after)
+        )
+}
+
+fn slot_handover(prior_lease: Option<&NativeState>, stamp: i64, now: i64) -> bool {
+    prior_lease.is_some_and(|s| {
+        s.slot == Some(stamp - 600)
+            && s.ack.unwrap_or(false)
+            && matches!(
+                (s.sent, s.restored_at),
+                (Some(sent), Some(restored_at))
+                    if sent <= stamp
+                        && restored_at >= stamp - 90
+                        && (0..120).contains(&(now - restored_at))
+            )
+    })
 }
 
 fn demand_matches_air<T: ZontTransport>(
@@ -1067,26 +1113,16 @@ fn demand_matches_air<T: ZontTransport>(
     let Some(restored_at) = s.restored_at else {
         return false;
     };
-    if !(lease_active_at(s, device.demand_at) && (0..120).contains(&(check_ts - restored_at))) {
+    if !(lease_active_within(s, device.demand_at, 15)
+        && (0..120).contains(&(check_ts - restored_at)))
+    {
         return false;
     }
     if !air_active || device.demand {
         return false;
     }
-    if let Some(air_io) = &device.air_io
-        && air_io.get("mode_id").and_then(|v| v.as_i64()) == Some(device.zont.normal_mode_id)
-    {
-        match air_io.get("status") {
-            None | Some(Value::Null) => {}
-            Some(v) => {
-                return match v.as_i64() {
-                    Some(0) => !air_active,
-                    Some(1) => air_active,
-                    _ => v.as_bool() == Some(air_active),
-                };
-            }
-        }
-    }
+    // Right after restore(), v3 `air.active` flips to `true` immediately while archived
+    // `load_data` demand and `load_io` `air_io.status` can still reflect the parked lease for 10-30s.
     true
 }
 
@@ -1152,7 +1188,28 @@ pub fn physical_target_with_prior<T: ZontTransport>(
     let air_active = air.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
     if temp == 0 {
         if !air_active {
-            return Ok((None, Some("RL выбрал паузу. Запрос уже снят".into())));
+            // Preemptively hold off native ZONT relay if room is within 0.15 °C of cut-in,
+            // preventing a spurious full-PZA burst right after a prior pause expires.
+            let near_cut_in = match (
+                air.get("actual_temp")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite()),
+                air.get("target_temp")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite()),
+                air.get("hysteresis")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite()),
+            ) {
+                (Some(actual), Some(target_c), Some(hyst)) => {
+                    let pre_margin = 0.15f64.min(hyst.max(0.0));
+                    actual <= (target_c - hyst + pre_margin).min(target_c)
+                }
+                _ => false,
+            };
+            if !near_cut_in {
+                return Ok((None, Some("RL выбрал паузу. Запрос уже снят".into())));
+            }
         }
         return Ok((Some(0), None));
     }
@@ -1193,7 +1250,7 @@ pub fn physical_target_with_prior<T: ZontTransport>(
             ));
         }
         let bus_from_prior_lease = prior_lease.is_some_and(|s| {
-            lease_active_at(s, device.bus_at)
+            lease_active_within(s, device.bus_at, 45)
                 && s.restored_at
                     .is_some_and(|ra| (0..120).contains(&(now - ra)))
         });
@@ -1430,13 +1487,14 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
         return Err(ClimateError::Validation("Проверьте возврат в ZONT".into()));
     }
 
-    update_sample(s, &a, &b, now)?;
+    let done_at = device.api.now_secs().clamp(now, now.saturating_add(60));
+    update_sample(s, &a, &b, done_at)?;
     s.lease_read_errs = None;
     s.lease_read_err_since = None;
     s.standby = None;
     s.standby_at = None;
     let sent = s.sent.unwrap_or(0);
-    if !s.ack.unwrap_or(false) && now < sent + 720 {
+    if !s.ack.unwrap_or(false) && done_at < sent + 720 {
         s.enabled = false;
         s.returning = None;
         s.return_since = None;
@@ -1450,7 +1508,7 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
         s.returning = None;
         s.return_since = None;
         if s.ack.unwrap_or(false) {
-            s.restored_at = Some(now);
+            s.restored_at = Some(done_at);
         } else {
             s.restored_at = None;
         }
@@ -1661,12 +1719,14 @@ pub fn recovery_target_with_prior<T: ZontTransport>(
         .filter(|v| v.is_finite());
     let air_active = air.get("active").and_then(|v| v.as_bool());
     let stamp = now.div_euclid(600) * 600;
-    let handover = slot_handover(prior_lease, stamp);
+    let handover = slot_handover(prior_lease, stamp, now);
+    let active_lag_ok = active == air_active
+        || (active == Some(false) && air_active == Some(true) && (handover || temp == 0));
     if !known_lag
         || band.is_none()
         || band != air_hyst
         || air_active.is_none()
-        || (active != air_active && !handover)
+        || !active_lag_ok
         || !air_active.is_some_and(|aa| demand_matches_air(device, aa, prior_lease, now))
         || !within_tol(room, p_room, 0.2)
         || (device.zont.require_schedule_match && device.site.goal_at(now + 780) != p_goal)
@@ -2841,11 +2901,17 @@ pub fn joint_target_with_prior<T: ZontTransport>(
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite());
     let air_active = air.get("active").and_then(|v| v.as_bool());
-    let handover = slot_handover(prior_lease, stamp);
+    let vote_heat = vote
+        .get("heat")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| ClimateError::Validation("Missing vote heat".into()))?;
+    let handover = slot_handover(prior_lease, stamp, now);
+    let active_lag_ok = Some(plan_active) == air_active
+        || (!plan_active && air_active == Some(true) && (handover || !vote_heat));
     if plan_band.is_none()
         || plan_band != air_hyst
         || air_active.is_none()
-        || (Some(plan_active) != air_active && !handover)
+        || !active_lag_ok
         || vote.get("observed").and_then(|v| v.as_bool()) != Some(plan_active)
         || !air_active.is_some_and(|aa| demand_matches_air(device, aa, prior_lease, now))
         || (device.zont.require_schedule_match && device.site.goal_at(now + 780) != goal)
@@ -2855,10 +2921,6 @@ pub fn joint_target_with_prior<T: ZontTransport>(
             Some("Изменился запрос или расписание. Оставляю ZONT".into()),
         ));
     }
-    let vote_heat = vote
-        .get("heat")
-        .and_then(|v| v.as_bool())
-        .ok_or_else(|| ClimateError::Validation("Missing vote heat".into()))?;
     let (min_g, max_g) = frame_goal_horizon(frame, device.site, device.zont, now);
     let band_goal = if vote_heat { max_g } else { min_g };
     if let Some(reason) = options.veto_reason(vote_heat, band_goal, frame) {
@@ -3459,6 +3521,14 @@ where
         restore(s, device, now, persist, natural)?;
         let wall_fast = restore_wall.elapsed() < Duration::from_secs(15);
         let clock_fast = device.api.now_secs().saturating_sub(restore_clock_start) < 15;
+        let live_now = device.api.now_secs();
+        let eff_now = if (0..60).contains(&(live_now - now)) {
+            live_now
+        } else {
+            now
+        };
+        let next_slot_ready = eff_now.rem_euclid(600) < safety.slot_window_secs
+            && eff_now.div_euclid(600) != s.slot.unwrap_or(0).div_euclid(600);
         let chain = !restore_only
             && natural
             && s.until.is_none()
@@ -3467,14 +3537,12 @@ where
             && permitted
             && options.is_some()
             && wall_fast
-            && clock_fast;
+            && clock_fast
+            && next_slot_ready;
         if !chain {
             return Ok(true);
         }
-        let live_now = device.api.now_secs();
-        if (0..60).contains(&(live_now - now)) {
-            now = live_now;
-        }
+        now = eff_now;
     }
     if restore_only {
         return Ok(false);
@@ -3494,7 +3562,6 @@ where
         persist(s)?;
     }
 
-    let mut frame: Option<Value> = None;
     if !permitted && (s.armed.unwrap_or(false) || s.enabled) && s.until.is_none() {
         s.armed = None;
         s.enabled = false;
@@ -3504,7 +3571,10 @@ where
         persist(s)?;
     }
 
-    if s.watch_schedule.unwrap_or(false)
+    for chain_pass in 0..2 {
+        let mut frame: Option<Value> = None;
+
+        if s.watch_schedule.unwrap_or(false)
         && s.pending.is_none()
         && s.stage.is_none()
         && s.until.is_none()
@@ -3565,11 +3635,13 @@ where
             frame = Some(f);
         }
     } else if s.watch_schedule.unwrap_or(false) && (s.until.is_some() || s.pending.is_some()) {
-        s.link = None;
-        s.link_checked = None;
-        s.last_received = None;
         s.observed = None;
-        s.boiler_sample = None;
+        if s.until.is_none() {
+            s.link = None;
+            s.link_checked = None;
+            s.last_received = None;
+            s.boiler_sample = None;
+        }
     }
 
     if s.stage.is_some() {
@@ -3671,6 +3743,7 @@ where
                 }
             }
             update_sample(s, &a, &b, now)?;
+            sync_live_telemetry(s, device, now);
             if s.layout.is_some() {
                 s.watch_schedule = Some(true);
                 s.pin = s.pin.or(s.air);
@@ -3805,6 +3878,7 @@ where
         return Err(ClimateError::Validation("Live circuit check failed".into()));
     }
     update_sample(s, &a, &b, now)?;
+    sync_live_telemetry(s, device, now);
 
     let lay = s
         .layout
@@ -3826,21 +3900,42 @@ where
             .ok_or_else(|| ClimateError::Validation("Missing active preset".into()))?;
         let am = a.get("current_mode").and_then(|v| v.as_i64());
         let wm = w.get("current_mode").and_then(|v| v.as_i64());
-        if am == Some(normal_id)
+        let early_restored = am == Some(normal_id)
             && wm == Some(parked)
             && is_zero_or_null(a.get("time_left"))
-            && is_zero_or_null(w.get("time_left"))
-        {
-            restore(s, device, now, persist, true)?;
-            return Ok(true);
-        }
-        if s.ack.unwrap_or(false)
+            && is_zero_or_null(w.get("time_left"));
+        let finishing_restored = s.ack.unwrap_or(false)
             && now >= until.saturating_sub(safety.finish_grace_secs)
             && (am == Some(mid) || am == Some(normal_id))
             && (wm == Some(mid) || wm == Some(parked))
-            && (am == Some(normal_id) || (desired != 0 && wm == Some(parked)))
-        {
+            && (am == Some(normal_id) || (desired != 0 && wm == Some(parked)));
+        if early_restored || finishing_restored {
+            let restore_wall = Instant::now();
+            let restore_clock_start = device.api.now_secs();
             restore(s, device, now, persist, true)?;
+            let wall_fast = restore_wall.elapsed() < Duration::from_secs(15);
+            let clock_fast = device.api.now_secs().saturating_sub(restore_clock_start) < 15;
+            let live_now = device.api.now_secs();
+            let eff_now = if (0..60).contains(&(live_now - now)) {
+                live_now
+            } else {
+                now
+            };
+            let next_slot_ready = eff_now.rem_euclid(600) < safety.slot_window_secs
+                && eff_now.div_euclid(600) != s.slot.unwrap_or(0).div_euclid(600);
+            let chain = chain_pass == 0
+                && !restore_only
+                && s.until.is_none()
+                && !s.alarm.unwrap_or(false)
+                && s.enabled
+                && permitted
+                && wall_fast
+                && clock_fast
+                && next_slot_ready;
+            if chain {
+                now = eff_now;
+                continue;
+            }
             return Ok(true);
         }
         inspect_lease(s, device, now, &a, &b, &cs)?;
@@ -3859,6 +3954,9 @@ where
                 flow: device.water,
                 target: desired,
             });
+            s.returning = Some(true);
+            s.return_since.get_or_insert(now);
+            persist(s)?;
             restore(s, device, now, persist, false)?;
             if s.until.is_none() && !s.alarm.unwrap_or(false) {
                 s.message =
@@ -3976,7 +4074,13 @@ where
     };
 
     if let Some(r) = reason {
-        s.slot = Some(stamp);
+        // Keep the 10-min slot open for reactive retry within slot_window_secs only when room
+        // is near native cut-in (<= goal + 0.25 °C); warm rooms stamp s.slot to avoid redundant reads.
+        let near_watch =
+            r == "RL выбрал паузу. Запрос уже снят" && room <= device.site.goal_at(now) + 0.25;
+        if !near_watch {
+            s.slot = Some(stamp);
+        }
         s.message = r;
         persist(s)?;
         return Ok(true);
@@ -4001,7 +4105,8 @@ where
         can_send,
         persist,
     )? {
-        s.slot = Some(stamp);
+        // Keep slot open so a transient pre-send condition change (e.g. brief DHW tap) can retry
+        // cleanly within slot_window_secs without dropping the whole 10-min slot.
         s.message = "Перед отправкой изменились условия. Команда отменена".into();
         if let Some(dec) = s.decision.as_mut() {
             dec.target = None;
@@ -4009,6 +4114,8 @@ where
         }
         persist(s)?;
         return Ok(true);
+    }
+    return Ok(true);
     }
     Ok(true)
 }

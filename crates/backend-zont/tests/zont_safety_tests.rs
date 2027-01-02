@@ -2366,3 +2366,185 @@ fn standby_wakeup_after_3min_allows_bus_propagation_and_still_aborts_if_stuck() 
         "diagnostic must record exact mismatch telemetry, got: {diag}"
     );
 }
+
+#[test]
+fn active_lease_preserves_telemetry_unaligned_is_transient_and_preemptive_pause_works() {
+    let dir = temp_dir("wave1_safety");
+    let (site, zont) = synthetic_site_and_zont();
+    let slot = 1_767_225_600 + 19 * 3600;
+    let now = slot + 30;
+    let goal = site.goal_at(now);
+    let cfg = synthetic_water_config(&site, &zont);
+    let layout = parse_layout(&cfg, &zont).unwrap().unwrap();
+    let mode_48 = *layout.ids.get("48").unwrap();
+    let mode_parked = *layout.ids.get("0").unwrap();
+
+    // 1. Preemptive pause near cut-in: actual=23.85, target=24.0, hyst=0.2 -> cut-in 23.8 + 0.15 = 23.95 -> returns Some(0)
+    let api_noop = MockTransport::new(zont.device_id, now, |_, _| Ok(json!({"ok": true})));
+    let mut dev_noop = DeviceSession::new(&api_noop, &site, &zont, true);
+    dev_noop.configuration = Some(cfg.clone());
+    let air_near_cutin =
+        json!({"active": false, "actual_temp": 23.85, "target_temp": 24.0, "hysteresis": 0.2});
+    let air_warm =
+        json!({"active": false, "actual_temp": 24.20, "target_temp": 24.0, "hysteresis": 0.2});
+    let boiler_idle = json!({"active": false, "target_temp": 50.0});
+    let (p_pre, r_pre) =
+        physical_target_with_prior(0, None, &air_near_cutin, &boiler_idle, &dev_noop, None, now)
+            .expect("preemptive pause near cut-in");
+    assert_eq!(p_pre, Some(0));
+    assert!(r_pre.is_none());
+    let (p_warm, r_warm) =
+        physical_target_with_prior(0, None, &air_warm, &boiler_idle, &dev_noop, None, now)
+            .expect("warm pause no-op");
+    assert_eq!(p_warm, None);
+    assert_eq!(r_warm.as_deref(), Some("RL выбрал паузу. Запрос уже снят"));
+
+    // 2. Active lease MUST preserve & refresh link, last_received, memory, and boiler_sample (NOT wipe to None)
+    let dev_resp = synthetic_devices_api(&site, &zont, &cfg, &layout, now, goal - 0.2, -10.0);
+    let load_ok = synthetic_load_data_api(&zont, now, goal - 0.2, 46.5, 48.0, true, false, false);
+    let v3_active = synthetic_v3_devices(
+        &zont,
+        mode_48,
+        zont.paired_air_park_temp_c,
+        false,
+        Some(7),
+        mode_48,
+        48.0,
+        true,
+        Some(7),
+        Some(48.0),
+        true,
+        false,
+        goal - 0.2,
+        -10.0,
+    );
+    let api_active = MockTransport::new(zont.device_id, now, move |url, _| {
+        if url == V3_DEVICES {
+            Ok(v3_active.clone())
+        } else if url.ends_with("load_data") {
+            Ok(load_ok.clone())
+        } else {
+            Ok(dev_resp.clone())
+        }
+    });
+    let mut active_state = NativeState {
+        prepared: true,
+        enabled: true,
+        watch_schedule: Some(true),
+        air: Some(0.2),
+        boiler: Some(5.0),
+        layout: Some(layout.clone()),
+        slot: Some(slot),
+        desired: Some(48),
+        sent: Some(now - 120),
+        until: Some(now + 480),
+        ack: Some(true),
+        confirmed: Some(now - 100),
+        ..Default::default()
+    };
+    let mut dev_act = DeviceSession::new(&api_active, &site, &zont, true);
+    let opts = HeatControls::default();
+    supervise(
+        &mut active_state,
+        &mut dev_act,
+        now,
+        &mut || Ok(json!({})),
+        &mut |_| Ok(()),
+        &mut |_| Ok(()),
+        true,
+        false,
+        Some(&opts),
+        &mut || true,
+    )
+    .expect("active lease tick");
+    assert_eq!(active_state.link.as_deref(), Some("verified"));
+    assert_eq!(active_state.last_received, Some(now - 5));
+    assert_eq!(active_state.memory, Some(42));
+    let bs = active_state
+        .boiler_sample
+        .as_ref()
+        .expect("active lease must preserve & refresh boiler_sample");
+    assert_eq!(bs.request, 48.0);
+    assert_eq!(bs.flow, 46.5);
+    assert!(bs.ch);
+
+    // 3. Single-tick unaligned OpenTherm measurements returns TransientHttp (not hard Validation)
+    let dev_resp2 = synthetic_devices_api(&site, &zont, &cfg, &layout, now, goal - 0.2, -10.0);
+    let mut load_unaligned =
+        synthetic_load_data_api(&zont, now, goal - 0.2, 46.5, 48.0, true, false, false);
+    load_unaligned["responses"][0]["z3k_boiler_adapter"][zont.adapter_id.to_string()]["cs"] =
+        json!([[now - 12, 48.0]]);
+    let api_unaligned = MockTransport::new(zont.device_id, now, move |url, _| {
+        if url.ends_with("load_data") {
+            Ok(load_unaligned.clone())
+        } else {
+            Ok(dev_resp2.clone())
+        }
+    });
+    let mut dev_un = DeviceSession::new(&api_unaligned, &site, &zont, true);
+    let err = dev_un
+        .check(now, false, Some(&layout))
+        .expect_err("unaligned OpenTherm must error");
+    assert!(
+        err.is_transient(),
+        "single-tick unaligned OpenTherm must be transient, got: {err:?}"
+    );
+
+    // 4. restore_only skips unexpired or <60s-expired lease when main daemon heartbeat is fresh,
+    //    but immediately restores when overdue >= 60s (or daemon heartbeat stale).
+    save_json_atomic(&dir.join("automation.json"), &json!(true)).unwrap();
+    save_json_atomic(&dir.join("control-options.json"), &opts).unwrap();
+    save_json_atomic(
+        &dir.join("supervisor.json"),
+        &json!({ "heartbeat": now - 10, "fault": false, "reason": "OK" }),
+    )
+    .unwrap();
+    let mut active_for_ro = active_state.clone();
+    active_for_ro.until = Some(now - 20); // expired only 20s ago while main daemon is alive
+    save_json_atomic(&dir.join("native.json"), &active_for_ro).unwrap();
+
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_c = std::sync::Arc::clone(&calls);
+    let api_zero = MockTransport::new(zont.device_id, now, move |_, _| {
+        calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(json!({"ok": true}))
+    });
+    restore_only(&dir, &site, &zont, now, &api_zero).expect("restore_only yields to live daemon");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "restore_only must not make ZONT calls when main daemon is alive and <60s past expiry"
+    );
+
+    // Once overdue >= 60s, restore_only MUST step in and restore immediately!
+    let v3_ret = synthetic_v3_devices(
+        &zont,
+        zont.normal_mode_id,
+        goal,
+        true,
+        None,
+        mode_parked,
+        15.0,
+        false,
+        None,
+        Some(48.0),
+        true,
+        false,
+        goal - 0.2,
+        -10.0,
+    );
+    let dev_ret = synthetic_devices_api(&site, &zont, &cfg, &layout, now + 65, goal - 0.2, -10.0);
+    let api_overdue = MockTransport::new(zont.device_id, now + 65, move |url, _| {
+        if url == V3_DEVICES {
+            Ok(v3_ret.clone())
+        } else {
+            Ok(dev_ret.clone())
+        }
+    });
+    restore_only(&dir, &site, &zont, now + 65, &api_overdue)
+        .expect("restore_only must restore when overdue >= 60s");
+    let reloaded = NativeState::read(&dir).expect("reload native after overdue restore");
+    assert!(reloaded.until.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

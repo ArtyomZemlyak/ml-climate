@@ -26,3 +26,7 @@ ProtectHome=true
 ReadWritePaths=/var/lib/ml-climate
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=128M
+# Tag stderr lines as warning so LogLevelMax=warning suppresses PID-1 Starting/Finished info spam
+# while keeping every Rust eprintln! error and panic visible in journald.
+SyslogLevel=warning
+LogLevelMax=warning

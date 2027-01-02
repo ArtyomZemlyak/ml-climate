@@ -936,6 +936,58 @@ function makeHarness({ search = "", storage = {} } = {}) {
     assert.equal(el.get("legDecBoiler").hidden, true);
   }
 
+  // 9. Wave 1 UX polish: standby pill, diagnostic in #problem on alarm, controls.rs RU_TO_EN, and plot retry
+  {
+    const hW1 = makeHarness();
+    const { elements: el, device: dev, origin: org, context: ctx, content: txt } = hW1;
+    dev.automation.native = {
+      revision: 9,
+      prepared: true,
+      enabled: true,
+      until: org + 500,
+      desired: 44,
+      standby: true,
+      confirmed: null,
+      checked: Math.floor(Date.now() / 1000),
+      link: "verified",
+      temperatures: [36, 40, 44, 48, 50, 56],
+    };
+    await vm.runInContext("refresh()", ctx);
+    assert.equal(txt("nativeStatus"), "Warm · standby");
+    assert.equal(txt("pill"), "Warm · standby");
+    // Anti-cycling standby (standby=true AND confirmed set) must still display standby pill
+    dev.automation.native.confirmed = org - 30;
+    await vm.runInContext("refresh()", ctx);
+    assert.equal(txt("nativeStatus"), "Warm · standby");
+    assert.equal(txt("pill"), "Warm · standby");
+    el.get("langRu").onclick();
+    assert.equal(txt("nativeStatus"), "Вода тёплая · ждём");
+    el.get("langEn").onclick();
+
+    // Alarm diagnostic surfaces directly in top #problem banner
+    dev.automation.native.until = null;
+    dev.automation.native.alarm = true;
+    dev.automation.native.diagnostic = "bus=54.0 b_tgt=54.0 water=42.0 target=44 ch=false w_active=true";
+    await vm.runInContext("refresh()", ctx);
+    assert.match(txt("problem"), /bus=54\.0 b_tgt=54\.0/);
+
+    // controls.rs veto strings translate cleanly into English
+    assert.equal(
+      vm.runInContext(`trBackend("Запуск нагрева от RL запрещён")`, ctx),
+      "RL heating disabled in permissions"
+    );
+    assert.equal(
+      vm.runInContext(`trBackend("Гистерезис RL сохраняет текущий запрос")`, ctx),
+      "RL forecast deadband keeps current demand"
+    );
+
+    // If initial plot() failed (points.length === 0), refresh() retries plot() automatically
+    vm.runInContext("points = []", ctx);
+    await vm.runInContext("refresh()", ctx);
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(vm.runInContext("points.length", ctx) > 0, "refresh() must retry plot() when points is empty");
+  }
+
   console.log("All ml-climate web portal & simulator tests passed (EN + RU)");
 })().catch(err => {
   console.error(err);

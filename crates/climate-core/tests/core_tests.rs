@@ -600,3 +600,79 @@ fn model_bundle_prefers_valid_v3_ignores_invalid_v3_and_hot_reloads() {
     assert!(recov.peak.is_finite() && recov.rl_n > 0 && recov.ml_n > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn telemetry_wal_idempotent_upsert_and_pruning() {
+    let dir = temp_dir("wal_prune");
+    let now = 1_767_225_600i64;
+    let old_ts = now - 200 * 86_400;
+    let keep_ts = now - 10 * 86_400;
+
+    // 1. Save points including a NULL -> value transition and unchanged re-write
+    climate_core::telemetry::save_flat_points(
+        &dir,
+        &[
+            ("z3k_radio_sensor/1/temperature", old_ts, Some(21.0)),
+            ("z3k_radio_sensor/1/temperature", keep_ts, None),
+        ],
+    )
+    .expect("initial save_flat_points");
+    climate_core::telemetry::save_flat_points(
+        &dir,
+        &[
+            ("z3k_radio_sensor/1/temperature", old_ts, Some(21.0)),
+            ("z3k_radio_sensor/1/temperature", keep_ts, Some(23.5)),
+        ],
+    )
+    .expect("upsert NULL -> val and skip identical");
+
+    let conn = climate_core::telemetry::open_readonly(&dir).expect("open_readonly");
+    let pts = climate_core::telemetry::query_series(
+        &conn,
+        "z3k_radio_sensor/1/temperature",
+        old_ts - 60,
+        now,
+    )
+    .expect("query_series");
+    assert_eq!(pts.len(), 2);
+    assert_eq!(pts[1], (keep_ts, Some(23.5)));
+    drop(conn);
+
+    // 2. prune_old_points deletes rows older than 180d and enforces >=90d floor
+    let deleted = climate_core::telemetry::prune_old_points(&dir, 180, now).expect("prune points");
+    assert_eq!(deleted, 1);
+    let conn2 = climate_core::telemetry::open_readonly(&dir).expect("open_readonly2");
+    let after = climate_core::telemetry::query_series(
+        &conn2,
+        "z3k_radio_sensor/1/temperature",
+        old_ts - 60,
+        now,
+    )
+    .expect("query_series after prune");
+    assert_eq!(after.len(), 1);
+    drop(conn2);
+    // Asking for keep_days=1 must still enforce >=90d floor so keep_ts (-10d) survives!
+    let deleted_floor =
+        climate_core::telemetry::prune_old_points(&dir, 1, now).expect("prune floor");
+    assert_eq!(deleted_floor, 0);
+
+    // 3. prune_old_forecasts deletes old forecast-<unix_hour>.json.gz beyond keep_days while enforcing >=35d floor
+    let now_hr = now.div_euclid(3600);
+    std::fs::write(
+        dir.join(format!("forecast-{}.json.gz", now_hr - 120 * 24)),
+        b"old",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("forecast-{}.json.gz", now_hr - 20 * 24)),
+        b"new",
+    )
+    .unwrap();
+    let pruned_fc = climate_core::weather::prune_old_forecasts(&dir, 95, now);
+    assert_eq!(pruned_fc, 1);
+    assert!(!dir.join(format!("forecast-{}.json.gz", now_hr - 120 * 24)).exists());
+    assert!(dir.join(format!("forecast-{}.json.gz", now_hr - 20 * 24)).exists());
+    assert_eq!(climate_core::weather::prune_old_forecasts(&dir, 5, now), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

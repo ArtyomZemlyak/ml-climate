@@ -798,7 +798,7 @@ const I18N={
   pzaShort:v=>`Weather max ${v}`, boilerPzaInfo:(f,p)=>`Boiler room ${f} · Weather limit (PZA) ${p}`,
   bandHintOn:b=>`Triggers only if 1h forecast deviates by > ±${b}C.`,
   bandHintOff:"No extra deadband — RL policy + ML safety + PZA apply.",
-  noData:"No data", blocked:"STOP · verify", returning:"Returning", cmd:"HEATING ", busCheck:"Checking bus",
+  noData:"No data", blocked:"STOP · verify", returning:"Returning", cmd:"HEATING ", standbyPill:"Warm · standby", busCheck:"Checking bus",
   waitHist:"Waiting history", active:"ON · watching", sendingReq:"Sending…", off:"OFF",
   presets:"Water presets: ", presetsUnconf:"unverified presets", andPause:" °C + hold-off", mem:" · flash ",
   hystLine:(a,b,t)=>`Hysteresis: air ±${a}C · boiler ${b}C${t?" ("+t+")":""}`,
@@ -1018,7 +1018,7 @@ const I18N={
   pzaShort:v=>`Макс. вода ${v}`, boilerPzaInfo:(f,p)=>`Котельная ${f} · макс. вода по погоде (ПЗА) ${p}`,
   bandHintOn:b=>`Команда уйдёт, только если прогноз через 1 ч уйдёт от цели > ±${b}C.`,
   bandHintOff:"Без доп. запаса — действуют умная модель RL, защита ML и потолок ПЗА.",
-  noData:"Нет данных", blocked:"СТОП · нужна сверка", returning:"Возврат к ZONT", cmd:"ГРЕЕТ ", busCheck:"Проверка шины",
+  noData:"Нет данных", blocked:"СТОП · нужна сверка", returning:"Возврат к ZONT", cmd:"ГРЕЕТ ", standbyPill:"Вода тёплая · ждём", busCheck:"Проверка шины",
   waitHist:"Ждёт историю", active:"ВКЛ · дежурит", sendingReq:"Отправка…", off:"ВЫКЛ",
   presets:"Ступени воды: ", presetsUnconf:"ступени не подтверждены", andPause:" °C + стоп нагрева", mem:" · память ",
   hystLine:(a,b,t)=>`Допуски (гистерезис): воздух ±${a}C · вода ${b}C${t?" ("+t+")":""}`,
@@ -1222,6 +1222,51 @@ const RU_TO_EN={
  "ML и RL ждут непрерывную историю. Работает расписание":"Waiting for continuous history; schedule active",
  "Нет свежих показаний ZONT":"No fresh ZONT telemetry",
  "Ошибка чтения native.json":"Error reading native.json",
+ "Запуск нагрева от RL запрещён":"RL heating disabled in permissions",
+ "Пауза нагрева от RL запрещена":"RL hold-off disabled in permissions",
+ "Нет прогноза для проверки гистерезиса":"No forecast available for deadband check",
+ "Гистерезис RL сохраняет текущий запрос":"RL forecast deadband keeps current demand",
+ "Команда запрещена в настройках RL":"Command disabled in RL permissions",
+ "Вода уже достаточно тёплая. Запрос нагрева снят":"Water already warm enough; heating request idle",
+ "Защита по перегреву подачи. Запрос RL снят, расписание восстановлено":"Supply overtemp protection triggered; RL cleared, schedule restored",
+ "RL и защита ML проверили сценарии. Сохраняю расписание":"RL & ML safety checked gap scenarios; keeping schedule",
+ "Нет подходящего режима с учётом ПЗА. Работает расписание":"No preset within weather curve (PZA); schedule active",
+ "Котёл уже греет по ПЗА выше доступной ступени. Работает расписание":"Boiler already heating above preset via PZA; schedule active",
+ "Подача уже достаточна. Работает расписание":"Supply already matches request; schedule active",
+ "Показания датчика спальни обновились. Оставляю ZONT":"Room sensor updated mid-tick; keeping ZONT",
+ "Жду свежий прогноз ML и решение RL. Работает расписание":"Waiting for fresh ML/RL forecast; schedule active",
+ "Сверяю расписание и настройки":"Verifying schedule and controller configuration",
+ "Проверяю конфигурацию":"Checking controller configuration",
+ "Жду подтверждения от ZONT":"Waiting for ZONT configuration confirmation",
+ "Ожидаю сверку записи ZONT":"Waiting for ZONT write verification",
+ "ZONT не подтвердил запись. Проверьте настройки перед повтором":"ZONT did not confirm write; verify settings before retry",
+ "ZONT подтвердил гистерезис обоих контуров":"ZONT confirmed hysteresis for both circuits",
+ "Нет подтверждения от контроллера. Команды остановлены":"No confirmation from controller; commands stopped",
+ "Нет успешной синхронизации настроек с прибором":"No confirmed config sync with controller",
+ "Связь есть. Нет успешной синхронизации настроек с прибором":"Controller online; awaiting config sync confirmation",
+ "Нет запаса памяти для новых режимов":"Insufficient ZONT flash memory for new modes",
+ "Изменения в другой вкладке ZONT":"ZONT configuration modified in another session",
+ "Проверьте конфигурацию ZONT":"Check ZONT controller configuration",
+ "Проверьте возврат в ZONT":"Verify schedule return in ZONT",
+ "Ошибка связи или проверки. Проверьте режим в ZONT.":"Link or verification error; check ZONT mode",
+ "Не удалось прочитать параметры RL":"Failed to read RL permission settings",
+ "Работает штатное расписание":"Native schedule active",
+ "Режим наблюдения":"Observe-only mode",
+ "Запоздалая команда. Возвращаю расписание":"Overdue command; restoring native schedule",
+ "Возврат расписания":"Restoring native schedule",
+ "Проверяю подтверждение возврата":"Verifying schedule return",
+ "Режим изменён вручную":"Mode changed manually",
+ "Нет свежих данных по всем четырём каналам.":"No fresh data across all four channels.",
+ "Проверьте погоду и файлы модели. Расчёт приостановлен.":"Check weather feed and model files; calculation paused.",
+ "Не удалось сохранить расчёт. Проверьте журнал и свободное место.":"Failed to persist calculation; check log and disk space.",
+ "Не удалось рассчитать дополнительный прогноз.":"Unable to compute auxiliary forecast.",
+ "Сценарии расписания недоступны.":"Schedule scenarios unavailable.",
+ "Воздух · режим не подтверждён":"Air circuit · mode unconfirmed",
+ "Воздух · нет подтверждения таймера":"Air circuit · timer unconfirmed",
+ "Воздух · состояние не подтверждено":"Air circuit · state unconfirmed",
+ "Подача · режим не подтверждён":"Water circuit · mode unconfirmed",
+ "Подача · нет подтверждения таймера":"Water circuit · timer unconfirmed",
+ "Подача · состояние не подтверждено":"Water circuit · state unconfirmed",
 };
 const HUMAN_RU={
  "RL выбрал паузу. Запрос уже снят":"Модель: греть не нужно, котёл уже выключен",
@@ -1319,7 +1364,7 @@ function setTab(next,save=true){
  }
  if(save){try{if(typeof localStorage!=="undefined")localStorage.setItem("ml_climate_tab",target)}catch{}}
  if(target==="overview")renderGraph();
- if(target==="learn"){renderLearning();if(!learningData)void loadLearning()}
+ if(target==="learn"){renderLearning();if(!learningData||learningFailed||Date.now()-learningLoadedAt>60000)void loadLearning()}
 }
 for(const key of TAB_KEYS){
  const btn=$(TAB_MAP[key][0]);
@@ -1464,6 +1509,7 @@ function drawNative(a,active,stale,gap,hasRecovery,passive=false,isSim=false){
  if(passive)setPill("nativeStatus",T.permReadOnly,"info");
  else if(s.alarm)setPill("nativeStatus",T.blocked,"bad");
  else if(s.until&&(s.returning||!s.enabled))setPill("nativeStatus",T.returning,"warn");
+ else if(s.until&&s.standby)setPill("nativeStatus",T.standbyPill,"info");
  else if(s.until&&s.confirmed)setPill("nativeStatus",s.desired?T.cmd+fmt(s.desired):T.pillPause,"good");
  else if(s.until)setPill("nativeStatus",T.busCheck,"info");
  else if(s.armed)setPill("nativeStatus",T.waitHist,"info");
@@ -1493,7 +1539,7 @@ function drawNative(a,active,stale,gap,hasRecovery,passive=false,isSim=false){
   parts.push(T.lastCmd(clock(s.sent),s.desired?fmt(s.desired)+"C":T.pause,s.confirmed?clock(s.confirmed):""));
  }
  if(s.reached)parts.push(T.reached(fmt(s.reached.target),clock(s.reached.at),fmt(s.reached.flow)));
- if(s.alarm&&s.diagnostic)parts.push(T.diag+s.diagnostic);
+ if(s.alarm&&s.diagnostic)parts.push(T.diag+trBackend(s.diagnostic));
  $("nativeValues").textContent=parts.join(" · ");
 
  if(nativeDraft===null){$("airNative").value=String(s.pending?.air??s.air);$("boilerNative").value=String(s.pending?.boiler??s.boiler)}
@@ -1613,7 +1659,7 @@ $("saveSettings").onclick=async()=>{
 function drawBoiler(x,a,offline,live){
  const T=tr(), sample=a.native?.boiler_sample;
  const bus=x.boiler||(x.adapters?Object.values(x.adapters)[0]:null);
- const verified=sample&&a.native?.last_received>=sample.at&&a.native.last_received-sample.at<180;
+ const verified=sample&&Number.isFinite(sample.at)&&Number.isFinite(a.native?.last_received)&&sample.at<=a.native.last_received+15&&a.native.last_received-sample.at<180;
  const recent=verified&&!offline&&Math.abs((a.heartbeat||Date.now()/1000)-sample.at)<180;
  let flow=null,req=null,flame=null,ch=null,dhw=null,fault=null,at=null,archived=false;
  if(verified){
@@ -1872,7 +1918,8 @@ function renderStatus(x){
  }else if(s.until){
   ownerHeadline=s.desired?T.ownHeat(fmt(s.desired)):T.ownPause;
   ctrlLayer=T.layerLease(clock(s.until));
-  ctrlPill=s.desired?T.pillHeat(fmt(s.desired)):T.pillPause; ctrlTone="good";
+  ctrlPill=s.desired?(s.standby?T.standbyPill:T.pillHeat(fmt(s.desired))):T.pillPause;
+  ctrlTone=s.standby?"info":"good";
  }else if(s.enabled&&active){
   ownerHeadline=T.ownDirect;
   ctrlLayer=hasRecovery?T.layerRec:T.layerFull;
@@ -1900,7 +1947,7 @@ function renderStatus(x){
  const alerts=[];
  let alertBad=false;
  if(offline){alerts.push(T.alertOff(s.last_received?clock(s.last_received):""));alertBad=true}
- else if(s.alarm){alerts.push(T.alertAlarm);alertBad=true}
+ else if(s.alarm){alerts.push(T.alertAlarm+(s.diagnostic?` (${T.diag}${trBackend(s.diagnostic)})`:""));alertBad=true}
  else if(!passive&&!a.healthy){alerts.push(T.alertUnhealthy);alertBad=true}
  if(x.stale)alerts.push(T.alertStale);
  else if(x.warning&&!gap){
@@ -1983,8 +2030,16 @@ async function refresh(){
   $("problem").textContent=T.alertConn;
   $("problem").className="alert bad";
  }
- if(latest?.origin&&points.length&&points.at(-1).t!==Date.parse(latest.origin)/1000)void plot();
- else renderGraph();
+ const originTs=latest?.origin?Date.parse(latest.origin)/1000:NaN;
+ const pageVisible=typeof document==="undefined"||!document.hidden;
+ if(Number.isFinite(originTs)&&pageVisible){
+  if(!points.length){
+   if(Date.now()>=plotRetryAfter)void plot();
+  }else if(points.at(-1).t!==originTs&&plotAttemptedOrigin!==originTs){
+   plotAttemptedOrigin=originTs;
+   void plot();
+  }else renderGraph();
+ }else renderGraph();
 }
 
 $("switch").onclick=async()=>{
@@ -1999,8 +2054,9 @@ $("switch").onclick=async()=>{
 };
 
 const horizons=[1,3,6],hour=3600,step=600;
-let horizon=1,modelId=0,latest=null,points=[],archive=null,decisions=null,decisionSummary=null,loading=false,selected=null;
-let learningData=null,learningFailed=false,rlsSelected=null,learningSeq=0;
+let horizon=1,modelId=0,latest=null,points=[],archive=null,decisions=null,decisionSummary=null,plotPromise=null,selected=null;
+let learningData=null,learningFailed=false,rlsSelected=null,learningSeq=0,learningLoadedAt=0;
+let plotFailCount=0,plotRetryAfter=0,plotAttemptedOrigin=null;
 const diff=v=>(v>0?"+":"")+fmt2(v);
 const PAL={
  room:"#0b7a5c",
@@ -2642,6 +2698,7 @@ async function loadLearning(){
   if(seq!==learningSeq)return;
   learningData=data;
   learningFailed=false;
+  learningLoadedAt=Date.now();
   renderLearning();
  }catch{
   if(seq!==learningSeq)return;
@@ -2663,36 +2720,46 @@ if(typeof ResizeObserver!=="undefined"){
 }
 
 async function plot(){
- if(loading)return;
- loading=true;
- try{
-  const options={cache:"no-store",signal:AbortSignal.timeout(9000)};
-  const [r,history,dec]=await Promise.all([
-   fetch("10min.csv",options),
-   fetch("api/accuracy?series=1",options).then(resp=>resp.ok?resp.json():null).catch(()=>null),
-   fetch("api/decisions",options).then(resp=>resp.ok?resp.json():null).catch(()=>null)
-  ]);
-  if(!r.ok)throw Error();
-  const number=s=>s?.trim()&&Number.isFinite(+s)?+s:null;
-  const data=(await r.text()).trim().split(/\r?\n/).slice(1).map(line=>{
-   const [stamp,room,,target]=line.split(",");
-   return {t:Date.parse(stamp)/1000,room:number(room),set:number(target)};
-  }).filter(r=>Number.isFinite(r.t));
-  if(!data.length)throw Error();
-  points=data.filter(r=>r.t>=data.at(-1).t-24*hour);
-  archive=Array.isArray(history?.series)?new Map(history.series.map(r=>[r.t,r])):null;
-  decisions=Array.isArray(dec?.slots)?new Map(dec.slots.map(s=>[s.t,s])):null;
-  decisionSummary=dec?.summary||null;
-  renderGraph();
- }catch{
-  points=[];archive=null;decisions=null;decisionSummary=null;
-  for(const id of ["graph","readout","mae","caveat","decisionSummary"]){const el=$(id);if(el)el.textContent=""}
-  if($("graphTip"))$("graphTip").hidden=true;
-  $("summary").textContent=tr().archUnavail;
- }finally{loading=false}
+ if(plotPromise)return plotPromise;
+ plotPromise=(async()=>{
+  try{
+   const options={cache:"no-store",signal:AbortSignal.timeout(9000)};
+   const r=await fetch("10min.csv",options);
+   if(!r.ok)throw Error();
+   const number=s=>s?.trim()&&Number.isFinite(+s)?+s:null;
+   const data=(await r.text()).trim().split(/\r?\n/).slice(1).map(line=>{
+    const [stamp,room,,target]=line.split(",");
+    return {t:Date.parse(stamp)/1000,room:number(room),set:number(target)};
+   }).filter(r=>Number.isFinite(r.t));
+   if(!data.length)throw Error();
+   const [history,dec]=await Promise.all([
+    fetch("api/accuracy?series=1",options).then(resp=>resp.ok?resp.json():null).catch(()=>null),
+    fetch("api/decisions",options).then(resp=>resp.ok?resp.json():null).catch(()=>null)
+   ]);
+   points=data.filter(r=>r.t>=data.at(-1).t-24*hour);
+   archive=Array.isArray(history?.series)?new Map(history.series.map(r=>[r.t,r])):null;
+   decisions=Array.isArray(dec?.slots)?new Map(dec.slots.map(s=>[s.t,s])):null;
+   decisionSummary=dec?.summary||null;
+   plotFailCount=0;plotRetryAfter=0;
+   renderGraph();
+  }catch{
+   plotFailCount=Math.min(plotFailCount+1,4);
+   plotRetryAfter=Date.now()+Math.min(300000,30000*(1<<(plotFailCount-1)));
+   points=[];archive=null;decisions=null;decisionSummary=null;
+   for(const id of ["graph","readout","mae","caveat","decisionSummary"]){const el=$(id);if(el)el.textContent=""}
+   if($("graphTip"))$("graphTip").hidden=true;
+   $("summary").textContent=tr().archUnavail;
+  }finally{plotPromise=null}
+ })();
+ return plotPromise;
+}
+if(typeof document!=="undefined"&&typeof document.addEventListener==="function"){
+ document.addEventListener("visibilitychange",()=>{
+  if(!document.hidden&&activeTab==="learn"&&(!learningData||learningFailed||Date.now()-learningLoadedAt>60000))void loadLearning();
+ });
 }
 wireTooltips();
 applyStaticI18n();
 setTab(activeTab,false);
-refresh();plot();loadLearning();setInterval(()=>{if(!sending)refresh()},30000);setInterval(plot,300000);setInterval(loadLearning,60000);
+refresh();plot();setInterval(()=>{if(!sending)refresh()},30000);setInterval(()=>{if(typeof document==="undefined"||!document.hidden){plotAttemptedOrigin=null;plot()}},300000);setInterval(()=>{if(activeTab==="learn"&&(typeof document==="undefined"||!document.hidden))loadLearning()},60000);
 </script></html>

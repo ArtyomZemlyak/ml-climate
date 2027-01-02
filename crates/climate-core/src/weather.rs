@@ -300,6 +300,7 @@ pub fn fetch_or_load_weather_docs(
     let gz_name = format!("forecast-{key_hour}.json.gz");
     let path = folder.join(&gz_name);
 
+    let mut fetched_fresh = false;
     let docs: [Value; 2] = if path.is_file() {
         let raw = read_bounded(
             GzDecoder::new(File::open(&path)?),
@@ -359,7 +360,9 @@ pub fn fetch_or_load_weather_docs(
                 .as_secs() as i64;
             let payload = serde_json::to_vec(&json!({ "received": now, "docs": &docs }))?;
             write_gzip_atomic(folder, &gz_name, &payload)?;
+            let _ = prune_old_forecasts(folder, 95, now);
         }
+        fetched_fresh = true;
         docs
     };
 
@@ -371,11 +374,46 @@ pub fn fetch_or_load_weather_docs(
         .ok_or_else(|| ClimateError::Validation("Weather origin overflow".into()))?;
     let hours: Vec<i64> = (h_start..=h_end).collect();
     let grid = forcing_from_docs(&docs, &hours)?;
-    if allow_writes {
+    if allow_writes
+        && (fetched_fresh
+            || !folder.join("meteo.json").is_file()
+            || !folder.join("northwest.json").is_file())
+    {
         write_bytes_atomic_in(folder, "meteo.json", &serde_json::to_vec(&docs[0])?)?;
         write_bytes_atomic_in(folder, "northwest.json", &serde_json::to_vec(&docs[1])?)?;
     }
     Ok((grid, docs))
+}
+
+/// Remove archived `forecast-<hour>.json.gz` files older than `keep_days` (minimum 35 days).
+pub fn prune_old_forecasts(folder: &Path, keep_days: i64, now: i64) -> usize {
+    if keep_days < 35 || now <= 0 {
+        return 0;
+    }
+    let cutoff_hour = now.div_euclid(3600).saturating_sub(keep_days.saturating_mul(24));
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = s
+            .strip_prefix("forecast-")
+            .and_then(|x| x.strip_suffix(".json.gz"))
+        else {
+            continue;
+        };
+        if let Ok(hr) = rest.parse::<i64>()
+            && hr < cutoff_hour
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Fetch or load cached Open-Meteo forecast for `origin` (unix hour), returning `forcing(origin-24..=origin+1)`.

@@ -126,6 +126,9 @@ pub fn save_points(folder: &Path, data: &Value, start: i64, end: i64) -> Result<
     fs::create_dir_all(folder)?;
     let mut db = Connection::open(folder.join("points.sqlite"))?;
     db.busy_timeout(std::time::Duration::from_secs(30))?;
+    // Keep DELETE journal mode so strict read-only systemd sandboxes (`ReadOnlyPaths=/var/lib/ml-climate`
+    // in `ml-climate-retrain.service`) never fail trying to create/mmap `-shm` files.
+    let _ = db.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;");
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS points(path TEXT, ts INTEGER, val REAL, PRIMARY KEY(path,ts));
          CREATE INDEX IF NOT EXISTS adapter_times ON points(ts) WHERE path GLOB 'z3k_boiler_adapter/*';",
@@ -137,7 +140,11 @@ pub fn save_points(folder: &Path, data: &Value, start: i64, end: i64) -> Result<
     let tx = db.transaction()?;
     let mut inserted = 0usize;
     {
-        let mut stmt = tx.prepare("INSERT OR REPLACE INTO points VALUES(?1, ?2, ?3)")?;
+        let mut stmt = tx.prepare(
+            "INSERT INTO points VALUES(?1, ?2, ?3)
+             ON CONFLICT(path, ts) DO UPDATE SET val = excluded.val
+             WHERE points.val IS NOT excluded.val",
+        )?;
         for (path, rows) in extracted {
             let keep = path.starts_with("z3k_temperature/")
                 || path.starts_with("z3k_boiler_adapter/")
@@ -191,6 +198,9 @@ pub fn save_flat_points(folder: &Path, points: &[(&str, i64, Option<f64>)]) -> R
     fs::create_dir_all(folder)?;
     let mut db = Connection::open(folder.join("points.sqlite"))?;
     db.busy_timeout(std::time::Duration::from_secs(30))?;
+    // Keep DELETE journal mode so strict read-only systemd sandboxes (`ReadOnlyPaths=/var/lib/ml-climate`
+    // in `ml-climate-retrain.service`) never fail trying to create/mmap `-shm` files.
+    let _ = db.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;");
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS points(path TEXT, ts INTEGER, val REAL, PRIMARY KEY(path,ts));
          CREATE INDEX IF NOT EXISTS adapter_times ON points(ts) WHERE path GLOB 'z3k_boiler_adapter/*';",
@@ -198,7 +208,11 @@ pub fn save_flat_points(folder: &Path, points: &[(&str, i64, Option<f64>)]) -> R
     let tx = db.transaction()?;
     let mut inserted = 0usize;
     {
-        let mut stmt = tx.prepare("INSERT OR REPLACE INTO points VALUES(?1, ?2, ?3)")?;
+        let mut stmt = tx.prepare(
+            "INSERT INTO points VALUES(?1, ?2, ?3)
+             ON CONFLICT(path, ts) DO UPDATE SET val = excluded.val
+             WHERE points.val IS NOT excluded.val",
+        )?;
         for &(path, ts, val) in points {
             let clean = val.filter(|v| v.is_finite());
             stmt.execute(params![path, ts, clean])?;
@@ -207,6 +221,20 @@ pub fn save_flat_points(folder: &Path, points: &[(&str, i64, Option<f64>)]) -> R
     }
     tx.commit()?;
     Ok(inserted)
+}
+
+/// Prune `points.sqlite` rows older than `keep_days` (keeping at least 90 days for retraining).
+pub fn prune_old_points(folder: &Path, keep_days: i64, now: i64) -> Result<usize> {
+    let db_path = folder.join("points.sqlite");
+    if !db_path.is_file() || keep_days < 90 || now <= 0 {
+        return Ok(0);
+    }
+    let cutoff = now.saturating_sub(keep_days.saturating_mul(86_400));
+    let db = Connection::open(&db_path)?;
+    db.busy_timeout(std::time::Duration::from_secs(15))?;
+    let _ = db.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;");
+    let deleted = db.execute("DELETE FROM points WHERE ts < ?1", params![cutoff])?;
+    Ok(deleted)
 }
 
 /// Open `points.sqlite` in read-only mode.
@@ -593,8 +621,7 @@ pub fn read_recent_execution_bins(
     if !db_path.is_file() || end_ts < start_ts {
         return Ok(BTreeMap::new());
     }
-    let db = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _ = db.pragma_update(None, "temp_store", "MEMORY");
+    let db = open_readonly(folder)?;
     let lo = start_ts.saturating_sub(1800);
     let hi = end_ts.saturating_add(600);
     let ch_rows = query_series(&db, ch_path, lo, hi)?;

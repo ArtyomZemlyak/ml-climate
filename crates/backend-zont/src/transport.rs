@@ -340,13 +340,19 @@ pub struct DeviceSession<'a, T: ZontTransport> {
     pub boiler_io: Option<Value>,
     pub air_io: Option<Value>,
     pub outside: Option<f64>,
+    pub last_rx: Option<i64>,
+    pub memory_pct: Option<i64>,
     pub demand: bool,
     pub demand_at: i64,
     pub water: f64,
+    pub flame: bool,
     pub ch: bool,
+    pub dhw: bool,
+    pub fault: bool,
     pub bus: f64,
     pub bus_at: i64,
     pub water_at: i64,
+    pub room_at: Option<i64>,
 }
 
 impl<'a, T: ZontTransport> DeviceSession<'a, T> {
@@ -360,13 +366,19 @@ impl<'a, T: ZontTransport> DeviceSession<'a, T> {
             boiler_io: None,
             air_io: None,
             outside: None,
+            last_rx: None,
+            memory_pct: None,
             demand: false,
             demand_at: 0,
             water: f64::NAN,
+            flame: false,
             ch: false,
+            dhw: false,
+            fault: false,
             bus: f64::NAN,
             bus_at: 0,
             water_at: 0,
+            room_at: None,
         }
     }
 
@@ -392,7 +404,7 @@ impl<'a, T: ZontTransport> DeviceSession<'a, T> {
         if d.get("online").and_then(|v| v.as_bool()) != Some(true)
             || d.pointer("/state/name").and_then(|v| v.as_str()) != Some("online")
         {
-            return Err(ClimateError::Validation("Offline".into()));
+            return Err(ClimateError::TransientHttp("Offline".into()));
         }
         let circuits = d
             .get("circuits")
@@ -453,9 +465,16 @@ impl<'a, T: ZontTransport> DeviceSession<'a, T> {
             .unwrap_or("");
         let last_rx = d.get("last_receive_time").and_then(|v| v.as_i64());
         let rx_ok = restore || last_rx.is_some_and(|rx| (-10..180).contains(&(now_live - rx)));
-        if !online || code != self.zont.device_type_code || !rx_ok {
+        if code != self.zont.device_type_code {
             return Err(ClimateError::Validation("Device not ready".into()));
         }
+        if !online || !rx_ok {
+            return Err(ClimateError::TransientHttp("Device not ready".into()));
+        }
+        self.last_rx = last_rx;
+        self.memory_pct = d
+            .pointer("/io/memory-use-state/percents")
+            .and_then(|v| v.as_i64());
 
         let cfg = d
             .get("z3k_config")
@@ -649,7 +668,7 @@ impl<'a, T: ZontTransport> DeviceSession<'a, T> {
                 .last()
                 .ok_or_else(|| ClimateError::Validation(format!("Empty {path}")))?;
             if !(0..limit).contains(&(t_live - ts)) {
-                return Err(ClimateError::Validation("Stale device".into()));
+                return Err(ClimateError::TransientHttp("Stale device".into()));
             }
             let val = vals
                 .first()
@@ -685,7 +704,10 @@ impl<'a, T: ZontTransport> DeviceSession<'a, T> {
             .as_f64()
             .filter(|v| v.is_finite())
             .ok_or_else(|| ClimateError::Validation("Invalid water temp".into()))?;
+        self.flame = has_flag("fl");
         self.ch = has_flag("ch");
+        self.dhw = has_flag("dhw");
+        self.fault = has_flag("f");
         self.water_at = water_at;
 
         if self.direct {
@@ -697,7 +719,7 @@ impl<'a, T: ZontTransport> DeviceSession<'a, T> {
                 .ok_or_else(|| ClimateError::Validation("Invalid bus setpoint".into()))?;
             self.bus_at = bus_at;
             if !(self.bus_at == self.water_at && self.water_at == flags_at) {
-                return Err(ClimateError::Validation(
+                return Err(ClimateError::TransientHttp(
                     "Unaligned OpenTherm measurements".into(),
                 ));
             }
@@ -723,7 +745,9 @@ impl<'a, T: ZontTransport> DeviceSession<'a, T> {
             ));
         }
 
-        let (_, temp_v) = last_entry(&format!("z3k_radio_sensor/{radio_id}/temperature"), 900)?;
+        let (room_at, temp_v) =
+            last_entry(&format!("z3k_radio_sensor/{radio_id}/temperature"), 900)?;
+        self.room_at = Some(room_at);
         let reading = temp_v
             .as_f64()
             .filter(|v| v.is_finite())
