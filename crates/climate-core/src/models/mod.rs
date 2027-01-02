@@ -432,6 +432,7 @@ pub fn heat_shadow_snapshot(
             v2_hold,
             im,
             stamps,
+            air_band,
             schedule,
             tz_offset_hours,
             pza_curve,

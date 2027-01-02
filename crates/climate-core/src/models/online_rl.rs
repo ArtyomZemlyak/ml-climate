@@ -110,6 +110,10 @@ pub struct OnlinePlantRls {
     pub acc_base: f64,
     pub acc_real: f64,
     pub acc_dirty: bool,
+    #[serde(default)]
+    pub acc_call: usize,
+    #[serde(default)]
+    pub acc_solar_wm2: f64,
     pub hours_heating: u64,
     pub hours_idle: u64,
     pub skipped_dirty: u64,
@@ -140,6 +144,8 @@ impl OnlinePlantRls {
             acc_base: 0.0,
             acc_real: 0.0,
             acc_dirty: false,
+            acc_call: 0,
+            acc_solar_wm2: 0.0,
             hours_heating: 0,
             hours_idle: 0,
             skipped_dirty: 0,
@@ -183,6 +189,9 @@ impl OnlinePlantRls {
             && self.p_bias.is_finite()
             && (0.001..=0.04).contains(&self.p_bias)
             && self.acc_steps < 6
+            && self.acc_call <= self.acc_steps
+            && self.acc_solar_wm2.is_finite()
+            && (0.0..=1e5).contains(&self.acc_solar_wm2)
             && self.acc_heat.is_finite()
             && self.acc_heat.abs() <= 100.0
             && self.acc_base.is_finite()
@@ -245,21 +254,52 @@ impl OnlinePlantRls {
 
     /// Apply one 1-hour orthogonal integral RLS update and append a clean history milestone when `stamp > 0`.
     pub fn apply_hour_block_at(&mut self, stamp: i64, h_1h: f64, b_1h: f64, r_1h: f64) {
-        if !h_1h.is_finite() || !b_1h.is_finite() || !r_1h.is_finite() {
+        self.apply_hour_block_classified(stamp, h_1h, b_1h, r_1h, None, 0.0);
+    }
+
+    fn apply_hour_block_classified(
+        &mut self,
+        stamp: i64,
+        h_1h: f64,
+        b_1h: f64,
+        r_1h: f64,
+        call_steps: Option<usize>,
+        mean_solar_wm2: f64,
+    ) {
+        if !h_1h.is_finite() || !b_1h.is_finite() || !r_1h.is_finite() || !mean_solar_wm2.is_finite()
+        {
             self.skipped_dirty = self.skipped_dirty.saturating_add(1);
             return;
         }
+        let (do_heat, do_idle) = match call_steps {
+            None => (h_1h >= 0.25, h_1h <= 0.12),
+            Some(calls) => {
+                // Prevent strong afternoon sunshine (summed SE+NW >= 200 W/m^2) from corrupting
+                // boiler gain_hat without leaking gain error into bias_hat (active sunny heating
+                // skips cleanly), and route boiler-off decaying-tail hours (calls == 0 && h_1h <= 0.25)
+                // into bias_hat to eliminate the 3-hour post-heating dead-zone skip.
+                let solar_uncertain = mean_solar_wm2 >= 200.0;
+                if h_1h >= 0.30 && calls >= 2 && !solar_uncertain {
+                    (true, false)
+                } else if (calls == 0 && h_1h <= 0.25) || h_1h <= 0.12 {
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            }
+        };
         let mut updated: Option<(&'static str, f64)> = None;
-        if h_1h >= 0.25 {
+        if do_heat {
             let y_g = r_1h - b_1h - self.bias_hat;
             let innov_g = (y_g - self.gain_hat * h_1h).clamp(-0.45, 0.45);
             let lam_g = 0.96;
             let k_g = (self.p_gain * h_1h) / (lam_g + self.p_gain * h_1h * h_1h);
-            self.gain_hat = (0.996 * self.gain_hat + 0.004 * 1.0 + k_g * innov_g).clamp(GAIN_MIN, GAIN_MAX);
+            self.gain_hat =
+                (0.996 * self.gain_hat + 0.004 * 1.0 + k_g * innov_g).clamp(GAIN_MIN, GAIN_MAX);
             self.p_gain = ((1.0 - k_g * h_1h) * self.p_gain / lam_g).clamp(0.002, 0.08);
             self.hours_heating = self.hours_heating.saturating_add(1);
             updated = Some(("heat", innov_g));
-        } else if h_1h <= 0.12 {
+        } else if do_idle {
             let y_b = r_1h - b_1h - self.gain_hat * h_1h;
             let innov_b = (y_b - self.bias_hat).clamp(-0.35, 0.35);
             let lam_b = 0.94;
@@ -324,6 +364,8 @@ impl OnlinePlantRls {
             self.acc_base = 0.0;
             self.acc_real = 0.0;
             self.acc_dirty = false;
+            self.acc_call = 0;
+            self.acc_solar_wm2 = 0.0;
         }
         self.last_stamp = stamp;
 
@@ -379,6 +421,10 @@ impl OnlinePlantRls {
             self.acc_base += dr_base;
             self.acc_heat += dr_heat;
             self.acc_real += dr_real;
+            if after[3] > 0.5 {
+                self.acc_call = self.acc_call.saturating_add(1);
+            }
+            self.acc_solar_wm2 += (se_n.clamp(0.0, 2000.0) + nw_n.clamp(0.0, 2000.0)) / 6.0;
         }
 
         self.acc_steps += 1;
@@ -386,13 +432,22 @@ impl OnlinePlantRls {
             if self.acc_dirty {
                 self.skipped_dirty = self.skipped_dirty.saturating_add(1);
             } else {
-                self.apply_hour_block_at(stamp, self.acc_heat, self.acc_base, self.acc_real);
+                self.apply_hour_block_classified(
+                    stamp,
+                    self.acc_heat,
+                    self.acc_base,
+                    self.acc_real,
+                    Some(self.acc_call),
+                    self.acc_solar_wm2,
+                );
             }
             self.acc_steps = 0;
             self.acc_heat = 0.0;
             self.acc_base = 0.0;
             self.acc_real = 0.0;
             self.acc_dirty = false;
+            self.acc_call = 0;
+            self.acc_solar_wm2 = 0.0;
         }
     }
 
@@ -424,7 +479,11 @@ impl OnlinePlantRls {
             let after = state_at(z, i);
             let dhw_active = z.dhw[i - 1] != 0.0 || z.dhw[i] != 0.0;
             let goal_c = goal_at(schedule, tz_offset_hours, stamps[i]);
-            self.observe_step(stamps[i], before, after, w[i], goal_c, dhw_active, coef);
+            let mut met_obs = w[i];
+            if z.air[i].is_finite() {
+                met_obs[0] = z.air[i];
+            }
+            self.observe_step(stamps[i], before, after, met_obs, goal_c, dhw_active, coef);
         }
     }
 
@@ -521,7 +580,11 @@ pub fn valid_weights_v3(w_ask: &[f64], w_cap: &[f64]) -> bool {
         && w_cap[3] < 0.0
         && w_cap[4] < 0.0
         && w_cap[9] < 0.0;
-    let ask_neg = w_ask[1] < 0.0 && w_ask[2] < 0.0 && w_ask[4] < 0.0 && w_ask[9] < 0.0;
+    let ask_neg = w_ask[1] < 0.0
+        && w_ask[2] < 0.0
+        && w_ask[4] < 0.0
+        && w_ask[8] >= 0.0
+        && w_ask[9] < 0.0;
     // Bounded positive weather slope
     let cold_ok = w_cap[5] > 0.0 && w_cap[5] <= 9.5;
     // RMA online adaptation sign safety:
@@ -558,7 +621,7 @@ pub fn is_valid_v3_model(model: &ActorModel) -> bool {
 }
 
 /// Evaluate trained 24-feature RMA Online-Adaptive RL v3 policy heads
-/// (`1 °C` steps in `30..=70`, `±4 °C` ramp, 30-min dwell).
+/// (`1 °C` steps in `30..=70`, `±4 °C` ramp, 30-min dwell with `ask < -0.85` at `dwell <= 1` abort).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn eval_policy_v3(
@@ -643,7 +706,17 @@ pub fn eval_policy_v3(
         return (false, f64::NAN);
     }
     let was_on = was > 0.5;
-    let on = if dwell < 3 { was_on } else { ask >= 0.0 };
+    // Allow an extreme negative policy ask (< -0.85) at dwell <= 1 to abort an uncommanded
+    // native ZONT spike without enabling short-cycling on RL's own starts (w_ask[8] >= 0).
+    let on = if dwell < 3 {
+        if was_on && dwell <= 1 && ask < -0.85 {
+            false
+        } else {
+            was_on
+        }
+    } else {
+        ask >= 0.0
+    };
     let mut cap = np_clip(desired, LIMITS_V2.0, LIMITS_V2.1).round_ties_even();
     let last = np_clip(prev_cs, LIMITS_V2.0, LIMITS_V2.1).round_ties_even();
     if was_on {
@@ -711,6 +784,7 @@ pub fn upgrade_v2_to_v3_init(v2: &ActorModel) -> Result<ActorModel> {
     }
     let mut w_ask = v2.weights[0].clone();
     let mut w_cap = v2.weights[1].clone();
+    w_ask[8] = w_ask[8].max(0.0);
     w_ask.extend_from_slice(&[0.45, -0.25, -0.05, -0.35, 0.20]);
     w_cap.extend_from_slice(&[8.00, -2.50, 1.00, -3.50, 2.50]);
     Ok(ActorModel {
@@ -737,6 +811,14 @@ pub struct ForecastScenarios {
     pub no_heat: [f64; 6],
     pub rl_heat_min_6h: u16,
     pub native_heat_min_6h: u16,
+    #[serde(default)]
+    pub rl_gas_6h: f64,
+    #[serde(default)]
+    pub native_gas_6h: f64,
+    #[serde(default)]
+    pub rl_starts_6h: u8,
+    #[serde(default)]
+    pub native_starts_6h: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rl_next_supply: Option<f64>,
     #[serde(default)]
@@ -765,16 +847,60 @@ pub fn forecast_scenarios(
     pza_curve: &PzaCurve,
     presets: &[f64],
 ) -> Option<ForecastScenarios> {
+    forecast_scenarios_with_air_diff(
+        stamp,
+        s0,
+        lag_ring0,
+        w_future,
+        0.0,
+        actor,
+        coef,
+        rls,
+        obs0,
+        prev_cap0,
+        dwell0,
+        air_band,
+        schedule,
+        tz_offset_hours,
+        pza_curve,
+        presets,
+    )
+}
+
+/// Like `forecast_scenarios`, applying a decaying local outdoor-sensor bias (`air_diff * exp(-j/12)`)
+/// ONLY to `met_now[0]`, `met_next[0]`, and `pza_now` while keeping `context()`'s `weather_trend`
+/// strictly on unmodified Open-Meteo `w_future`.
+#[allow(clippy::too_many_arguments)]
+pub fn forecast_scenarios_with_air_diff(
+    stamp: i64,
+    s0: [f64; 5],
+    lag_ring0: [f64; 6],
+    w_future: &[[f64; 5]],
+    air_diff: f64,
+    actor: &ActorModel,
+    coef: &[f64; 7],
+    rls: Option<&OnlinePlantRls>,
+    obs0: f64,
+    prev_cap0: f64,
+    dwell0: usize,
+    air_band: f64,
+    schedule: &[f64; 24],
+    tz_offset_hours: i32,
+    pza_curve: &PzaCurve,
+    presets: &[f64],
+) -> Option<ForecastScenarios> {
     if w_future.len() < 37
         || !s0.iter().all(|v| v.is_finite())
         || !lag_ring0.iter().all(|v| v.is_finite())
         || !coef.iter().all(|v| v.is_finite())
         || !obs0.is_finite()
         || !air_band.is_finite()
+        || !air_diff.is_finite()
         || !w_future[..37].iter().all(|r| r.iter().all(|v| v.is_finite()))
     {
         return None;
     }
+    let clamped_air_diff = air_diff.clamp(-10.0, 10.0);
 
     let mut sorted_presets: Vec<f64> = presets
         .iter()
@@ -796,6 +922,8 @@ pub fn forecast_scenarios(
     let mut ring = lag_ring0;
     let mut rl_pts = [0.0; 6];
     let mut rl_heat_min_6h = 0u16;
+    let mut rl_gas_6h = 0.0f64;
+    let mut rl_starts_6h = 0u8;
     let mut rl_next_supply: Option<f64> = None;
     let mut rl_plan_min = [0u8; 6];
     let mut rl_plan_sum = [0.0f64; 6];
@@ -805,6 +933,8 @@ pub fn forecast_scenarios(
     let mut s_nat = s0;
     let mut nat_pts = [0.0; 6];
     let mut native_heat_min_6h = 0u16;
+    let mut native_gas_6h = 0.0f64;
+    let mut native_starts_6h = 0u8;
 
     // 3. Passive cooling (boiler OFF) trajectory
     let mut s_off = s0;
@@ -813,12 +943,17 @@ pub fn forecast_scenarios(
     let mut w_win = [[0.0; 5]; 25];
     for j in 0..36 {
         let t_step = stamp + (j as i64) * 600;
-        let met_now = w_future[j];
-        let met_next = w_future[j + 1];
+        let mut met_now = w_future[j];
+        let mut met_next = w_future[j + 1];
+        if clamped_air_diff != 0.0 {
+            met_now[0] += clamped_air_diff * (-(j as f64) / 12.0).exp();
+            met_next[0] += clamped_air_diff * (-((j + 1) as f64) / 12.0).exp();
+        }
         for k in 0..25 {
             let idx = (j + k).min(36);
             w_win[k] = w_future[idx];
         }
+        // Unmodified Open-Meteo window preserves pure weather_trend without sensor-decay distortion.
         let ctx = context(t_step, &w_win, schedule, tz_offset_hours);
         let pza_now = (pza_curve.eval(met_now[0]) - 0.1).floor();
 
@@ -860,6 +995,10 @@ pub fn forecast_scenarios(
         if eff_call {
             let h_idx = j / 6;
             rl_heat_min_6h = rl_heat_min_6h.saturating_add(10);
+            rl_gas_6h += gas_energy_step(true, s_rl[4], s_rl[0]);
+            if !was_rl {
+                rl_starts_6h = rl_starts_6h.saturating_add(1);
+            }
             rl_plan_min[h_idx] = rl_plan_min[h_idx].saturating_add(10);
             rl_plan_sum[h_idx] += eff_cap;
             rl_plan_cnt[h_idx] = rl_plan_cnt[h_idx].saturating_add(1);
@@ -870,6 +1009,7 @@ pub fn forecast_scenarios(
 
         // Native relay step
         let goal_now = goal_at(schedule, tz_offset_hours, t_step);
+        let was_nat = s_nat[3] > 0.5;
         let nat_call = relay(s_nat[0], s_nat[3], goal_now, air_band);
         let nat_cap = if nat_call && pza_now.is_finite() && pza_now > 20.0 {
             pza_now.min(LIMITS_V2.1)
@@ -892,6 +1032,10 @@ pub fn forecast_scenarios(
         s_nat = next_nat;
         if nat_eff {
             native_heat_min_6h = native_heat_min_6h.saturating_add(10);
+            native_gas_6h += gas_energy_step(true, s_nat[4], s_nat[0]);
+            if !was_nat {
+                native_starts_6h = native_starts_6h.saturating_add(1);
+            }
         }
 
         // Passive cooling step (boiler OFF)
@@ -936,6 +1080,10 @@ pub fn forecast_scenarios(
         no_heat: off_pts,
         rl_heat_min_6h,
         native_heat_min_6h,
+        rl_gas_6h: round_digits(rl_gas_6h, 1),
+        native_gas_6h: round_digits(native_gas_6h, 1),
+        rl_starts_6h,
+        native_starts_6h,
         rl_next_supply,
         rl_plan_min,
         rl_plan_supply,
@@ -1170,7 +1318,12 @@ pub fn fit_plant_coef_ridge(
                 block_ok = false;
                 break;
             }
-            let loss = (met[0] - s0[0]) / 30.0;
+            let air_t = if z.air[k + 1].is_finite() {
+                z.air[k + 1]
+            } else {
+                met[0]
+            };
+            let loss = (air_t - s0[0]) / 30.0;
             x_avg[0] += 1.0 / 6.0;
             x_avg[1] += loss / 6.0;
             x_avg[2] += loss * (met[1] / 12.0) / 6.0;
@@ -1296,9 +1449,12 @@ fn eval_episode_single(
     lag_min: f64,
     response: f64,
     temp_shift: f64,
-    solar_mult: f64,
+    forecast_solar_mult: f64,
+    plant_solar_mult: f64,
+    unfc_sun_pulse_wm2: f64,
     room_delta: f64,
     unmeasured_c_per_h: f64,
+    warm_rls: Option<(f64, f64)>,
     gas_weight: f64,
 ) -> (f64, f64, f64, f64, f64, f64, f64) {
     let mut s = state_at(z, start);
@@ -1325,6 +1481,12 @@ fn eval_episode_single(
     let mut pipe = s[1];
     let retention = (-10.0 / lag_min.max(0.001)).exp();
     let mut rls = OnlinePlantRls::new();
+    if let Some((wg, wb)) = warm_rls {
+        rls.gain_hat = wg.clamp(GAIN_MIN, GAIN_MAX);
+        rls.bias_hat = wb.clamp(-BIAS_MAX, BIAS_MAX);
+        rls.p_gain = 0.012;
+        rls.p_bias = 0.006;
+    }
 
     let mut cost_sum = 0.0;
     let mut bias_sum = 0.0;
@@ -1341,8 +1503,8 @@ fn eval_episode_single(
         for k in 0..25 {
             let mut row = w[t + k];
             row[0] = (row[0] + temp_shift).clamp(-37.0, 18.0);
-            row[3] *= solar_mult;
-            row[4] *= solar_mult;
+            row[3] *= forecast_solar_mult;
+            row[4] *= forecast_solar_mult;
             w_win[k] = row;
         }
         let ctx = context(stamps[t], &w_win, schedule, tz_offset_hours);
@@ -1374,9 +1536,24 @@ fn eval_episode_single(
         let eff_call = eff_cap > 0.0 && raw_call;
 
         let before = s;
+        // Realized plant solar can diverge from forecasted Open-Meteo solar (cloud-cover surprise).
+        let mut met_plant = w[t + 1];
+        met_plant[0] = (met_plant[0] + temp_shift).clamp(-37.0, 18.0);
+        met_plant[3] *= plant_solar_mult;
+        met_plant[4] *= plant_solar_mult;
+        // Inject a midday SE solar pulse on overcast/winter archives so `unfc_sun` stays active
+        // even when raw weather irradiance is zero.
+        if unfc_sun_pulse_wm2 > 0.0 && w[t + 1][3] < 40.0 {
+            let local_h = (stamps[t + 1] + (tz_offset_hours as i64) * 3600)
+                .div_euclid(3600)
+                .rem_euclid(24);
+            if (10..=14).contains(&local_h) {
+                met_plant[3] += unfc_sun_pulse_wm2;
+            }
+        }
         let (next_s, next_pipe) = step_delayed_2store(
             s,
-            w_win[1],
+            met_plant,
             eff_call,
             eff_cap,
             coef,
@@ -1469,7 +1646,7 @@ fn validate_model_suite(
     pza_curve: &PzaCurve,
     presets: &[f64],
     gas_weight: f64,
-) -> ValidationSummary {
+) -> (ValidationSummary, f64) {
     struct ValScenario {
         name: &'static str,
         use_pza: bool,
@@ -1477,22 +1654,36 @@ fn validate_model_suite(
         lag: f64,
         resp: f64,
         tshift: f64,
-        sol: f64,
+        forecast_sol: f64,
+        plant_sol: f64,
+        sun_pulse: f64,
         rdelta: f64,
+        unmeasured: f64,
+        warm_rls: Option<(f64, f64)>,
+        is_oracle: bool,
     }
-    // 8 diverse physical validation scenarios (nominal, ±22% gain, floor lag, frost, frost+lag, hot-sun, continuous OT)
+    // 12 physical validation scenarios:
+    // - 10 non-oracle scenarios (nominal, cold ±22% gain, stale/wrong RLS safety check, continuous OT,
+    //   floor lag, severe frost, frost+lag, bright sun, and unforecast midday cloud-break sunshine)
+    // - 2 steady-state adapted RMA scenarios (lo_warm, hi_warm with non-zero unmeasured drift)
     let suite = [
-        ValScenario { name: "nom",    use_pza: true,  gain: 1.00, lag:  0.0, resp: 0.88, tshift:   0.0, sol: 1.0, rdelta: 0.0 },
-        ValScenario { name: "lo",     use_pza: true,  gain: 0.78, lag:  0.0, resp: 0.88, tshift:   0.0, sol: 1.0, rdelta: 0.0 },
-        ValScenario { name: "hi",     use_pza: true,  gain: 1.22, lag:  0.0, resp: 0.88, tshift:   0.0, sol: 1.0, rdelta: 0.0 },
-        ValScenario { name: "cnt",    use_pza: false, gain: 1.00, lag:  0.0, resp: 0.88, tshift:   0.0, sol: 1.0, rdelta: 0.0 },
-        ValScenario { name: "lag",    use_pza: true,  gain: 1.00, lag: 40.0, resp: 0.58, tshift:   0.0, sol: 1.0, rdelta: 0.0 },
-        ValScenario { name: "frost",  use_pza: true,  gain: 1.00, lag:  0.0, resp: 0.88, tshift: -24.0, sol: 1.0, rdelta: 0.0 },
-        ValScenario { name: "fr_lag", use_pza: true,  gain: 1.00, lag: 35.0, resp: 0.58, tshift: -24.0, sol: 1.0, rdelta: 0.0 },
-        ValScenario { name: "sun",    use_pza: true,  gain: 1.20, lag: 30.0, resp: 0.65, tshift:   0.0, sol: 1.4, rdelta: 0.5 },
+        ValScenario { name: "nom",       use_pza: true,  gain: 1.00, lag:  0.0, resp: 0.88, tshift:   0.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured:  0.00, warm_rls: None,               is_oracle: false },
+        ValScenario { name: "lo",        use_pza: true,  gain: 0.78, lag:  0.0, resp: 0.88, tshift:   0.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured:  0.00, warm_rls: None,               is_oracle: false },
+        ValScenario { name: "hi",        use_pza: true,  gain: 1.22, lag:  0.0, resp: 0.88, tshift:   0.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured:  0.00, warm_rls: None,               is_oracle: false },
+        ValScenario { name: "lo_warm",   use_pza: true,  gain: 0.78, lag:  0.0, resp: 0.88, tshift:   0.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured: -0.05, warm_rls: Some((0.80, -0.04)), is_oracle: true  },
+        ValScenario { name: "hi_warm",   use_pza: true,  gain: 1.22, lag:  0.0, resp: 0.88, tshift:   0.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured:  0.05, warm_rls: Some((1.20,  0.04)), is_oracle: true  },
+        ValScenario { name: "stale_rls", use_pza: true,  gain: 1.00, lag:  0.0, resp: 0.88, tshift:   0.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured:  0.00, warm_rls: Some((0.80,  0.12)), is_oracle: false },
+        ValScenario { name: "cnt",       use_pza: false, gain: 1.00, lag:  0.0, resp: 0.88, tshift:   0.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured:  0.00, warm_rls: None,               is_oracle: false },
+        ValScenario { name: "lag",       use_pza: true,  gain: 1.00, lag: 40.0, resp: 0.58, tshift:   0.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured:  0.00, warm_rls: None,               is_oracle: false },
+        ValScenario { name: "frost",     use_pza: true,  gain: 1.00, lag:  0.0, resp: 0.88, tshift: -24.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured:  0.00, warm_rls: None,               is_oracle: false },
+        ValScenario { name: "fr_lag",    use_pza: true,  gain: 1.00, lag: 35.0, resp: 0.58, tshift: -24.0, forecast_sol: 1.0, plant_sol: 1.0, sun_pulse:   0.0, rdelta: 0.0, unmeasured:  0.00, warm_rls: None,               is_oracle: false },
+        ValScenario { name: "sun",       use_pza: true,  gain: 1.20, lag: 30.0, resp: 0.65, tshift:   0.0, forecast_sol: 1.4, plant_sol: 1.4, sun_pulse:   0.0, rdelta: 0.5, unmeasured:  0.00, warm_rls: None,               is_oracle: false },
+        ValScenario { name: "unfc_sun",  use_pza: true,  gain: 1.05, lag: 20.0, resp: 0.72, tshift:   0.0, forecast_sol: 0.4, plant_sol: 1.8, sun_pulse: 160.0, rdelta: 0.2, unmeasured:  0.00, warm_rls: None,               is_oracle: false },
     ];
 
     let mut cost_sum = 0.0;
+    let mut cold_cost_sum = 0.0;
+    let mut cold_runs = 0usize;
     let mut mae_sum = 0.0;
     let mut w05_sum = 0.0;
     let mut gas_sum = 0.0;
@@ -1523,9 +1714,12 @@ fn validate_model_suite(
                 sc.lag,
                 sc.resp,
                 sc.tshift,
-                sc.sol,
+                sc.forecast_sol,
+                sc.plant_sol,
+                sc.sun_pulse,
                 sc.rdelta,
-                0.0,
+                sc.unmeasured,
+                sc.warm_rls,
                 gas_weight,
             );
             if !(loss.is_finite()
@@ -1536,17 +1730,24 @@ fn validate_model_suite(
                 && b22.is_finite()
                 && gas.is_finite())
             {
-                return ValidationSummary {
-                    mean_mae_c: f64::NAN,
-                    mean_within_0_5_pct: f64::NAN,
-                    max_starts_per_day: f64::NAN,
-                    frost_over25_pct: f64::NAN,
-                    frost_below22_pct: f64::NAN,
-                    mean_gas_index: f64::NAN,
-                    composite_cost: f64::NAN,
-                };
+                return (
+                    ValidationSummary {
+                        mean_mae_c: f64::NAN,
+                        mean_within_0_5_pct: f64::NAN,
+                        max_starts_per_day: f64::NAN,
+                        frost_over25_pct: f64::NAN,
+                        frost_below22_pct: f64::NAN,
+                        mean_gas_index: f64::NAN,
+                        composite_cost: f64::NAN,
+                    },
+                    f64::NAN,
+                );
             }
             cost_sum += loss;
+            if !sc.is_oracle {
+                cold_cost_sum += loss;
+                cold_runs += 1;
+            }
             mae_sum += mae;
             w05_sum += w05;
             gas_sum += gas;
@@ -1564,15 +1765,19 @@ fn validate_model_suite(
     }
 
     let nf = total_runs.max(1) as f64;
-    ValidationSummary {
-        mean_mae_c: round_digits(mae_sum / nf, 4),
-        mean_within_0_5_pct: round_digits(w05_sum / nf, 1),
-        max_starts_per_day: round_digits(max_starts, 2),
-        frost_over25_pct: round_digits(frost_o25, 2),
-        frost_below22_pct: round_digits(frost_b22, 2),
-        mean_gas_index: round_digits(gas_sum / nf, 2),
-        composite_cost: round_digits(cost_sum / nf, 5),
-    }
+    let cold_nf = cold_runs.max(1) as f64;
+    (
+        ValidationSummary {
+            mean_mae_c: round_digits(mae_sum / nf, 4),
+            mean_within_0_5_pct: round_digits(w05_sum / nf, 1),
+            max_starts_per_day: round_digits(max_starts, 2),
+            frost_over25_pct: round_digits(frost_o25, 2),
+            frost_below22_pct: round_digits(frost_b22, 2),
+            mean_gas_index: round_digits(gas_sum / nf, 2),
+            composite_cost: round_digits(cost_sum / nf, 5),
+        },
+        round_digits(cold_cost_sum / cold_nf, 5),
+    )
 }
 
 /// Run full pure-Rust gated Offline-to-Online CEM retraining on chronological telemetry.
@@ -1589,9 +1794,9 @@ pub fn retrain_policy_v3(
     cfg: &RetrainConfig,
 ) -> Result<(RetrainReport, Option<ActorModel>)> {
     let n = z.len();
-    if n < 600 || stamps.len() != n || w.len() < n + 25 || !z.is_well_formed(n) {
+    if n < 640 || stamps.len() != n || w.len() < n + 25 || !z.is_well_formed(n) {
         return Err(ClimateError::Validation(
-            "Need at least 600 sequential 10-min steps (~4.2 days) for gated RL retraining".into(),
+            "Need at least 640 sequential 10-min steps (~4.5 days) for gated RL retraining".into(),
         ));
     }
     let fallback_coef: [f64; 7] = incumbent
@@ -1616,36 +1821,73 @@ pub fn retrain_policy_v3(
         .iter()
         .position(|v| v.is_finite())
         .unwrap_or(n);
-    if n.saturating_sub(first_valid) < 600 {
+    if n.saturating_sub(first_valid) < 640 {
         return Err(ClimateError::Validation(
-            "Need at least 600 non-empty 10-min steps (~4.2 days) for gated RL retraining".into(),
+            "Need at least 640 non-empty 10-min steps (~4.5 days) for gated RL retraining".into(),
         ));
     }
     // Strict chronological 75% train / 25% holdout validation split (zero leakage!)
     let cut = first_valid + (((n - first_valid) as f64) * 0.75) as usize;
     let fitted_coef = fit_plant_coef_ridge(z, w, cut, &fallback_coef);
 
-    // Collect valid 24h (144-step) clean windows requiring full 12h (72-bin) dose wash-in for slow store,
-    // full 4h (24-bin) weather lookahead, non-DHW, and bounded room steps (|dr| <= 0.6 C)
+    // Align simulated episode outdoor temperatures to the local thermometer frame used by
+    // `fit_plant_coef_ridge` via a constant training-split median offset (preserves `weather_trend`).
+    let mut air_diffs: Vec<f64> = (first_valid..cut)
+        .filter_map(|i| {
+            let a = z.air[i];
+            let m = w[i][0];
+            if a.is_finite() && m.is_finite() {
+                Some(a - m)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let median_air_offset = if air_diffs.len() >= 36 {
+        air_diffs.sort_by(|a, b| a.total_cmp(b));
+        air_diffs[air_diffs.len() / 2].clamp(-10.0, 10.0)
+    } else {
+        0.0
+    };
+    let w_sim: Vec<[f64; 5]> = w
+        .iter()
+        .map(|&row| {
+            let mut r = row;
+            if r[0].is_finite() {
+                r[0] += median_air_offset;
+            }
+            r
+        })
+        .collect();
+
+    // Collect valid 24h (144-step) episode start points:
+    // Simulated rollouts only consume historical `z` at `start` (plus 12h dose wash-in
+    // `start-71..=start` and 1h lag ring `start-6..=start`), while future steps are driven
+    // by the simulated plant + weather `w_sim[start..=start+167]`. Checking `z.dhw == 0` only on
+    // the initial boundary prevents daily household hot-water usage from discarding all days.
     let is_window_clean = |start: usize| -> bool {
-        if start < 71 || start + 146 >= n || start + 168 >= w.len() {
+        if start < 71 || start + 146 >= n || start + 168 >= w_sim.len() {
             return false;
         }
-        // Full 12h dose wash-in (start-71..=start+145) + continuous 600s timestamps
-        for i in (start - 71)..=(start + 145) {
-            if !z.dose[i].is_finite() {
-                return false;
-            }
-            if i > start - 71 && stamps[i] - stamps[i - 1] != 600 {
+        // Full 12h dose wash-in for initial state_at(z, start)
+        for i in (start - 71)..=start {
+            if !z.dose[i].is_finite() || !(0.0..=60.0).contains(&z.dose[i]) {
                 return false;
             }
         }
-        // Clean non-DHW episode telemetry + 1h lag ring (start-6..=start+145)
-        for i in (start - 6)..=(start + 145) {
+        // Continuous 600s timestamps across wash-in + 24h episode
+        for i in (start - 70)..=(start + 145) {
+            if stamps[i] - stamps[i - 1] != 600 {
+                return false;
+            }
+        }
+        // Clean non-DHW initial state & 1h lag ring (start-6..=start) with physical sensor bounds
+        for i in (start - 6)..=start {
             if !z.r[i].is_finite()
+                || !(15.0..=35.0).contains(&z.r[i])
                 || !z.water[i].is_finite()
-                || !z.status[i].is_finite()
-                || !z.air[i].is_finite()
+                || !(5.0..=80.0).contains(&z.water[i])
+                || !(z.status[i] == 0.0 || z.status[i] == 1.0)
                 || z.dhw[i] != 0.0
             {
                 return false;
@@ -1655,7 +1897,7 @@ pub fn retrain_policy_v3(
             }
         }
         // Finite weather across full episode + 4h day-ahead context (start-6..=start+167)
-        for row in &w[(start - 6)..=(start + 167)] {
+        for row in &w_sim[(start - 6)..=(start + 167)] {
             if !row.iter().all(|v| v.is_finite()) {
                 return false;
             }
@@ -1665,7 +1907,8 @@ pub fn retrain_policy_v3(
 
     let mut train_starts = Vec::new();
     let train_lo = first_valid.max(71);
-    for i in train_lo..cut.saturating_sub(146) {
+    // Keep full 24h episode + 4h day-ahead context (168 steps) strictly before `cut` (zero val overlap)
+    for i in train_lo..cut.saturating_sub(168) {
         if is_window_clean(i) {
             train_starts.push(i);
         }
@@ -1735,19 +1978,34 @@ pub fn retrain_policy_v3(
                 pop_cap.push(c_neg);
             }
 
-            // Sample shared domain-randomized episode batch for low-variance comparison
+            // Sample shared domain-randomized episode batch for low-variance comparison:
+            // - 50% of episodes warm-start RLS near (gain, unmeasured) so RMA weights w[19..21]
+            //   receive strong gradients right from hour 0, while 50% start cold to preserve transient safety.
+            // - `plant_solar_mult` diverges from `forecast_solar_mult = 1.0` to train robustness to cloud errors.
             let mut ep_cfg = Vec::with_capacity(cfg.batch_episodes);
-            for _ in 0..cfg.batch_episodes {
+            for ep_idx in 0..cfg.batch_episodes {
                 let st = train_starts[(rng.next_u64() as usize) % train_starts.len()];
+                let gain = rng.uniform(0.74, 1.26);
+                let unm = rng.uniform(-0.07, 0.06);
+                let warm_rls = if ep_idx % 2 == 0 {
+                    Some((
+                        (gain * rng.uniform(0.95, 1.05)).clamp(GAIN_MIN, GAIN_MAX),
+                        (unm + rng.uniform(-0.02, 0.02)).clamp(-BIAS_MAX, BIAS_MAX),
+                    ))
+                } else {
+                    None
+                };
                 ep_cfg.push((
                     st,
                     rng.uniform01() < 0.72,           // use_pza
-                    rng.uniform(0.74, 1.26),          // gain
+                    gain,
                     rng.uniform(1.0, 44.0),           // lag_min
                     rng.uniform(0.48, 0.96),          // response
                     rng.uniform(-26.0, 3.0),          // temp_shift
+                    rng.uniform(0.55, 1.75),          // plant_solar_mult (unforecast solar error)
                     rng.uniform(-0.35, 0.35),         // room_delta
-                    rng.uniform(-0.07, 0.06),         // unmeasured C/h
+                    unm,
+                    warm_rls,
                 ));
             }
 
@@ -1762,12 +2020,14 @@ pub fn retrain_policy_v3(
                     step: Some(1),
                 };
                 let mut losses = Vec::with_capacity(ep_cfg.len());
-                for &(st, use_pza, gain, lag, resp, tshift, rdelta, unm) in &ep_cfg {
+                for &(st, use_pza, gain, lag, resp, tshift, plant_sol, rdelta, unm, warm_rls) in
+                    &ep_cfg
+                {
                     let (loss, _, _, _, _, _, _) = eval_episode_single(
                         &cand,
                         stamps,
                         z,
-                        w,
+                        &w_sim,
                         &fitted_coef,
                         st,
                         144,
@@ -1781,8 +2041,11 @@ pub fn retrain_policy_v3(
                         resp,
                         tshift,
                         1.0,
+                        plant_sol,
+                        0.0,
                         rdelta,
                         unm,
+                        warm_rls,
                         cfg.gas_weight,
                     );
                     losses.push(loss);
@@ -1837,11 +2100,11 @@ pub fn retrain_policy_v3(
     }
 
     // Evaluate incumbent and all valid candidates on chronological holdout + stress suite
-    let inc_summary = validate_model_suite(
+    let (inc_summary, inc_cold_cost) = validate_model_suite(
         incumbent,
         stamps,
         z,
-        w,
+        &w_sim,
         &fitted_coef,
         &val_starts,
         schedule,
@@ -1850,7 +2113,10 @@ pub fn retrain_policy_v3(
         &sorted_presets,
         cfg.gas_weight,
     );
-    if !inc_summary.composite_cost.is_finite() || !inc_summary.mean_mae_c.is_finite() {
+    if !inc_summary.composite_cost.is_finite()
+        || !inc_summary.mean_mae_c.is_finite()
+        || !inc_cold_cost.is_finite()
+    {
         return Err(ClimateError::Validation(
             "Incumbent validation produced non-finite metrics".into(),
         ));
@@ -1863,11 +2129,11 @@ pub fn retrain_policy_v3(
             continue;
         }
         eligible_cnt += 1;
-        let summary = validate_model_suite(
+        let (summary, cand_cold_cost) = validate_model_suite(
             cand,
             stamps,
             z,
-            w,
+            &w_sim,
             &fitted_coef,
             &val_starts,
             schedule,
@@ -1883,6 +2149,8 @@ pub fn retrain_policy_v3(
             && summary.frost_over25_pct.is_finite()
             && summary.frost_below22_pct.is_finite()
             && summary.mean_gas_index.is_finite()
+            && cand_cold_cost.is_finite()
+            && cand_cold_cost <= inc_cold_cost * 1.005
             && summary.frost_over25_pct <= 0.0
             && summary.frost_below22_pct <= 0.10
             && summary.max_starts_per_day <= cfg.max_starts_per_day;
@@ -2471,6 +2739,9 @@ mod tests {
         assert!(sc.native.iter().all(|v| v.is_finite()));
         assert!(sc.no_heat.iter().all(|v| v.is_finite()));
         assert!(sc.rl_heat_min_6h > 0, "cold room below goal must schedule RL heat");
+        assert!(sc.rl_gas_6h > 0.0 && sc.rl_gas_6h.is_finite());
+        assert!(sc.rl_starts_6h >= 1);
+        assert!(sc.native_gas_6h >= 0.0 && sc.native_gas_6h.is_finite());
         assert!(
             sc.no_heat[5] < sc.rl[5],
             "passive cooling ({}) must end colder than RL ({})",
@@ -2542,5 +2813,303 @@ mod tests {
         assert!(loaded.last().unwrap().promoted);
         assert!(loaded.last().unwrap().gate_passed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retrain_survives_daily_dhw_pulses_and_rls_guards_sun_and_decay_tail() {
+        let coef = test_coef();
+        let total_steps = 12 * 144;
+        let base_ts = 1_768_000_000i64;
+        let stamps: Vec<i64> = (0..total_steps).map(|i| base_ts + (i as i64) * 600).collect();
+        let mut w = Vec::with_capacity(total_steps + 36);
+        for i in 0..(total_steps + 36) {
+            let h = (i as f64) / 6.0;
+            let air = -10.0 + 3.0 * (h * std::f64::consts::TAU / 24.0).sin();
+            let sun = (h % 24.0 - 9.0).clamp(0.0, 6.0) * 30.0;
+            w.push([air, 6.0, 40.0, sun, sun * 0.3]);
+        }
+        let mut z = ThermalGrid {
+            r: Vec::with_capacity(total_steps),
+            air: Vec::with_capacity(total_steps),
+            u: vec![23.5; total_steps],
+            b: vec![20.0; total_steps],
+            status: Vec::with_capacity(total_steps),
+            duty: Vec::with_capacity(total_steps),
+            dose: Vec::with_capacity(total_steps),
+            water: Vec::with_capacity(total_steps),
+            cs: Vec::with_capacity(total_steps),
+            call: Vec::with_capacity(total_steps),
+            dhw: vec![0.0; total_steps],
+            lit: Vec::with_capacity(total_steps),
+            pza: Vec::with_capacity(total_steps),
+        };
+        let pza = PzaCurve::default();
+        let mut s = [23.5, 10.0, 10.0, 0.0, 32.0];
+        for i in 0..total_steps {
+            let call = s[0] < 23.3 || (s[3] > 0.5 && s[0] < 23.7);
+            let cap = if call { 46.0 } else { 0.0 };
+            let (ns, _) = step_delayed_2store(s, w[i], call, cap, &coef, 1.0, 0.0, 0.88, s[1], 0.0);
+            s = ns;
+            let dose = if call { (s[4] - s[0]).max(0.0) } else { 0.0 };
+            z.r.push(s[0]);
+            z.air.push(w[i][0] - 2.5); // realistic -2.5 C local outdoor sensor offset
+            z.status.push(s[3]);
+            z.duty.push(s[3]);
+            z.dose.push(dose);
+            z.water.push(s[4]);
+            z.cs.push(if call { cap } else { f64::NAN });
+            z.call.push(s[3]);
+            z.lit.push(s[3]);
+            z.pza.push(pza.eval(w[i][0]));
+            // Realistic household hot water pulse every 6 hours (36 steps) — previously broke retrain!
+            if i % 36 == 18 {
+                z.dhw[i] = 1.0;
+            }
+        }
+        let mut w_ask = vec![0.0; 19];
+        let mut w_cap = vec![0.0; 19];
+        w_ask[0] = -0.15;
+        w_ask[1] = -1.6;
+        w_ask[2] = -0.4;
+        w_ask[4] = -0.25;
+        w_ask[5] = 0.25;
+        w_ask[9] = -0.25;
+        w_cap[0] = 45.0;
+        w_cap[1] = -8.0;
+        w_cap[2] = -2.0;
+        w_cap[3] = -1.0;
+        w_cap[4] = -1.5;
+        w_cap[5] = 5.5;
+        w_cap[9] = -1.5;
+        let inc = ActorModel {
+            version: 2,
+            features: crate::models::direct_actor::FEATURES_V2
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            limits: Some(vec![30.0, 70.0]),
+            step: Some(1),
+            weights: vec![w_ask, w_cap],
+            coef: coef.to_vec(),
+        };
+        let cfg = RetrainConfig {
+            rounds: 2,
+            pop_size: 8,
+            batch_episodes: 4,
+            seeds: vec![479],
+            gas_weight: 0.002,
+            min_improvement_pct: 0.5,
+            max_starts_per_day: 7.0,
+            presets: vec![36.0, 40.0, 44.0, 48.0, 50.0, 56.0],
+        };
+        let sched = [23.5; 24];
+        let (rep, _) = retrain_policy_v3(&stamps, &z, &w, &inc, &sched, 3, &pza, &cfg)
+            .expect("retrain must succeed despite daily 6-hourly DHW pulses");
+        assert!(rep.candidates_evaluated >= 1);
+
+        // 2. RLS decaying slab tail (calls == 0, h_1h ~ 0.18 in old (0.12, 0.25) dead zone) -> routes to bias_hat!
+        let mut rls_tail = OnlinePlantRls::new();
+        let met_night = [-8.0, 5.0, 80.0, 0.0, 0.0];
+        let mut st = [23.5, 6.5, 7.0, 0.0, 30.0];
+        for step in 0..6 {
+            let (mut ns, _) =
+                step_delayed_2store(st, met_night, false, 0.0, &coef, 1.0, 0.0, 0.88, 0.0, 0.0);
+            ns[0] += 0.12 / 6.0;
+            rls_tail.observe_step(base_ts + (step as i64) * 600, st, ns, met_night, 23.5, false, &coef);
+            st = ns;
+        }
+        assert_eq!(rls_tail.hours_heating, 0);
+        assert_eq!(rls_tail.hours_idle, 1, "boiler-off decaying tail must update bias_hat");
+        assert!(rls_tail.bias_hat > 0.0);
+
+        // 3. Bright sunny afternoon (SE+NW = 300 >= 200 W/m^2) with boiler ON must SKIP cleanly
+        //    (neither gain_hat nor bias_hat may be cross-contaminated!).
+        let mut rls_sun = OnlinePlantRls::new();
+        let met_sun = [-4.0, 4.0, 20.0, 240.0, 60.0];
+        let mut st2 = [23.5, 16.0, 14.0, 1.0, 48.0];
+        for step in 0..6 {
+            let (mut ns, _) =
+                step_delayed_2store(st2, met_sun, true, 48.0, &coef, 0.80, 0.0, 0.88, st2[1], 0.0);
+            ns[0] += 0.25 / 6.0; // unforecast extra sun warming
+            rls_sun.observe_step(base_ts + (step as i64) * 600, st2, ns, met_sun, 23.5, false, &coef);
+            st2 = ns;
+        }
+        assert_eq!(
+            rls_sun.hours_heating, 0,
+            "strong solar hour must not corrupt boiler gain_hat"
+        );
+        assert_eq!(
+            rls_sun.hours_idle, 0,
+            "active sunny heating must skip cleanly without leaking gain error into bias_hat"
+        );
+        assert_eq!(rls_sun.gain_hat, 1.0);
+        assert_eq!(rls_sun.bias_hat, 0.0);
+
+        // 3b. Overcast/diffuse winter midday (SE+NW = 130 < 200 W/m^2) still updates gain_hat
+        let mut rls_diffuse = OnlinePlantRls::new();
+        let met_diff = [-6.0, 5.0, 75.0, 100.0, 30.0];
+        let mut st_d = [23.5, 16.0, 14.0, 1.0, 48.0];
+        for step in 0..6 {
+            let (ns, _) =
+                step_delayed_2store(st_d, met_diff, true, 48.0, &coef, 0.80, 0.0, 0.88, st_d[1], 0.0);
+            rls_diffuse.observe_step(base_ts + (step as i64) * 600, st_d, ns, met_diff, 23.5, false, &coef);
+            st_d = ns;
+        }
+        assert_eq!(
+            rls_diffuse.hours_heating, 1,
+            "diffuse winter midday (<200 W/m^2 combined) must still update gain_hat"
+        );
+        assert!(rls_diffuse.gain_hat < 1.0);
+
+        // 4. Extreme negative ask (< -0.85) at dwell <= 1 aborts uncommanded burst, while smooth
+        //    ±4 C ramp is always preserved and valid_weights_v3 enforces w_ask[8] >= 0.0.
+        let mut wa = [0.0; 24];
+        let mut wc = [0.0; 24];
+        wa[0] = -0.10;
+        wa[1] = -2.0; // err = +0.5 -> ask = -1.10 < -0.85
+        wa[2] = -0.4;
+        wa[4] = -0.25;
+        wa[8] = 0.25;
+        wa[9] = -0.2;
+        wc[0] = 40.0;
+        wc[1] = -8.0;
+        wc[2] = -2.0;
+        wc[3] = -1.0;
+        wc[4] = -1.5;
+        wc[5] = 5.5;
+        wc[9] = -1.5;
+        assert!(valid_weights_v3(&wa, &wc));
+        let mut wa_bad_hyst = wa;
+        wa_bad_hyst[8] = -0.05;
+        assert!(
+            !valid_weights_v3(&wa_bad_hyst, &wc),
+            "negative on-hysteresis w_ask[8] must be rejected"
+        );
+
+        let met0 = [-10.0, 5.0, 50.0, 0.0, 0.0];
+        let ctx0 = [23.0, 23.0, 23.0, 23.0, 23.0, 0.0, 0.0, 0.0];
+        let (on_break, cap_break) = eval_policy_v3(
+            &wa,
+            &wc,
+            [23.5, 10.0, 10.0, 1.0, 54.0],
+            23.5,
+            met0,
+            ctx0,
+            0.0,
+            54.0,
+            1,
+            1.0,
+            0.0,
+            54.0,
+        );
+        assert!(
+            !on_break && cap_break == 0.0,
+            "extreme negative ask (<-0.85) at dwell == 1 must cancel uncommanded spike"
+        );
+
+        // Mild negative ask (-0.2) preserves anti-cycling dwell < 3 AND smooth -4 C ramp (54 -> 50 C)
+        let (on_keep, cap_step1) = eval_policy_v3(
+            &wa,
+            &wc,
+            [23.1, 10.0, 10.0, 1.0, 54.0],
+            23.1,
+            met0,
+            ctx0,
+            0.0,
+            54.0,
+            1,
+            1.0,
+            0.0,
+            54.0,
+        );
+        assert!(on_keep, "mild negative ask must respect dwell < 3");
+        assert_eq!(cap_step1, 50.0, "dwell == 1 must preserve smooth -4 C ramp floor");
+
+        // At dwell == 2, even extreme negative ask respects dwell < 3 (only dwell <= 1 aborts)
+        let (on_keep2, cap_ramp) = eval_policy_v3(
+            &wa,
+            &wc,
+            [23.5, 10.0, 10.0, 1.0, 54.0],
+            23.5,
+            met0,
+            ctx0,
+            0.0,
+            54.0,
+            2,
+            1.0,
+            0.0,
+            54.0,
+        );
+        assert!(on_keep2, "dwell == 2 must preserve anti-cycling dwell < 3");
+        assert_eq!(cap_ramp, 50.0, "dwell == 2 must preserve smooth -4 C ramp limit");
+
+        // 5. forecast_scenarios_with_air_diff keeps weather_trend uncorrupted on flat forecast:
+        //    a model sensitive ONLY to weather_trend (w_cap[14]) must produce identical cap regardless of air_diff.
+        let mut wa_t = [0.0; 24];
+        let mut wc_t = [0.0; 24];
+        wa_t[0] = 2.0; // always heat
+        wa_t[1] = -1.0;
+        wa_t[2] = -0.2;
+        wa_t[4] = -0.1;
+        wa_t[9] = -0.1;
+        wc_t[0] = 44.0;
+        wc_t[1] = -1.0;
+        wc_t[2] = -0.1;
+        wc_t[3] = -0.1;
+        wc_t[4] = -0.1;
+        wc_t[5] = 0.001; // near-zero direct cold sensitivity
+        wc_t[9] = -0.1;
+        wc_t[14] = -20.0; // huge weather_trend sensitivity
+        let trend_actor = ActorModel {
+            version: 3,
+            features: FEATURES_V3.iter().map(|s| (*s).to_string()).collect(),
+            limits: Some(vec![30.0, 70.0]),
+            step: Some(1),
+            weights: vec![wa_t.to_vec(), wc_t.to_vec()],
+            coef: coef.to_vec(),
+        };
+        let flat_w = [[-10.0, 5.0, 50.0, 0.0, 0.0]; 37];
+        let sc0 = forecast_scenarios_with_air_diff(
+            base_ts,
+            [23.0, 12.0, 12.0, 0.0, 35.0],
+            [23.0; 6],
+            &flat_w,
+            0.0,
+            &trend_actor,
+            &coef,
+            None,
+            0.0,
+            0.0,
+            4,
+            0.3,
+            &[23.0; 24],
+            3,
+            &pza,
+            &[36.0, 40.0, 44.0, 48.0, 50.0, 56.0],
+        )
+        .expect("sc0");
+        let sc_bias = forecast_scenarios_with_air_diff(
+            base_ts,
+            [23.0, 12.0, 12.0, 0.0, 35.0],
+            [23.0; 6],
+            &flat_w,
+            -8.0,
+            &trend_actor,
+            &coef,
+            None,
+            0.0,
+            0.0,
+            4,
+            0.3,
+            &[23.0; 24],
+            3,
+            &pza,
+            &[36.0, 40.0, 44.0, 48.0, 50.0, 56.0],
+        )
+        .expect("sc_bias");
+        assert_eq!(
+            sc0.rl_next_supply, sc_bias.rl_next_supply,
+            "air_diff decay must NOT inject phantom weather_trend into context()"
+        );
     }
 }

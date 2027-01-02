@@ -720,6 +720,10 @@ function makeHarness({ search = "", storage = {} } = {}) {
       no_heat: [23.2, 22.7, 22.2, 21.8, 21.4, 21.0],
       rl_heat_min_6h: 40,
       native_heat_min_6h: 70,
+      rl_gas_6h: 34.5,
+      native_gas_6h: 62.8,
+      rl_starts_6h: 1,
+      native_starts_6h: 2,
       rl_next_supply: 44.0,
     };
     await vm.runInContext("refresh()", ctx);
@@ -728,7 +732,7 @@ function makeHarness({ search = "", storage = {} } = {}) {
     assert.equal(txt("fc1b"), "ZONT 23.7° · off 23.2°");
     assert.equal(txt("fc6"), "23.0°");
     assert.equal(txt("fc6b"), "ZONT 22.9° · off 21.0°");
-    assert.match(txt("fcNote"), /RL ~40 min · ZONT ~70 min.*drops to 23\.0° at 21:00/);
+    assert.match(txt("fcNote"), /RL ~40 min · ZONT ~70 min · gas 34\.5 vs 62\.8 · starts 1 vs 2.*drops to 23\.0° at 21:00/);
     // Also verify chart renders all 3 future trajectories when CSV end matches origin
     dev.origin = "2026-01-15T23:00+02:00";
     dev.forecast_scenarios.at = org;
@@ -752,11 +756,48 @@ function makeHarness({ search = "", storage = {} } = {}) {
     // Switch to RU and verify scenario labels + anti-cycling backend translation
     el.get("langRu").onclick();
     assert.equal(txt("fc1b"), "ZONT 23,7° · выкл 23,2°");
-    assert.match(txt("fcNote"), /с RL ~40 мин нагрева · ZONT ~70 мин/);
+    assert.match(txt("fcNote"), /с RL ~40 мин нагрева · ZONT ~70 мин · газ 34,5 против 62,8 · пусков 1 против 2/);
     assert.match(
       vm.runInContext(`trBackend("Задание на шине (котёл в паузе/антицикле)")`, ctx),
       /антицикл/
     );
+
+    // Edge cases for #fcNote gas & starts rendering (EN): missing fields, zero RL gas vs positive ZONT,
+    // all-zero idle 6h, and continuous-ON 0 vs 0 starts.
+    el.get("langEn").onclick();
+    delete dev.forecast_scenarios.rl_gas_6h;
+    delete dev.forecast_scenarios.native_gas_6h;
+    delete dev.forecast_scenarios.rl_starts_6h;
+    delete dev.forecast_scenarios.native_starts_6h;
+    await vm.runInContext("refresh()", ctx);
+    assert.doesNotMatch(txt("fcNote"), /gas|starts|NaN|undefined/);
+
+    dev.forecast_scenarios.rl_heat_min_6h = 0;
+    dev.forecast_scenarios.native_heat_min_6h = 50;
+    dev.forecast_scenarios.rl_gas_6h = 0;
+    dev.forecast_scenarios.native_gas_6h = 42.3;
+    dev.forecast_scenarios.rl_starts_6h = 0;
+    dev.forecast_scenarios.native_starts_6h = 1;
+    await vm.runInContext("refresh()", ctx);
+    assert.match(txt("fcNote"), /RL ~0 min · ZONT ~50 min · gas 0\.0 vs 42\.3 · starts 0 vs 1/);
+
+    dev.forecast_scenarios.rl_heat_min_6h = 0;
+    dev.forecast_scenarios.native_heat_min_6h = 0;
+    dev.forecast_scenarios.rl_gas_6h = 0;
+    dev.forecast_scenarios.native_gas_6h = 0;
+    dev.forecast_scenarios.rl_starts_6h = 0;
+    dev.forecast_scenarios.native_starts_6h = 0;
+    await vm.runInContext("refresh()", ctx);
+    assert.doesNotMatch(txt("fcNote"), /gas|starts|NaN|undefined/);
+
+    dev.forecast_scenarios.rl_heat_min_6h = 60;
+    dev.forecast_scenarios.native_heat_min_6h = 60;
+    dev.forecast_scenarios.rl_gas_6h = 50.0;
+    dev.forecast_scenarios.native_gas_6h = 55.0;
+    dev.forecast_scenarios.rl_starts_6h = 0;
+    dev.forecast_scenarios.native_starts_6h = 0;
+    await vm.runInContext("refresh()", ctx);
+    assert.match(txt("fcNote"), /gas 50\.0 vs 55\.0 · starts 0 vs 0/);
   }
 
   // 7. Verify 5th Learning tab (GET /api/learning -> RLS chart, NLMS table/bars, retrain progress/audit, policy weights, XSS escape, offline clear)

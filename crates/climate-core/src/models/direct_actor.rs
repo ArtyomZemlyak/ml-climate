@@ -161,7 +161,15 @@ pub fn eval_policy(
         desired += w_cap[i] * feats19[i];
     }
     let was_on = was > 0.5;
-    let on = if dwell < 3 { was_on } else { ask >= 0.0 };
+    let on = if dwell < 3 {
+        if was_on && dwell <= 1 && ask < -0.85 {
+            false
+        } else {
+            was_on
+        }
+    } else {
+        ask >= 0.0
+    };
     let mut cap = np_clip(desired, LIMITS_V2.0, LIMITS_V2.1).round_ties_even();
     let last = np_clip(prev_cs, LIMITS_V2.0, LIMITS_V2.1).round_ties_even();
     if was_on {
@@ -302,13 +310,18 @@ pub fn recommend_with_rls(
     let mut obs = 0.0;
     for j in 0..36 {
         if z.dhw[n - 37 + j] == 0.0 && z.dhw[n - 36 + j] == 0.0 {
+            let idx = n - 36 + j;
+            let mut met_i = w[idx];
+            if z.air[idx].is_finite() {
+                met_i[0] = z.air[idx];
+            }
             obs = observer_update(
                 obs,
                 s[j][0],
                 s[j][1],
                 s[j][2],
                 s[j + 1][0],
-                w[n - 36 + j],
+                met_i,
                 &coef,
             );
         }
@@ -330,11 +343,17 @@ pub fn recommend_with_rls(
         last = cs.clamp(LIMITS_V2.0, LIMITS_V2.1);
     }
 
+    // Keep context() weather_trend on raw Open-Meteo grid while evaluating local met_now[0] & PZA
+    // in the local outdoor-thermometer frame (matching fit_plant_coef_ridge & OnlinePlantRls).
     let ctx = context(stamp, &w[n - 1..n + 24], schedule, tz_offset_hours);
+    let mut met_now = w[n - 1];
+    if z.air[n - 1].is_finite() {
+        met_now[0] = z.air[n - 1];
+    }
     let gain_hat = rls.map(|r| r.safe_gain()).unwrap_or(1.0);
     let bias_hat = rls.map(|r| r.safe_bias()).unwrap_or(0.0);
     let pza_now = pza_curve
-        .map(|pc| (pc.eval(w[n - 1][0]) - 0.1).floor())
+        .map(|pc| (pc.eval(met_now[0]) - 0.1).floor())
         .filter(|v| v.is_finite())
         .unwrap_or_else(|| {
             if z.pza[n - 1].is_finite() {
@@ -347,7 +366,7 @@ pub fn recommend_with_rls(
         model,
         s[36],
         s[30][0],
-        w[n - 1],
+        met_now,
         ctx,
         obs,
         last,

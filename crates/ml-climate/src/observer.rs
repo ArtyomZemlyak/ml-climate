@@ -19,7 +19,9 @@ use climate_core::models::dispatch::{project as dispatch_project, DispatchOutput
 use climate_core::models::heat::{coverage, load_measurements, ThermalGrid};
 use climate_core::models::heat_plan::state_at;
 use climate_core::models::inertia::project_inertia_plan;
-use climate_core::models::online_rl::{forecast_scenarios, ForecastScenarios, OnlinePlantRls};
+use climate_core::models::online_rl::{
+    forecast_scenarios_with_air_diff, ForecastScenarios, OnlinePlantRls,
+};
 use climate_core::models::recovery;
 use climate_core::models::transfer::{
     planner_shadow, transfer_shadow, transition_scenarios, TransitionRow,
@@ -609,12 +611,15 @@ pub fn evaluate_sim_snapshot(
         sched,
         site.timezone_offset_hours,
     );
-    let rollout = climate_core::models::inertia::rollout(
+    let end_i = z.len() - 1;
+    let rollout = climate_core::models::inertia::rollout_with_mass_and_band(
         plant,
         &z,
         &w_grid,
-        z.len() - 1,
+        end_i,
+        climate_core::models::inertia::mass_at(&z, end_i),
         &site.pza_curve,
+        band,
     );
     let h1 = round_digits(rollout[5][0], 3);
     let h3 = round_digits(rollout[17][0], 3);
@@ -811,12 +816,16 @@ fn build_live_forecast_scenarios(
     }
 
     // Estimate recent causal residual observer over clean non-DHW contiguous tail (up to 36 bins)
+    // in the local outdoor-thermometer frame (matching direct_actor::recommend_with_rls).
     let mut obs0 = 0.0;
     let tail_start = n.saturating_sub(36).max(1);
     for i in tail_start..n {
         let sb = state_at(z, i - 1);
         let ra = z.r[i];
-        let met = w_grid[i];
+        let mut met = w_grid[i];
+        if z.air[i].is_finite() {
+            met[0] = z.air[i];
+        }
         if sb.iter().all(|v| v.is_finite())
             && ra.is_finite()
             && met.iter().all(|v| v.is_finite())
@@ -844,11 +853,20 @@ fn build_live_forecast_scenarios(
         0.0
     };
 
-    forecast_scenarios(
+    // Pass unmodified Open-Meteo `w_grid` plus decaying local outdoor-sensor offset `air_diff` so
+    // `context()` weather_trend stays uncorrupted while step-0 PZA & physics match `z.air[end]`.
+    let air_diff = if z.air[end].is_finite() && w_grid[end][0].is_finite() {
+        (z.air[end] - w_grid[end][0]).clamp(-10.0, 10.0)
+    } else {
+        0.0
+    };
+
+    forecast_scenarios_with_air_diff(
         stamp,
         s0,
         lag_ring,
         &w_grid[end..end + 37],
+        air_diff,
         actor,
         coef,
         Some(rls),

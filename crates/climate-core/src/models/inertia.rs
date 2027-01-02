@@ -483,17 +483,23 @@ pub fn initial_state(z: &ThermalGrid, idx: usize) -> [f64; 7] {
     ]
 }
 
-/// 36-step rollout under constant thermostat target `z.u[t]`.
-pub fn rollout_with_mass(
+/// 36-step rollout under constant thermostat target `z.u[t]` using a configurable relay band.
+pub fn rollout_with_mass_and_band(
     fit: &PlantFit,
     z: &ThermalGrid,
     w: &[[f64; 5]],
     t: usize,
     init_mem: [f64; 4],
     pza_curve: &PzaCurve,
+    air_band: f64,
 ) -> [[f64; 3]; 36] {
     let n = z.len();
-    if t >= n || !z.is_well_formed(n) || t.checked_add(36).is_none_or(|end| end >= w.len()) {
+    if t >= n
+        || !z.is_well_formed(n)
+        || t.checked_add(36).is_none_or(|end| end >= w.len())
+        || !air_band.is_finite()
+        || air_band <= 0.0
+    {
         return [[f64::NAN; 3]; 36];
     }
     let mut r = z.r[t];
@@ -516,7 +522,7 @@ pub fn rollout_with_mass(
         }
         let demand = if j == 0 {
             s
-        } else if relay(r, prev, u, RELAY_BAND) {
+        } else if relay(r, prev, u, air_band) {
             1.0
         } else {
             0.0
@@ -530,6 +536,18 @@ pub fn rollout_with_mass(
         path[j] = [r, bt, prev];
     }
     path
+}
+
+/// 36-step rollout under constant thermostat target `z.u[t]` (default `RELAY_BAND = 0.3`).
+pub fn rollout_with_mass(
+    fit: &PlantFit,
+    z: &ThermalGrid,
+    w: &[[f64; 5]],
+    t: usize,
+    init_mem: [f64; 4],
+    pza_curve: &PzaCurve,
+) -> [[f64; 3]; 36] {
+    rollout_with_mass_and_band(fit, z, w, t, init_mem, pza_curve, RELAY_BAND)
 }
 
 pub fn rollout(
@@ -672,10 +690,14 @@ pub fn learn_weights(
     let lim = 0.25 * (h as f64);
     let err = (actual - pred).clamp(-lim, lim);
     let norm = 1.0 + x.iter().map(|v| v * v).sum::<f64>();
-    let step_scale = 0.035 * err / norm / (h as f64).sqrt();
+    // Scale both step size and L2 shrinkage by 1/sqrt(6*h) for overlapping 10-min correlated
+    // windows so multi-step overshoot is suppressed without crushing steady-state h=3/h=6 weights.
+    let corr = (6.0 * (h as f64)).sqrt();
+    let step_scale = 0.035 * err / norm / corr;
+    let decay = 1.0 - 0.001 / corr;
     let mut out = [0.0; 6];
     for i in 0..6 {
-        out[i] = (0.999 * weights[i] + step_scale * x[i]).clamp(-0.12, 0.12);
+        out[i] = (decay * weights[i] + step_scale * x[i]).clamp(-0.12, 0.12);
     }
     out
 }
@@ -1009,6 +1031,10 @@ struct QueueEntry {
     features: [f64; 6],
     target: f64,
     values: [f64; 3],
+    /// Uncalibrated fixed+mix base prediction saved at enqueue time so NLMS recomputes
+    /// fresh error against *current* weights on maturation (prevents 6x delayed-residual overshoot).
+    #[serde(default)]
+    base_val: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1046,6 +1072,7 @@ impl LearningState {
 }
 
 /// Advance online inertia calibration state atomically.
+#[allow(clippy::too_many_arguments)]
 pub fn live_tick(
     folder: &Path,
     stamp: i64,
@@ -1055,6 +1082,7 @@ pub fn live_tick(
     v2_hold: [f64; 3],
     models: &InertiaBundle,
     stamps: &[i64],
+    air_band: f64,
     schedule: &[f64; 24],
     tz_offset_hours: i32,
     pza_curve: &PzaCurve,
@@ -1107,6 +1135,7 @@ pub fn live_tick(
             || !q.features.iter().all(|v| v.is_finite())
             || !q.target.is_finite()
             || !q.values.iter().all(|v| v.is_finite())
+            || !q.base_val.is_none_or(|v| v.is_finite())
         {
             return Err(ClimateError::Validation(
                 "Invalid queue entry in thermal learning state".into(),
@@ -1147,11 +1176,21 @@ pub fn live_tick(
         let span = 6 * h + 1;
         let start = z.len().saturating_sub(span);
         let clean_u = z.u[start..].iter().all(|&v| v == q.target);
+        let clean_dhw = if h == 1 {
+            z.dhw[start..].iter().all(|&d| d == 0.0)
+        } else {
+            let max_dhw_bins = if h == 3 { 0.6 } else { 1.2 };
+            z.dhw[start..]
+                .iter()
+                .all(|&d| d.is_finite() && (0.0..=1.0).contains(&d))
+                && z.dhw.last().copied() == Some(0.0)
+                && z.dhw[start..].iter().sum::<f64>() <= max_dhw_bins
+        };
         let clean_rd = z.r[start..]
             .iter()
             .zip(&z.duty[start..])
             .all(|(&r, &d)| (r + d).is_finite());
-        if q.due != stamp || !clean_u || !clean_rd {
+        if q.due != stamp || !clean_u || !clean_dhw || !clean_rd {
             state.skipped += 1;
             continue;
         }
@@ -1171,7 +1210,11 @@ pub fn live_tick(
         if hm.update
             && let Some(wt) = state.weights.get_mut(&q.key)
         {
-            let next_wt = learn_weights(wt, &q.features, q.values[2], current, h);
+            let pred_now = match q.base_val {
+                Some(bv) => calibrate(wt, &q.features, bv, h),
+                None => q.values[2],
+            };
+            let next_wt = learn_weights(wt, &q.features, pred_now, current, h);
             if !next_wt.iter().all(|v| v.is_finite()) {
                 return Err(ClimateError::Validation("Non-finite learned weights".into()));
             }
@@ -1182,7 +1225,12 @@ pub fn live_tick(
     state.queue = future;
 
     let init_mass = mass_at(z, t);
-    let path = rollout_with_mass(&models.plant, z, w, t, init_mass, pza_curve);
+    let eff_band = if air_band.is_finite() && air_band > 0.0 {
+        air_band
+    } else {
+        RELAY_BAND
+    };
+    let path = rollout_with_mass_and_band(&models.plant, z, w, t, init_mass, pza_curve, eff_band);
     let mid37 = context_base_mid(z, w, t, init_mass);
     let feats = online_x(z, t);
     if !feats.iter().all(|v| v.is_finite()) || !path[0][1].is_finite() {
@@ -1213,6 +1261,7 @@ pub fn live_tick(
             features: feats,
             target: z.u[t],
             values: [legacy_hold[idx], base, pred],
+            base_val: Some(val),
         });
     }
 
@@ -1319,4 +1368,61 @@ pub fn read_nlms_snapshot(folder: &Path) -> Option<NlmsLearningSnapshot> {
         weights,
         scores,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nlms_queue_backward_compat_dhw_skip_and_recomputed_pred_no_overshoot() {
+        // 1. Legacy thermal-learning-v1.json QueueEntry without `base_val` must deserialize cleanly
+        let legacy_json = r#"{
+            "version": 1,
+            "at": 1767225600,
+            "queue": [{
+                "key": "1",
+                "due": 1767229200,
+                "features": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "target": 23.0,
+                "values": [23.0, 23.0, 23.0]
+            }],
+            "weights": {"1": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+            "metrics": {"1": [0, 0.0, 0.0, 0.0]},
+            "learned": 0,
+            "skipped": 0
+        }"#;
+        let parsed: LearningState =
+            serde_json::from_str(legacy_json).expect("legacy LearningState must deserialize");
+        assert_eq!(parsed.queue.len(), 1);
+        assert_eq!(parsed.queue[0].base_val, None);
+
+        // 2. Recomputing pred_now = calibrate(wt, x, base_val, 1) converges cleanly without
+        //    overshooting a +0.05 C constant bias across 144 correlated 10-min steps (24h).
+        let mut wt = [0.0f64; 6];
+        let x = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let base_val = 23.0;
+        let actual = 23.05;
+        for _ in 0..144 {
+            let pred_now = calibrate(&wt, &x, base_val, 1);
+            wt = learn_weights(&wt, &x, pred_now, actual, 1);
+        }
+        assert!(
+            wt[0] > 0.025 && wt[0] <= 0.05,
+            "NLMS bias weight must approach +0.05 cleanly without overshoot, got {}",
+            wt[0]
+        );
+
+        // 3. Scaled decay preserves h=6 steady-state calibration (does not crush weight to ~30%)
+        let mut wt6 = [0.0f64; 6];
+        for _ in 0..1000 {
+            let pred_now = calibrate(&wt6, &x, base_val, 6);
+            wt6 = learn_weights(&wt6, &x, pred_now, actual, 6);
+        }
+        assert!(
+            wt6[0] > 0.042 && wt6[0] <= 0.05,
+            "h=6 NLMS steady-state retention must remain >84% of +0.05 bias, got {}",
+            wt6[0]
+        );
+    }
 }

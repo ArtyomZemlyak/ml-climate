@@ -704,7 +704,7 @@ const I18N={
   rdPlanHeat:(m,s)=>`RL plan: ${m} min at ${s}`, rdPlanOff:"RL plan: off",
   decSum:(rlM,appH,appP,bM)=>{const d=m=>m>=60?`${Math.floor(m/60)}h ${String(m%60).padStart(2,"0")}m`:`${m}m`;return `Last 24h: RL chose heat ${d(rlM)} · RL commands sent ${d(appH)}${appP?` (hold-off ${d(appP)})`:""} · boiler actually heated ${d(bM)}`},
   fcSub:(nat,off)=>`ZONT ${nat} · off ${off}`,
-  fcHeatNote:(rlM,natM)=>`Next 6 h planned heat: RL ~${rlM} min · ZONT ~${natM} min`,
+  fcHeatNote:(rlM,natM,rlG,natG,rlS,natS)=>{const g=Number.isFinite(rlG)&&Number.isFinite(natG)&&rlG>=0&&natG>=0&&(rlG>0||natG>0)?` · gas ${numStr(rlG,1)} vs ${numStr(natG,1)}`:"";const st=Number.isFinite(rlS)&&Number.isFinite(natS)&&rlS>=0&&natS>=0&&(rlM>0||natM>0||rlS>0||natS>0)?` · starts ${Math.round(rlS)} vs ${Math.round(natS)}`:"";return `Next 6 h planned heat: RL ~${rlM} min · ZONT ~${natM} min${g}${st}`},
   fcSchedDrop:(v,t)=>` · target drops to ${v} at ${t}`,
   fcSchedRise:(v,t)=>` · target rises to ${v} at ${t}`,
   rdRl:"With RL ", rdNat:"ZONT ", rdOff:"No heat ",
@@ -924,7 +924,7 @@ const I18N={
   rdPlanHeat:(m,s)=>`План RL: ${m} мин при ${s}`, rdPlanOff:"План RL: без нагрева",
   decSum:(rlM,appH,appP,bM)=>{const d=m=>m>=60?`${Math.floor(m/60)} ч ${String(m%60).padStart(2,"0")} мин`:`${m} мин`;return `За 24 ч: RL просила нагрев ${d(rlM)} · команд RL отправлено ${d(appH)}${appP?` (приглуш. ${d(appP)})`:""} · котёл реально грел ${d(bM)}`},
   fcSub:(nat,off)=>`ZONT ${nat} · выкл ${off}`,
-  fcHeatNote:(rlM,natM)=>`За 6 ч: с RL ~${rlM} мин нагрева · ZONT ~${natM} мин`,
+  fcHeatNote:(rlM,natM,rlG,natG,rlS,natS)=>{const g=Number.isFinite(rlG)&&Number.isFinite(natG)&&rlG>=0&&natG>=0&&(rlG>0||natG>0)?` · газ ${numStr(rlG,1)} против ${numStr(natG,1)}`:"";const st=Number.isFinite(rlS)&&Number.isFinite(natS)&&rlS>=0&&natS>=0&&(rlM>0||natM>0||rlS>0||natS>0)?` · пусков ${Math.round(rlS)} против ${Math.round(natS)}`:"";return `За 6 ч: с RL ~${rlM} мин нагрева · ZONT ~${natM} мин${g}${st}`},
   fcSchedDrop:(v,t)=>` · в ${t} цель снижается до ${v}`,
   fcSchedRise:(v,t)=>` · в ${t} цель растёт до ${v}`,
   rdRl:"С RL ", rdNat:"ZONT ", rdOff:"Без котла ",
@@ -1834,7 +1834,7 @@ function drawModel(x,a,stale,ot,passive=false){
  if($("fcNote")){
   let note="";
   if(validSc){
-   note=T.fcHeatNote(sc.rl_heat_min_6h||0,sc.native_heat_min_6h||0);
+   note=T.fcHeatNote(sc.rl_heat_min_6h||0,sc.native_heat_min_6h||0,sc.rl_gas_6h,sc.native_gas_6h,sc.rl_starts_6h,sc.native_starts_6h);
   }
   const sched=Array.isArray(x.schedule)&&x.schedule.length===24?x.schedule:null;
   const originTs=typeof x.origin==="string"?Date.parse(x.origin)/1000:NaN;

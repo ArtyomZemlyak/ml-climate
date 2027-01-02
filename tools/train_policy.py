@@ -511,10 +511,11 @@ def eval_policy(
 
     ask = head(0)
     desired = head(1)
-    on = np.where(dwell < 3, was > 0.5, ask >= 0.0)
+    was_on = was > 0.5
+    on = np.where(dwell < 3, np.where(was_on & (dwell <= 1) & (ask < -0.85), False, was_on), ask >= 0.0)
     cap = np.rint(np.clip(desired, limits[0], limits[1]))
     last = np.rint(np.clip(prev_cap, limits[0], limits[1]))
-    cap = np.where(was > 0.5, np.clip(cap, last - 4.0, last + 4.0), cap)
+    cap = np.where(was_on, np.clip(cap, last - 4.0, last + 4.0), cap)
     return on.astype(float), np.where(on, cap, 0.0)
 
 
@@ -618,10 +619,11 @@ def eval_policy_v3(
 
     ask = head(0)
     desired = head(1)
-    on = np.where(dwell < 3, was > 0.5, ask >= 0.0)
+    was_on = was > 0.5
+    on = np.where(dwell < 3, np.where(was_on & (dwell <= 1) & (ask < -0.85), False, was_on), ask >= 0.0)
     cap = np.rint(np.clip(desired, limits[0], limits[1]))
     last = np.rint(np.clip(prev_cap, limits[0], limits[1]))
-    cap = np.where(was > 0.5, np.clip(cap, last - 4.0, last + 4.0), cap)
+    cap = np.where(was_on, np.clip(cap, last - 4.0, last + 4.0), cap)
     return on.astype(float), np.where(on, cap, 0.0)
 
 
@@ -683,7 +685,8 @@ def valid_weights(w: np.ndarray) -> bool:
         return False
     if w.shape[-1] == len(FEATURES_V3):
         return bool(
-            w_cap[19] >= -0.5
+            w_ask[8] >= 0.0
+            and w_cap[19] >= -0.5
             and w_ask[19] >= -0.1
             and w_cap[20] <= 0.2
             and w_ask[20] <= 0.05

@@ -148,8 +148,12 @@ pub fn residual_range_pair(z: &ThermalGrid, w: &[[f64; 5]], coef: &[f64; 7]) -> 
         }
         let fast = store_bounds_pair(&z.dose[..j], 1.0);
         let slow = store_bounds_pair(&z.dose[..j], 4.0);
-        lo = observer_update(lo, r0, fast.hi(), slow.hi(), r1, w[j], coef);
-        hi = observer_update(hi, r0, fast.lo(), slow.lo(), r1, w[j], coef);
+        let mut met_j = w[j];
+        if z.air[j].is_finite() {
+            met_j[0] = z.air[j];
+        }
+        lo = observer_update(lo, r0, fast.hi(), slow.hi(), r1, met_j, coef);
+        hi = observer_update(hi, r0, fast.lo(), slow.lo(), r1, met_j, coef);
     }
     if !lo.is_finite() || !hi.is_finite() {
         return None;
@@ -281,7 +285,11 @@ pub fn calculate_with_rls(
     let coef: [f64; 7] = actor.coef.as_slice().try_into().ok()?;
     let gain_hat = rls.map(|r| r.safe_gain()).unwrap_or(1.0);
     let bias_hat = rls.map(|r| r.safe_bias()).unwrap_or(0.0);
-    let pza_now = (pza_curve.eval(w[216][0]) - 0.1).floor();
+    let mut met_now = w[216];
+    if z.air[216].is_finite() {
+        met_now[0] = z.air[216];
+    }
+    let pza_now = (pza_curve.eval(met_now[0]) - 0.1).floor();
 
     let r = z.r[216];
     let water = z.water[216];
@@ -319,7 +327,7 @@ pub fn calculate_with_rls(
                         actor,
                         [r, fast, slow, active, water],
                         past,
-                        w[216],
+                        met_now,
                         ctx,
                         obs,
                         if active > 0.5 { cs } else { 0.0 },
