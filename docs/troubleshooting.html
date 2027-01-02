@@ -37,16 +37,17 @@
     <li><a href="#l12">12. Locks, Keep-Alive &amp; shadow mode</a></li>
     <li><a href="#l13">13. Step-down burner anti-cycling</a></li>
     <li><a href="#l14">14. Cloud RPC timeout &amp; late landing</a></li>
+    <li><a href="#l15">15. Post-standby wake-up bus lag</a></li>
   </ul>
 </aside>
 
 <main class="content">
   <span class="eyebrow">Field Guide · Real-World Production Lessons</span>
-  <h1>14 Real-World Heating &amp; ZONT Controller Problems (and Exact Solutions)</h1>
+  <h1>15 Real-World Heating &amp; ZONT Controller Problems (and Exact Solutions)</h1>
   <p class="lead">
     Every safeguard in <code>ml-climate</code> exists because a real boiler, radio sensor, or controller firmware quirk
     triggered a failure in live winter operation. Whether you are a homeowner troubleshooting your heating or an
-    engineer building a new controller adapter, this guide documents the 14 hardest edge cases we hit—and the exact
+    engineer building a new controller adapter, this guide documents the 15 hardest edge cases we hit—and the exact
     fixes built into the codebase.
   </p>
 
@@ -240,6 +241,19 @@
       <dd>ZONT Cloud uses a short synchronous device-ACK timeout (~6 s) while continuing to deliver the queued command to the controller. Treating that transient <code>timeout</code> identically to a permanent validation error skipped read-only confirmation, immediately aborted the lease, and left automation locked indefinitely even after the 12-minute restore watch confirmed the native schedule cleanly.</dd>
       <dt>Exact Fix</dt>
       <dd><code>ClimateError</code> now separates typed <code>CloudTimeout</code> and <code>TransientHttp</code> (transport/429/5xx) from permanent 4xx and safety <code>Validation</code> errors. When <code>activate</code> hits a cloud/HTTP timeout after <code>before_send</code>, <code>execute_timed_lease()</code> never retries the write—it runs read-only <code>confirm_mode()</code> polling (up to 24 s), adjusts <code>until</code> if the delayed command landed cleanly, and re-checks DHW and user permissions immediately afterward. If the command truly never lands, a single unconfirmed cloud timeout per 2 hours enters a 15-second-cadence 12-minute restore watch and auto-resumes only after clean schedule verification; a second unconfirmed timeout within 2 hours (or any manual override, structural mismatch, or restore failure) trips a hard fail-closed <code>alarm</code>.</dd>
+    </dl>
+  </article>
+
+  <!-- Lesson 15 -->
+  <article class="lesson" id="l15">
+    <h3><span class="num">15</span> Post-standby wake-up OpenTherm setpoint lag (&gt; 3 min into step-down lease)</h3>
+    <dl>
+      <dt>Symptom</dt>
+      <dd>During a downward preset step (for example, <code>50 °C → 44 °C</code>), the lease sits quietly in warm-water hysteresis standby for 5–7 minutes as pipe water cools from <code>50 °C</code> to <code>42 °C</code>, then trips an immediate <code>Bus confirmation mismatch</code> alarm on the exact second the boiler wakes up—even as OpenTherm switches to <code>44.0 °C</code> seconds later.</dd>
+      <dt>Root Cause</dt>
+      <dd>While the boiler stays idle in warm-water standby (<code>ch == false, w_active == false</code>), ZONT does not flush a new OpenTherm control setpoint (<code>cs</code>) onto the bus, so <code>bus</code> stays frozen at the previous cycle's setpoint (e.g., <code>54 °C</code>) and <code>confirmed</code> remains <code>None</code>. When water finally crosses the lower hysteresis edge ~6 minutes after <code>sent</code>, ZONT flips <code>w_active = true</code> one poll tick before the refreshed <code>cs = 44.0 °C</code> appears in cloud telemetry—hitting the startup <code>confirmed.is_none() &amp;&amp; now - sent &gt;= 180</code> check with zero seconds of propagation grace.</dd>
+      <dt>Exact Fix</dt>
+      <dd><code>NativeState</code> now tracks <code>standby_at</code> whenever a lease enters valid warm-water or anti-cycling standby (reset on each new lease and restore). When <code>w_active</code> wakes up after valid standby, <code>inspect_lease()</code> grants the normal 120-second OpenTherm propagation window (<code>now - mismatch &gt;= 120</code>) instead of tripping instant zero-second abort via <code>now - sent &gt;= 180</code>, while still failing closed at 120 seconds if the bus stays genuinely stuck—and recording exact bus/water/circuit telemetry into <code>diagnostic</code>.</dd>
     </dl>
   </article>
 </main>

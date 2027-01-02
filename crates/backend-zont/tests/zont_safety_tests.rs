@@ -2215,3 +2215,154 @@ fn active_lease_transient_read_grace_and_restore_survives_transient_park_error()
     assert_eq!(s_r.until, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn standby_wakeup_after_3min_allows_bus_propagation_and_still_aborts_if_stuck() {
+    let (site, zont) = synthetic_site_and_zont();
+    let sent = 1_767_225_600 + 8 * 3600;
+    let cfg = synthetic_water_config(&site, &zont);
+    let layout = parse_layout(&cfg, &zont).expect("layout").expect("water layout");
+    let mode_44 = layout.ids["44"];
+
+    // 1. Lease steps down 50 -> 44°C while residual water cools 50 -> 42.5°C inside 5°C hysteresis
+    //    for 6 minutes (`!w_active && !ch`, stale OpenTherm `bus = 54.0` from prior cycle).
+    let v3_standby = synthetic_v3_devices(
+        &zont,
+        mode_44,
+        zont.paired_air_park_temp_c,
+        false,
+        Some(5),
+        mode_44,
+        44.0,
+        false,
+        Some(5),
+        Some(54.0),
+        false,
+        false,
+        23.8,
+        -15.7,
+    );
+    let api_sb = MockTransport::new(zont.device_id, sent + 300, move |url, _| {
+        if url == V3_DEVICES {
+            Ok(v3_standby.clone())
+        } else {
+            Ok(json!({"ok": true}))
+        }
+    });
+    let mut dev_sb = DeviceSession::new(&api_sb, &site, &zont, true);
+    dev_sb.configuration = Some(cfg.clone());
+    dev_sb.outside = Some(-15.7);
+    dev_sb.water = 43.0;
+    dev_sb.water_at = sent + 300;
+    dev_sb.bus = 54.0;
+    dev_sb.bus_at = sent + 300;
+    dev_sb.ch = false;
+
+    let mut st = NativeState {
+        enabled: true,
+        prepared: true,
+        layout: Some(layout.clone()),
+        ack: Some(true),
+        boiler: Some(5.0),
+        sent: Some(sent),
+        until: Some(sent + 600),
+        desired: Some(44),
+        ..Default::default()
+    };
+    let (a_sb, b_sb, cs_sb) = read_circuits(&dev_sb).expect("read standby");
+    inspect_lease(&mut st, &dev_sb, sent + 300, &a_sb, &b_sb, &cs_sb)
+        .expect("warm-water hysteresis standby must stay healthy");
+    assert_eq!(st.standby, Some(true));
+    assert_eq!(st.standby_at, Some(sent + 300));
+    assert_eq!(st.confirmed, None);
+    assert_eq!(st.mismatch, None);
+
+    // 2. At sent + 418s (> 180s!), water cools to 42.0°C and ZONT flips `w_active = true` while
+    //    OpenTherm `bus` still lags 1 poll behind at stale 54.0°C. Must NOT trip 0-second abort!
+    let v3_wake = synthetic_v3_devices(
+        &zont,
+        mode_44,
+        zont.paired_air_park_temp_c,
+        false,
+        Some(3),
+        mode_44,
+        44.0,
+        true,
+        Some(3),
+        Some(54.0),
+        false,
+        false,
+        23.8,
+        -15.7,
+    );
+    let api_wk = MockTransport::new(zont.device_id, sent + 418, move |url, _| {
+        if url == V3_DEVICES {
+            Ok(v3_wake.clone())
+        } else {
+            Ok(json!({"ok": true}))
+        }
+    });
+    let mut dev_wk = DeviceSession::new(&api_wk, &site, &zont, true);
+    dev_wk.configuration = Some(cfg.clone());
+    dev_wk.outside = Some(-15.7);
+    dev_wk.water = 42.0;
+    dev_wk.water_at = sent + 418;
+    dev_wk.bus = 54.0;
+    dev_wk.bus_at = sent + 418;
+    dev_wk.ch = false;
+
+    let (a_wk, b_wk, cs_wk) = read_circuits(&dev_wk).expect("read wake");
+    inspect_lease(&mut st, &dev_wk, sent + 418, &a_wk, &b_wk, &cs_wk)
+        .expect("standby wake-up after >3 min must get 120s bus propagation grace");
+    assert_eq!(st.mismatch, Some(sent + 418));
+    assert_eq!(st.confirmed, None);
+
+    // 3. On the next poll (+17s), OpenTherm refreshes to 44.0°C -> lease confirms cleanly!
+    let mut st_ok = st.clone();
+    let v3_conf = synthetic_v3_devices(
+        &zont,
+        mode_44,
+        zont.paired_air_park_temp_c,
+        false,
+        Some(3),
+        mode_44,
+        44.0,
+        true,
+        Some(3),
+        Some(44.0),
+        true,
+        false,
+        23.8,
+        -15.7,
+    );
+    let api_ok = MockTransport::new(zont.device_id, sent + 435, move |url, _| {
+        if url == V3_DEVICES {
+            Ok(v3_conf.clone())
+        } else {
+            Ok(json!({"ok": true}))
+        }
+    });
+    let mut dev_ok = DeviceSession::new(&api_ok, &site, &zont, true);
+    dev_ok.configuration = Some(cfg);
+    dev_ok.outside = Some(-15.7);
+    dev_ok.water = 42.0;
+    dev_ok.water_at = sent + 435;
+    dev_ok.bus = 44.0;
+    dev_ok.bus_at = sent + 435;
+    dev_ok.ch = true;
+    let (a_ok, b_ok, cs_ok) = read_circuits(&dev_ok).expect("read confirm");
+    inspect_lease(&mut st_ok, &dev_ok, sent + 435, &a_ok, &b_ok, &cs_ok)
+        .expect("delayed bus=44.0 after standby wake-up must confirm");
+    assert_eq!(st_ok.confirmed, Some(sent + 435));
+    assert_eq!(st_ok.mismatch, None);
+
+    // 4. If bus truly stays stuck at 54.0°C for >= 120s after wake-up, MUST still fail closed + log diagnostic!
+    let err = inspect_lease(&mut st, &dev_wk, sent + 540, &a_wk, &b_wk, &cs_wk)
+        .expect_err("persistent stuck bus >= 120s after standby wake-up must fail closed");
+    assert!(err.to_string().contains("Bus confirmation mismatch"));
+    let diag = st.diagnostic.as_deref().unwrap_or("");
+    assert!(
+        diag.contains("bus=54.0") && diag.contains("target=44"),
+        "diagnostic must record exact mismatch telemetry, got: {diag}"
+    );
+}

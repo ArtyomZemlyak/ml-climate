@@ -331,6 +331,12 @@ pub struct NativeState {
     pub mismatch: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_i64_lenient"
+    )]
+    pub standby_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached: Option<ReachedEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -429,6 +435,7 @@ impl Default for NativeState {
             restored_at: None,
             mismatch: None,
             standby: None,
+            standby_at: None,
             reached: None,
             pending: None,
             stage: None,
@@ -1018,6 +1025,8 @@ pub fn fail_state<F: FnMut(&NativeState) -> Result<()>>(
     s.auto_resume = None;
     s.lease_read_errs = None;
     s.lease_read_err_since = None;
+    s.standby = None;
+    s.standby_at = None;
     s.alarm = Some(true);
     s.message = "Прямая подача остановлена. Проверьте контуры и расписание в ZONT".into();
     s.revision += 1;
@@ -1424,6 +1433,8 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
     update_sample(s, &a, &b, now)?;
     s.lease_read_errs = None;
     s.lease_read_err_since = None;
+    s.standby = None;
+    s.standby_at = None;
     let sent = s.sent.unwrap_or(0);
     if !s.ack.unwrap_or(false) && now < sent + 720 {
         s.enabled = false;
@@ -2030,15 +2041,24 @@ pub fn inspect_lease<T: ZontTransport>(
             // burner anti-cycling / ignition standby (not a bus mismatch).
             s.confirmed = Some(device.bus_at);
             s.standby = Some(true);
+            s.standby_at.get_or_insert(now);
             s.message = "Задание на шине (котёл в паузе/антицикле)".into();
         } else if target != 0 && !device.ch && !w_active && device.water >= tf - standby_margin {
+            // Water is already warm enough inside ZONT's boiler hysteresis band: boiler is off
+            // as expected and ZONT does not flush a new OpenTherm `cs` until `w_active` wakes up.
             s.standby = Some(true);
+            s.standby_at.get_or_insert(now);
             s.message = "Вода уже достаточно тёплая. Запрос нагрева снят".into();
         } else {
             let mm = *s.mismatch.get_or_insert(now);
+            let woke_from_standby = s.standby_at.is_some();
             if now.saturating_sub(mm) >= 120
-                || (s.confirmed.is_none() && now.saturating_sub(sent) >= 180)
+                || (!woke_from_standby && s.confirmed.is_none() && now.saturating_sub(sent) >= 180)
             {
+                s.diagnostic = Some(format!(
+                    "bus={:.1} b_tgt={:.1} water={:.1} target={} ch={} w_active={}",
+                    device.bus, b_tgt, device.water, target, device.ch, w_active
+                ));
                 return Err(ClimateError::Validation("Bus confirmation mismatch".into()));
             }
             return Ok(());
@@ -3058,6 +3078,7 @@ where
         s.diagnostic = None;
         s.mismatch = None;
         s.standby = None;
+        s.standby_at = None;
         s.bus = None;
         s.reached = None;
         s.return_since = None;
@@ -3656,6 +3677,9 @@ where
             }
             s.sync_since = None;
             s.alarm = Some(false);
+            s.diagnostic = None;
+            s.standby = None;
+            s.standby_at = None;
             s.auto_resume = None;
             s.cloud_timeouts.clear();
             s.lease_read_errs = None;
