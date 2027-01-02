@@ -2,8 +2,8 @@
 Description=Run ml-climate independent backup restore watchdog every 2 minutes
 
 [Timer]
-OnBootSec=90s
-OnUnitActiveSec=120s
+# Calendar-driven schedule stays active even if the first post-boot run fails transiently.
+OnCalendar=*:0/2
 AccuracySec=15s
 Unit=ml-climate-restore.service
 

@@ -25,7 +25,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const CSP_HEADER: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -77,9 +77,18 @@ pub struct AppContext {
     pub controller_lock: ControllerLock,
     pub state_write_lock: Mutex<()>,
     pub api_cache: Mutex<ApiReadCache>,
+    pub regulator_wakeup: Option<Arc<(Mutex<bool>, Condvar)>>,
 }
 
 impl AppContext {
+    pub fn wake_regulator(&self) {
+        if let Some(pair) = &self.regulator_wakeup {
+            let (lock, cvar) = &**pair;
+            let mut flag = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *flag = true;
+            cvar.notify_all();
+        }
+    }
     pub fn schedule(&self) -> [f64; 24] {
         read_schedule(&self.state_root, &self.site)
     }
@@ -816,16 +825,19 @@ pub fn handle_connection(ctx: &AppContext, mut stream: TcpStream) {
                 save_controls_req(ctx, &obj["settings"], now)
             };
             match res {
-                Ok(None) => respond_json(
-                    &mut stream,
-                    &automation_status_with_assets(
-                        &ctx.state_root,
-                        &ctx.site,
-                        Some(&ctx.assets_dir),
-                        now,
-                    ),
-                    200,
-                ),
+                Ok(None) => {
+                    ctx.wake_regulator();
+                    respond_json(
+                        &mut stream,
+                        &automation_status_with_assets(
+                            &ctx.state_root,
+                            &ctx.site,
+                            Some(&ctx.assets_dir),
+                            now,
+                        ),
+                        200,
+                    )
+                }
                 Ok(Some(reason)) => respond_json(&mut stream, &json!({ "error": reason }), 409),
                 Err((400, _)) => respond_json(&mut stream, &json!({}), 400),
                 Err((code, err)) => respond_json(&mut stream, &json!({ "error": err }), code),
@@ -867,6 +879,7 @@ pub fn handle_connection(ctx: &AppContext, mut stream: TcpStream) {
             respond_json(&mut stream, &json!({ "error": "storage" }), 503);
             return;
         }
+        ctx.wake_regulator();
         respond_json(
             &mut stream,
             &automation_status_with_assets(
@@ -908,15 +921,20 @@ pub fn handle_connection(ctx: &AppContext, mut stream: TcpStream) {
         respond_json(&mut stream, &json!({}), 503);
         return;
     }
+    ctx.wake_regulator();
     respond_json(&mut stream, &json!({ "schedule": ctx.schedule() }), 200);
 }
 
-/// Run the loopback HTTP/1.1 server with 16 bounded worker threads, a 32-slot bounded accept queue,
-/// 8-second wall-clock read/write deadlines, and mandatory `Connection: close`.
-pub fn run_server(ctx: Arc<AppContext>) -> Result<()> {
+/// Bind the loopback HTTP/1.1 listener before spawning background worker threads.
+pub fn bind_listener(ctx: &AppContext) -> Result<TcpListener> {
     let addr = format!("{}:{}", ctx.bind_host, ctx.port);
-    let listener = TcpListener::bind(&addr)
-        .map_err(|e| ClimateError::Http(format!("Failed to bind {addr}: {e}")))?;
+    TcpListener::bind(&addr).map_err(|e| ClimateError::Http(format!("Failed to bind {addr}: {e}")))
+}
+
+/// Run the loopback HTTP/1.1 server on an already-bound listener (16 bounded worker threads,
+/// 32-slot accept queue, 8-second deadlines, mandatory `Connection: close`).
+pub fn run_server_on_listener(ctx: Arc<AppContext>, listener: TcpListener) -> Result<()> {
+    let addr = format!("{}:{}", ctx.bind_host, ctx.port);
     println!(
         "http://{addr}/  ml-climate portal ready (backend={}, read_only={})",
         ctx.site.backend.kind, ctx.read_only
@@ -952,4 +970,10 @@ pub fn run_server(ctx: Arc<AppContext>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Bind and run the loopback HTTP/1.1 server.
+pub fn run_server(ctx: Arc<AppContext>) -> Result<()> {
+    let listener = bind_listener(&ctx)?;
+    run_server_on_listener(ctx, listener)
 }

@@ -2,9 +2,12 @@
 Description=ml-climate Predictive Heating Controller & Web Portal
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=notify
+WatchdogSec=180
+OOMScoreAdjust=-200
 User=ml-climate
 Group=ml-climate
 WorkingDirectory=/opt/ml-climate

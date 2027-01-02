@@ -35,7 +35,7 @@ fn read_json_bounded(resp: ureq::Response) -> std::result::Result<Value, Bounded
     serde_json::from_slice(&buf).map_err(BoundedJsonError::Json)
 }
 
-fn extract_history_response(v: &Value, ident: i64, kinds: &[&str]) -> Result<Value> {
+pub fn extract_history_response(v: &Value, ident: i64, kinds: &[&str]) -> Result<Value> {
     if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
         let code = v
             .get("error")
@@ -60,6 +60,15 @@ fn extract_history_response(v: &Value, ident: i64, kinds: &[&str]) -> Result<Val
     if item.get("ok").and_then(|b| b.as_bool()) != Some(true)
         || item.get("device_id").and_then(|d| d.as_i64()) != Some(ident)
     {
+        let item_err = item
+            .get("error")
+            .and_then(|e| e.as_str())
+            .filter(|s| !s.is_empty());
+        if item_err.is_some_and(|c| c.eq_ignore_ascii_case("timeout")) {
+            return Err(ClimateError::CloudTimeout(
+                "Device history read failed: timeout".into(),
+            ));
+        }
         return Err(ClimateError::Validation(
             "Device history read failed".into(),
         ));
@@ -118,14 +127,19 @@ impl ZontHttpClient {
                 "Invalid ZONT credentials format".into(),
             ));
         }
+        // Disable idle connection pooling so cross-tick POST calls never hit stale server-closed
+        // TLS sockets (`ureq 2.x` never retries POST on recycled sockets and has no idle TTL).
         let agent_fast = ureq::AgentBuilder::new()
             .redirects(0)
+            .max_idle_connections(0)
             .timeout_connect(Duration::from_secs(5))
             .timeout(Duration::from_secs(18))
             .build();
         let agent_hist = ureq::AgentBuilder::new()
             .redirects(0)
-            .timeout(Duration::from_secs(90))
+            .max_idle_connections(0)
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(45))
             .build();
         Ok(Self {
             ident,
@@ -171,8 +185,9 @@ impl ZontHttpClient {
             }]
         });
         let url = format!("{API_BASE}load_data");
+        let backoffs = [5u64, 15u64];
         let mut last_err = None;
-        for attempt in 0..4 {
+        for attempt in 0..3 {
             let req = self
                 .agent_hist
                 .post(&url)
@@ -180,32 +195,57 @@ impl ZontHttpClient {
                 .set("X-ZONT-Token", &self.token)
                 .set("Content-Type", "application/json");
             match req.send_json(payload.clone()) {
-                Ok(resp) => match read_json_bounded(resp) {
-                    Ok(v) => return extract_history_response(&v, self.ident, kinds),
-                    Err(BoundedJsonError::TooLarge) => {
-                        return Err(ClimateError::Http(
-                            "HTTP response exceeded 16 MiB limit".into(),
-                        ));
-                    }
-                    Err(BoundedJsonError::Io(e)) => {
-                        last_err = Some(ClimateError::TransientHttp(e.to_string()));
-                        if attempt == 3 {
-                            break;
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !(200..300).contains(&status) {
+                        last_err = Some(ClimateError::TransientHttp(format!(
+                            "Unexpected HTTP {status}"
+                        )));
+                        if attempt < backoffs.len() {
+                            std::thread::sleep(Duration::from_secs(backoffs[attempt]));
+                            continue;
                         }
-                        std::thread::sleep(Duration::from_secs(10 * (1u64 << attempt)));
+                        break;
                     }
-                    Err(BoundedJsonError::Json(e)) => {
-                        if e.is_eof() {
+                    match read_json_bounded(resp) {
+                        Ok(v) => match extract_history_response(&v, self.ident, kinds) {
+                            Ok(rec) => return Ok(rec),
+                            Err(e) if e.is_transient() => {
+                                last_err = Some(e);
+                                if attempt < backoffs.len() {
+                                    std::thread::sleep(Duration::from_secs(backoffs[attempt]));
+                                    continue;
+                                }
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        Err(BoundedJsonError::TooLarge) => {
+                            return Err(ClimateError::Http(
+                                "HTTP response exceeded 16 MiB limit".into(),
+                            ));
+                        }
+                        Err(BoundedJsonError::Io(e)) => {
                             last_err = Some(ClimateError::TransientHttp(e.to_string()));
-                            if attempt < 3 {
-                                std::thread::sleep(Duration::from_secs(10 * (1u64 << attempt)));
+                            if attempt < backoffs.len() {
+                                std::thread::sleep(Duration::from_secs(backoffs[attempt]));
                                 continue;
                             }
                             break;
                         }
-                        return Err(ClimateError::Json(e));
+                        Err(BoundedJsonError::Json(e)) => {
+                            if e.is_eof() {
+                                last_err = Some(ClimateError::TransientHttp(e.to_string()));
+                                if attempt < backoffs.len() {
+                                    std::thread::sleep(Duration::from_secs(backoffs[attempt]));
+                                    continue;
+                                }
+                                break;
+                            }
+                            return Err(ClimateError::Json(e));
+                        }
                     }
-                },
+                }
                 Err(ureq::Error::Status(code, _)) => {
                     let retryable = matches!(code, 429 | 500 | 502 | 503 | 504);
                     last_err = Some(if retryable {
@@ -213,17 +253,17 @@ impl ZontHttpClient {
                     } else {
                         ClimateError::Http(format!("HTTP {code}"))
                     });
-                    if attempt == 3 || !retryable {
+                    if !retryable || attempt >= backoffs.len() {
                         break;
                     }
-                    std::thread::sleep(Duration::from_secs(10 * (1u64 << attempt)));
+                    std::thread::sleep(Duration::from_secs(backoffs[attempt]));
                 }
                 Err(e) => {
                     last_err = Some(ClimateError::TransientHttp(e.to_string()));
-                    if attempt == 3 {
+                    if attempt >= backoffs.len() {
                         break;
                     }
-                    std::thread::sleep(Duration::from_secs(10 * (1u64 << attempt)));
+                    std::thread::sleep(Duration::from_secs(backoffs[attempt]));
                 }
             }
         }
@@ -260,6 +300,12 @@ impl ZontTransport for ZontHttpClient {
             other => ClimateError::Http(other.to_string()),
         })?;
 
+        let status = resp.status();
+        if !(200..300).contains(&status) {
+            return Err(ClimateError::TransientHttp(format!(
+                "Unexpected HTTP {status}"
+            )));
+        }
         let x: Value = match read_json_bounded(resp) {
             Ok(v) => v,
             Err(BoundedJsonError::TooLarge) => {
@@ -667,7 +713,7 @@ impl<'a, T: ZontTransport> DeviceSession<'a, T> {
             let (ts, vals) = unpacked
                 .last()
                 .ok_or_else(|| ClimateError::Validation(format!("Empty {path}")))?;
-            if !(0..limit).contains(&(t_live - ts)) {
+            if !(-10..limit).contains(&(t_live - ts)) {
                 return Err(ClimateError::TransientHttp("Stale device".into()));
             }
             let val = vals

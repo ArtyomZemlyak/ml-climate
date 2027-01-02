@@ -1413,8 +1413,7 @@ pub fn chart_decisions(
             &cs_p,
             &air_m,
             &mode_to_preset,
-        )
-        .unwrap_or_default()
+        )?
     } else {
         BTreeMap::new()
     };
@@ -1566,7 +1565,10 @@ pub fn prune_predictions_journal(journal_path: &Path, keep_days: i64, now: i64) 
     }
 
     // Pass 2 (streaming): copy retained lines to an atomic temp file, close both handles, then rename.
-    let parent = journal_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = journal_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let tmp_name = format!(
         ".{}.prune.{}.{}.tmp",
         journal_path
@@ -1609,6 +1611,10 @@ pub fn prune_predictions_journal(journal_path: &Path, keep_days: i64, now: i64) 
     if let Err(e) = fs::rename(&tmp_path, journal_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e.into());
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(dropped)
 }

@@ -1939,17 +1939,17 @@ fn unconfirmed_cloud_timeout_auto_resumes_once_and_circuit_breaks_second() {
     save_json_atomic(&dir.join("automation.json"), &true).unwrap();
     save_json_atomic(&dir.join("control-options.json"), &HeatControls::default()).unwrap();
 
-    // 1. Active unconfirmed lease hits CloudTimeout (1st in 2h) -> enters 12-min watch with
+    // 1. Active enabled unconfirmed lease hits CloudTimeout (1st in 2h) -> enters 12-min watch with
     //    alarm=false, auto_resume=true, enabled=false, sleep=15s (NOT locked all night!).
     let st = NativeState {
-        enabled: false,
+        enabled: true,
         prepared: true,
         layout: Some(layout.clone()),
         air: Some(0.1),
         boiler: Some(5.0),
         desired: Some(48),
         sent: Some(now),
-        until: Some(now + 600),
+        until: Some(now),
         ack: Some(false),
         alarm: Some(false),
         ..Default::default()
@@ -1977,7 +1977,7 @@ fn unconfirmed_cloud_timeout_auto_resumes_once_and_circuit_breaks_second() {
     let v3_c = v3_clean.clone();
     let api1 = MockTransport::new(zont.device_id, now, move |url, _| {
         if url == V3_DEVICES {
-            if fc.fetch_add(1, Ordering::SeqCst) == 0 {
+            if fc.fetch_add(1, Ordering::SeqCst) < 5 {
                 Err(ClimateError::CloudTimeout("ZONT activate timeout (unconfirmed)".into()))
             } else {
                 Ok(v3_c.clone())
@@ -2038,14 +2038,14 @@ fn unconfirmed_cloud_timeout_auto_resumes_once_and_circuit_breaks_second() {
 
     // 3. 2nd unconfirmed CloudTimeout within 2 hours MUST trip circuit breaker -> hard alarm=true!
     let st2 = NativeState {
-        enabled: false,
+        enabled: true,
         prepared: true,
         layout: Some(layout),
         air: Some(0.1),
         boiler: Some(5.0),
         desired: Some(48),
         sent: Some(now + 1200),
-        until: Some(now + 1800),
+        until: Some(now + 1200),
         ack: Some(false),
         alarm: Some(false),
         cloud_timeouts: vec![now],
@@ -2056,7 +2056,7 @@ fn unconfirmed_cloud_timeout_auto_resumes_once_and_circuit_breaks_second() {
     let f2 = first2.clone();
     let api2 = MockTransport::new(zont.device_id, now + 1200, move |url, _| {
         if url == V3_DEVICES {
-            if f2.fetch_add(1, Ordering::SeqCst) == 0 {
+            if f2.fetch_add(1, Ordering::SeqCst) < 5 {
                 Err(ClimateError::CloudTimeout("ZONT activate timeout (unconfirmed)".into()))
             } else {
                 Ok(v3_clean.clone())
@@ -2106,35 +2106,33 @@ fn active_lease_transient_read_grace_and_restore_survives_transient_park_error()
     };
     save_json_atomic(&dir.join("native.json"), &st).unwrap();
 
-    // 1. Two consecutive TransientHttp blips during active confirmed lease keep lease alive & 15s cadence;
-    //    3rd consecutive blip escalates to hard alarm=true.
+    // 1. Five consecutive TransientHttp blips within 90s during active confirmed lease keep lease
+    //    alive & 15s cadence; 6th blip escalates to hard alarm=true.
     let api_down = MockTransport::new(zont.device_id, now, |_, _| {
         Err(ClimateError::TransientHttp("503 Service Unavailable".into()))
     });
     let mut fetch_err = || Err(ClimateError::Validation("unused".into()));
-    supervisor_tick(&dir, &site, &zont, now, &api_down, &mut fetch_err, false).unwrap();
-    let s1 = NativeState::read(&dir).unwrap();
-    assert_eq!(s1.alarm, Some(false));
-    assert!(s1.enabled);
-    assert_eq!(s1.lease_read_errs, Some(1));
-    assert_eq!(
-        regulator_sleep_duration(&dir, Duration::from_secs(0), now),
-        Duration::from_secs(15)
-    );
+    for step in 1..=5 {
+        let t_step = now + ((step - 1) as i64) * 15;
+        supervisor_tick(&dir, &site, &zont, t_step, &api_down, &mut fetch_err, false).unwrap();
+        let sk = NativeState::read(&dir).unwrap();
+        assert_eq!(sk.alarm, Some(false), "blip {step}/5 within 90s must not trip alarm");
+        assert!(sk.enabled);
+        assert_eq!(sk.lease_read_errs, Some(step));
+        assert_eq!(
+            regulator_sleep_duration(&dir, Duration::from_secs(0), t_step),
+            Duration::from_secs(15)
+        );
+    }
 
-    supervisor_tick(&dir, &site, &zont, now + 15, &api_down, &mut fetch_err, false).unwrap();
-    let s2 = NativeState::read(&dir).unwrap();
-    assert_eq!(s2.alarm, Some(false));
-    assert_eq!(s2.lease_read_errs, Some(2));
-
-    supervisor_tick(&dir, &site, &zont, now + 30, &api_down, &mut fetch_err, false).unwrap();
-    let s3 = NativeState::read(&dir).unwrap();
+    supervisor_tick(&dir, &site, &zont, now + 75, &api_down, &mut fetch_err, false).unwrap();
+    let s6 = NativeState::read(&dir).unwrap();
     assert_eq!(
-        s3.alarm,
+        s6.alarm,
         Some(true),
-        "3rd consecutive transient read error must escalate to hard alarm"
+        "6th consecutive transient read error must escalate to hard alarm"
     );
-    assert!(!s3.enabled);
+    assert!(!s6.enabled);
 
     // 2. restore(): TransientHttp on wid park MUST still invoke air restore and run readback loop!
     let v3_active = synthetic_v3_devices(
@@ -2545,6 +2543,168 @@ fn active_lease_preserves_telemetry_unaligned_is_transient_and_preemptive_pause_
         .expect("restore_only must restore when overdue >= 60s");
     let reloaded = NativeState::read(&dir).expect("reload native after overdue restore");
     assert!(reloaded.until.is_none());
+    // restore_only MUST NOT spoof main daemon heartbeat in supervisor.json!
+    let sup_after: Value =
+        climate_core::config::read_json_opt(&dir.join("supervisor.json"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        sup_after.get("heartbeat").and_then(|v| v.as_i64()),
+        Some(now - 10),
+        "restore_only must preserve main daemon heartbeat"
+    );
+    assert_eq!(
+        sup_after.get("restore_heartbeat").and_then(|v| v.as_i64()),
+        Some(now + 65),
+        "restore_only must record its own restore_heartbeat separately"
+    );
+
+    // 4. End-to-end supervisor_tick auto_resume MUST load HeatControls & set direct=true (no Missing options alarm!)
+    let mut auto_res_st = NativeState {
+        enabled: false,
+        prepared: true,
+        layout: Some(layout.clone()),
+        air: Some(0.2),
+        boiler: Some(5.0),
+        pin: Some(0.2),
+        alarm: Some(false),
+        auto_resume: Some(true),
+        ..Default::default()
+    };
+    save_json_atomic(&dir.join("native.json"), &auto_res_st).unwrap();
+    // Pick a timestamp inside slot_window_secs (60s into a 600s slot) so supervise reaches options check!
+    let t_res = (now / 600) * 600 + 60;
+    let goal_res = site.goal_at(t_res);
+    let dev_res = synthetic_devices_api(&site, &zont, &cfg, &layout, t_res, goal_res + 0.5, -10.0);
+    let ld_res = synthetic_load_data_api(&zont, t_res, goal_res + 0.5, 34.0, 48.0, false, false, false);
+    let v3_res = synthetic_v3_devices(
+        &zont,
+        zont.normal_mode_id,
+        goal_res,
+        false,
+        None,
+        mode_parked,
+        15.0,
+        false,
+        None,
+        Some(50.0),
+        true,
+        false,
+        goal_res + 0.5,
+        -10.0,
+    );
+    let api_auto_res = MockTransport::new(zont.device_id, t_res, move |url, _| {
+        if url == V3_DEVICES {
+            Ok(v3_res.clone())
+        } else if url.ends_with("load_data") {
+            Ok(ld_res.clone())
+        } else {
+            Ok(dev_res.clone())
+        }
+    });
+    let mut fetch_pause = || {
+        Ok(json!({
+            "mode": "live",
+            "checked": t_res - 10,
+            "values": [goal_res + 0.5, -10.0, goal_res, 22.0],
+            "heat_shadow": {
+                "dispatch": {
+                    "at": (t_res / 600) * 600,
+                    "band": 0.2,
+                    "active": false,
+                    "actor": { "at": (t_res / 600) * 600, "version": 3, "heat": false, "supply": null, "observed": true, "residual": 0.0, "water_sent": false },
+                    "water_shadow": { "heat": false, "supply": null, "peak": 40.0 }
+                }
+            }
+        }))
+    };
+    supervisor_tick(&dir, &site, &zont, t_res, &api_auto_res, &mut fetch_pause, false)
+        .expect("supervisor_tick auto_resume must succeed");
+    let after_res = NativeState::read(&dir).unwrap();
+    assert!(
+        after_res.enabled,
+        "auto_resume must flip enabled=true cleanly; after_res={after_res:?} calls={:?}",
+        api_auto_res.recorded_calls().iter().map(|(u, _)| u).collect::<Vec<_>>()
+    );
+    assert_eq!(after_res.auto_resume, None);
+    assert_eq!(
+        after_res.alarm,
+        Some(false),
+        "auto_resume through supervisor_tick must NEVER alarm on Missing options or direct=false"
+    );
+
+    // 5. Expired pending request cancels cleanly WITHOUT latching alarm=true
+    auto_res_st.auto_resume = None;
+    auto_res_st.pending = Some(backend_zont::native::PendingRequest {
+        revision: 1,
+        action: "start".into(),
+        air: None,
+        boiler: None,
+        at: t_res - 200,
+    });
+    save_json_atomic(&dir.join("native.json"), &auto_res_st).unwrap();
+    let api_noop = MockTransport::new(zont.device_id, t_res, |_, _| Ok(json!({"ok": true})));
+    supervisor_tick(&dir, &site, &zont, t_res, &api_noop, &mut fetch_pause, false).unwrap();
+    let after_exp = NativeState::read(&dir).unwrap();
+    assert!(after_exp.pending.is_none());
+    assert_eq!(
+        after_exp.alarm,
+        Some(false),
+        "expired pending request must cancel cleanly without tripping alarm"
+    );
+
+    // 6. Unconfirmed lease + explicit user STOP (enabled=false) + transient error MUST NEVER
+    // resurrect auto_resume=true or mutate cloud_timeouts (Neon W3 HIGH #2).
+    let stopped_unack = NativeState {
+        enabled: false,
+        prepared: true,
+        layout: Some(layout.clone()),
+        air: Some(0.2),
+        boiler: Some(5.0),
+        pin: Some(0.2),
+        alarm: Some(false),
+        auto_resume: None,
+        until: Some(t_res + 500),
+        sent: Some(t_res - 100),
+        ack: Some(false),
+        desired: Some(48),
+        cloud_timeouts: vec![t_res - 120],
+        ..Default::default()
+    };
+    save_json_atomic(&dir.join("native.json"), &stopped_unack).unwrap();
+    let api_transient = MockTransport::new(zont.device_id, t_res, |_, _| {
+        Err(ClimateError::CloudTimeout("simulated cloud timeout".into()))
+    });
+    supervisor_tick(&dir, &site, &zont, t_res, &api_transient, &mut fetch_pause, false).unwrap();
+    let after_stopped = NativeState::read(&dir).unwrap();
+    assert!(!after_stopped.enabled);
+    assert_eq!(
+        after_stopped.auto_resume, None,
+        "explicit STOP must never be overridden by auto_resume on transient error"
+    );
+    assert_eq!(
+        after_stopped.cloud_timeouts.len(),
+        1,
+        "disabled unconfirmed return must not pollute cloud_timeouts into false alarm"
+    );
+    assert_eq!(after_stopped.returning, Some(true));
+    assert_eq!(after_stopped.alarm, Some(false));
+
+    // 7. Per-device history timeout error maps to transient CloudTimeout (Kimi W3 LOW #7).
+    let per_dev_timeout = json!({
+        "ok": true,
+        "responses": [{"ok": false, "device_id": zont.device_id, "error": "timeout"}]
+    });
+    let hist_err = backend_zont::transport::extract_history_response(
+        &per_dev_timeout,
+        zont.device_id,
+        &["z3k_boiler_adapter"],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(hist_err, ClimateError::CloudTimeout(_)) && hist_err.is_transient(),
+        "per-device timeout must be transient CloudTimeout, got {hist_err:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -15,7 +15,8 @@ use backend_zont::supervisor::{
 };
 use backend_zont::transport::{ReadOnlyTransport, ZontHttpClient, ZontTransport};
 use climate_core::config::{
-    save_json_atomic, serialize_json_finite, unix_now, ControllerLock, Result, SiteConfig,
+    save_json_atomic, serialize_json_finite, sweep_stale_tmp_files, unix_now, ControllerLock,
+    Result, SiteConfig,
 };
 use climate_core::models::direct_actor::recommend as actor_recommend;
 use climate_core::models::dispatch::project as dispatch_project;
@@ -33,12 +34,52 @@ use climate_core::weather::load_archived_weather_grid;
 use ml_climate::observer::{
     evaluate_sim_snapshot, load_mapping_or_default, rolling_estimate, stale_frame, update_once,
 };
-use ml_climate::server::{run_server, AppContext};
+use ml_climate::server::{bind_listener, run_server_on_listener, AppContext};
 use serde_json::{json, Value};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+fn sd_notify(msg: &str) {
+    let Some(sock) = env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    if sock.is_empty() {
+        return;
+    }
+    let Ok(dgram) = std::os::unix::net::UnixDatagram::unbound() else {
+        return;
+    };
+    let res = {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = sock.as_bytes();
+            if let Some(rest) = bytes.strip_prefix(b"@") {
+                std::os::unix::net::SocketAddr::from_abstract_name(rest)
+                    .and_then(|addr| dgram.send_to_addr(msg.as_bytes(), &addr))
+            } else {
+                dgram.send_to(msg.as_bytes(), PathBuf::from(&sock))
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            dgram.send_to(msg.as_bytes(), PathBuf::from(&sock))
+        }
+    };
+    if let Err(e) = res
+        && msg.starts_with("READY=")
+    {
+        eprintln!("sd_notify READY failed: {e}");
+    }
+}
+
+#[cfg(not(unix))]
+fn sd_notify(_msg: &str) {}
 
 enum DaemonTransport {
     Live(ZontHttpClient),
@@ -551,16 +592,22 @@ fn cmd_daemon(args: &[String]) {
             controller_lock: ControllerLock::for_state_dir(&state_root),
             state_write_lock: Mutex::new(()),
             api_cache: Mutex::default(),
+            regulator_wakeup: None,
         });
+        let listener = bind_listener(&ctx).expect("bind http server");
 
         // Advance virtual simulator every 10 seconds in demo mode so the portal updates live.
+        let mono_epoch = Instant::now();
+        let sim_hb = Arc::new(AtomicU64::new(0));
         {
             let ctx_sim = Arc::clone(&ctx);
             let sim_bg = Arc::clone(&sim);
             let models_bg = models.clone();
             let folder_bg = sim_folder.clone();
+            let sim_hb_bg = Arc::clone(&sim_hb);
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(10));
+                sim_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
                 let frame = {
                     let mut guard = sim_bg.lock().unwrap_or_else(|p| p.into_inner());
                     guard.step_10min(None);
@@ -572,10 +619,19 @@ fn cmd_daemon(args: &[String]) {
                         .write()
                         .unwrap_or_else(|p| p.into_inner()) = fresh;
                 }
+                sim_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
             });
         }
+        sd_notify("READY=1\n");
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let elapsed = mono_epoch.elapsed().as_secs();
+            if elapsed.saturating_sub(sim_hb.load(Ordering::Relaxed)) <= 120 {
+                sd_notify("WATCHDOG=1\n");
+            }
+        });
 
-        run_server(ctx).expect("http server");
+        run_server_on_listener(ctx, listener).expect("http server");
         return;
     }
 
@@ -639,6 +695,7 @@ fn cmd_daemon(args: &[String]) {
     });
 
     let assets_obs = assets_dir.clone();
+    let reg_wakeup = Arc::new((Mutex::new(false), Condvar::new()));
     let ctx = Arc::new(AppContext {
         bind_host: site.http.bind_host.clone(),
         site: site.clone(),
@@ -656,7 +713,22 @@ fn cmd_daemon(args: &[String]) {
         controller_lock,
         state_write_lock: Mutex::new(()),
         api_cache: Mutex::default(),
+        regulator_wakeup: Some(Arc::clone(&reg_wakeup)),
     });
+
+    // Bind HTTP listener BEFORE spawning ZONT/SQLite worker threads so port conflicts fail cleanly.
+    let listener = bind_listener(&ctx).expect("bind http server");
+    if !read_only {
+        let swept = sweep_stale_tmp_files(&state_root, 3600) + sweep_stale_tmp_files(&folder, 3600);
+        if swept > 0 {
+            eprintln!("Swept {swept} stale .tmp.* staging file(s) at startup");
+        }
+    }
+
+    let mono_epoch = Instant::now();
+    let obs_hb = Arc::new(AtomicU64::new(0));
+    let reg_hb = Arc::new(AtomicU64::new(0));
+    let reg_active = supervised && !read_only;
 
     // Observer thread (5-minute aligned schedule; +10s offset in --read-only shadow mode).
     {
@@ -676,7 +748,9 @@ fn cmd_daemon(args: &[String]) {
         let zont_obs = zont.clone();
         let folder_obs = folder.clone();
         let state_obs = state_root.clone();
+        let obs_hb_bg = Arc::clone(&obs_hb);
         std::thread::spawn(move || loop {
+            obs_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
             if models_obs.reload_actor_v3_if_changed(&mdir_obs, &mut last_v3_mtime) {
                 eprintln!(
                     "{} Hot-reloaded validated supply-v3.json from {}",
@@ -733,23 +807,36 @@ fn cmd_daemon(args: &[String]) {
                 .write()
                 .unwrap_or_else(|p| p.into_inner()) = next_state;
             let now = unix_now();
+            obs_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
             let offset = if read_only { 25 } else { 15 };
-            let wait = 300 - (now - offset).rem_euclid(300);
-            std::thread::sleep(Duration::from_secs(wait as u64));
+            let mut rem = (300 - (now - offset).rem_euclid(300)).max(1) as u64;
+            while rem > 0 {
+                let step = rem.min(30);
+                std::thread::sleep(Duration::from_secs(step));
+                obs_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
+                rem -= step;
+            }
         });
     }
 
-    // Regulator thread (adaptive 15s return / 60s start-to-start cadence; disabled in --read-only).
-    if supervised && !read_only {
+    // Regulator thread (adaptive 15s return / 60s start-to-start cadence + instant Condvar UI wakeup;
+    // disabled in --read-only).
+    if reg_active {
         let ctx_reg = Arc::clone(&ctx);
         let client_reg = Arc::clone(&client);
         let site_reg = site.clone();
         let zont_reg = zont.clone();
         let state_reg = state_root.clone();
+        let wake_reg = Arc::clone(&reg_wakeup);
+        let reg_hb_bg = Arc::clone(&reg_hb);
         std::thread::spawn(move || loop {
             let started = Instant::now();
+            reg_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
             match ctx_reg.controller_lock.lock_blocking() {
                 Ok(_guard) => {
+                    // Refresh after acquiring controller_lock so waiting behind restore-only does
+                    // not eat into the supervisor_tick watchdog budget.
+                    reg_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
                     let now = unix_now();
                     let mut fetch_fn = || Ok(ctx_reg.current_status(unix_now()));
                     if let Err(e) = supervisor_tick(
@@ -774,14 +861,46 @@ fn cmd_daemon(args: &[String]) {
                     );
                 }
             }
+            reg_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
             let sleep_dur = regulator_sleep_duration(&state_reg, started.elapsed(), unix_now());
-            std::thread::sleep(sleep_dur);
+            let deadline = Instant::now() + sleep_dur;
+            let (lock, cvar) = &*wake_reg;
+            let mut flag = lock.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if *flag {
+                    *flag = false;
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let step = rem.min(Duration::from_secs(30));
+                let (next_flag, _) = cvar
+                    .wait_timeout(flag, step)
+                    .unwrap_or_else(|p| p.into_inner());
+                flag = next_flag;
+                reg_hb_bg.store(mono_epoch.elapsed().as_secs(), Ordering::Relaxed);
+            }
         });
     } else if supervised && read_only {
         println!("ml-climate running in read-only shadow mode: regulator actuation disabled");
     }
 
-    run_server(ctx).expect("http server");
+    // Notify systemd readiness and keep watchdog alive ONLY while worker threads make progress.
+    // Monotonic elapsed seconds are immune to backward/forward NTP wall-clock adjustments.
+    sd_notify("READY=1\n");
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(30));
+        let elapsed = mono_epoch.elapsed().as_secs();
+        let obs_ok = elapsed.saturating_sub(obs_hb.load(Ordering::Relaxed)) <= 480;
+        let reg_ok = !reg_active || elapsed.saturating_sub(reg_hb.load(Ordering::Relaxed)) <= 360;
+        if obs_ok && reg_ok {
+            sd_notify("WATCHDOG=1\n");
+        }
+    });
+
+    run_server_on_listener(ctx, listener).expect("http server");
 }
 
 fn restore_only_has_pending_lease(state_root: &Path, now: i64) -> bool {

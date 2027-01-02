@@ -35,4 +35,5 @@ ProtectControlGroups=true
 ReadOnlyPaths=/var/lib/ml-climate
 ReadWritePaths=/opt/ml-climate/models
 RestrictAddressFamilies=AF_UNIX
+TimeoutStartSec=900
 MemoryMax=256M

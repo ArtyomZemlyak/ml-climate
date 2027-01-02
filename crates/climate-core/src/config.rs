@@ -579,11 +579,13 @@ pub fn validate_profile(values: &[f64]) -> Result<[f64; 24]> {
 }
 
 /// Read JSON file if it exists, stripping optional UTF-8 BOM.
+/// Fails closed on permission/I/O errors rather than treating unreadable files as missing.
 pub fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(path)?;
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     Ok(Some(serde_json::from_str(trimmed)?))
 }
@@ -1020,6 +1022,38 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let bytes = serialize_json_finite(value)?;
     write_bytes_atomic(path, &bytes)
+}
+
+/// Remove orphaned `.tmp.*` staging files older than `max_age_secs` left behind by abrupt kills.
+pub fn sweep_stale_tmp_files(dir: &Path, max_age_secs: u64) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if !s.starts_with(".tmp.") && !(s.starts_with('.') && s.ends_with(".tmp")) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() >= max_age_secs);
+        if stale && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Round-half-to-even to `digits` decimal places (matching Python's `round(x, ndigits)`).

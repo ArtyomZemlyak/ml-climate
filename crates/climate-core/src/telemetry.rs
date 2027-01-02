@@ -137,7 +137,7 @@ pub fn save_points(folder: &Path, data: &Value, start: i64, end: i64) -> Result<
     let mut extracted = Vec::new();
     collect_arrays(data, "", &mut extracted);
 
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut inserted = 0usize;
     {
         let mut stmt = tx.prepare(
@@ -205,7 +205,7 @@ pub fn save_flat_points(folder: &Path, points: &[(&str, i64, Option<f64>)]) -> R
         "CREATE TABLE IF NOT EXISTS points(path TEXT, ts INTEGER, val REAL, PRIMARY KEY(path,ts));
          CREATE INDEX IF NOT EXISTS adapter_times ON points(ts) WHERE path GLOB 'z3k_boiler_adapter/*';",
     )?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut inserted = 0usize;
     {
         let mut stmt = tx.prepare(
@@ -224,16 +224,42 @@ pub fn save_flat_points(folder: &Path, points: &[(&str, i64, Option<f64>)]) -> R
 }
 
 /// Prune `points.sqlite` rows older than `keep_days` (keeping at least 90 days for retraining).
+/// Uses a loose index scan on `PRIMARY KEY(path, ts)` and short per-path immediate transactions
+/// to avoid a multi-second exclusive full-table scan lock.
 pub fn prune_old_points(folder: &Path, keep_days: i64, now: i64) -> Result<usize> {
     let db_path = folder.join("points.sqlite");
     if !db_path.is_file() || keep_days < 90 || now <= 0 {
         return Ok(0);
     }
     let cutoff = now.saturating_sub(keep_days.saturating_mul(86_400));
-    let db = Connection::open(&db_path)?;
+    let mut db = Connection::open(&db_path)?;
     db.busy_timeout(std::time::Duration::from_secs(15))?;
     let _ = db.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;");
-    let deleted = db.execute("DELETE FROM points WHERE ts < ?1", params![cutoff])?;
+    let paths: Vec<String> = {
+        let mut stmt = db.prepare(
+            "WITH RECURSIVE paths(p) AS (
+                SELECT min(path) FROM points
+                UNION ALL
+                SELECT (SELECT min(path) FROM points WHERE path > p) FROM paths WHERE p IS NOT NULL
+             )
+             SELECT p FROM paths WHERE p IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    let mut deleted = 0usize;
+    for path in paths {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        deleted += tx.execute(
+            "DELETE FROM points WHERE path = ?1 AND ts < ?2",
+            params![path, cutoff],
+        )?;
+        tx.commit()?;
+    }
     Ok(deleted)
 }
 
@@ -243,7 +269,7 @@ pub fn open_readonly(folder: &Path) -> Result<Connection> {
         folder.join("points.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.busy_timeout(std::time::Duration::from_secs(15))?;
     let _ = db.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4000;");
     Ok(db)
 }
@@ -623,12 +649,21 @@ pub fn read_recent_execution_bins(
     }
     let db = open_readonly(folder)?;
     let lo = start_ts.saturating_sub(1800);
+    let mode_lo = start_ts.saturating_sub(7200);
     let hi = end_ts.saturating_add(600);
     let ch_rows = query_series(&db, ch_path, lo, hi)?;
+    let fl_rows = match ch_path.strip_suffix("/s/ch") {
+        Some(prefix) => query_series(&db, &format!("{prefix}/s/fl"), lo, hi)?,
+        None => Vec::new(),
+    };
+    let dhw_rows = match ch_path.strip_suffix("/s/ch") {
+        Some(prefix) => query_series(&db, &format!("{prefix}/s/dhw"), lo, hi)?,
+        None => Vec::new(),
+    };
     let bt_rows = query_series(&db, bt_path, lo, hi)?;
     let cs_rows = query_series(&db, cs_path, lo, hi)?;
     let mode_rows = if !mode_to_preset.is_empty() {
-        query_series(&db, air_mode_path, lo, hi)?
+        query_series(&db, air_mode_path, mode_lo, hi)?
     } else {
         Vec::new()
     };
@@ -636,10 +671,14 @@ pub fn read_recent_execution_bins(
     let mut out = BTreeMap::new();
     let mut t = start_ts;
     let mut ch_idx = 0usize;
+    let mut fl_idx = 0usize;
+    let mut dhw_idx = 0usize;
     let mut bt_idx = 0usize;
     let mut cs_idx = 0usize;
     let mut m_idx = 0usize;
     let mut last_ch: Option<(i64, f64)> = None;
+    let mut last_fl: Option<(i64, f64)> = None;
+    let mut last_dhw: Option<(i64, f64)> = None;
     let mut last_bt: Option<(i64, f64)> = None;
     let mut last_cs: Option<(i64, f64)> = None;
     let mut last_mode: Option<(i64, i64)> = None;
@@ -647,7 +686,7 @@ pub fn read_recent_execution_bins(
     while t <= end_ts {
         let t_next = t.saturating_add(600);
 
-        // Advance ch_rows through [t, t_next)
+        // Advance ch/fl/dhw cursors through [lo, t)
         while ch_idx < ch_rows.len() && ch_rows[ch_idx].0 < t {
             if let Some(v) = ch_rows[ch_idx].1
                 && v.is_finite()
@@ -656,26 +695,83 @@ pub fn read_recent_execution_bins(
             }
             ch_idx += 1;
         }
+        while fl_idx < fl_rows.len() && fl_rows[fl_idx].0 < t {
+            if let Some(v) = fl_rows[fl_idx].1
+                && v.is_finite()
+            {
+                last_fl = Some((fl_rows[fl_idx].0, v));
+            }
+            fl_idx += 1;
+        }
+        while dhw_idx < dhw_rows.len() && dhw_rows[dhw_idx].0 < t {
+            if let Some(v) = dhw_rows[dhw_idx].1
+                && v.is_finite()
+            {
+                last_dhw = Some((dhw_rows[dhw_idx].0, v));
+            }
+            dhw_idx += 1;
+        }
         let mut saw_ch = false;
         let mut ch_on = false;
         while ch_idx < ch_rows.len() && ch_rows[ch_idx].0 < t_next {
+            let ts_c = ch_rows[ch_idx].0;
+            while fl_idx < fl_rows.len() && fl_rows[fl_idx].0 <= ts_c {
+                if let Some(v) = fl_rows[fl_idx].1
+                    && v.is_finite()
+                {
+                    last_fl = Some((fl_rows[fl_idx].0, v));
+                }
+                fl_idx += 1;
+            }
+            while dhw_idx < dhw_rows.len() && dhw_rows[dhw_idx].0 <= ts_c {
+                if let Some(v) = dhw_rows[dhw_idx].1
+                    && v.is_finite()
+                {
+                    last_dhw = Some((dhw_rows[dhw_idx].0, v));
+                }
+                dhw_idx += 1;
+            }
             if let Some(v) = ch_rows[ch_idx].1
                 && v.is_finite()
             {
                 saw_ch = true;
-                if v > 0.5 {
+                let fl_ok = last_fl
+                    .is_none_or(|(ft, fv)| ts_c.saturating_sub(ft) > 900 || fv > 0.5);
+                let dhw_ok = !last_dhw
+                    .is_some_and(|(dt, dv)| ts_c.saturating_sub(dt) <= 900 && dv > 0.5);
+                if v > 0.5 && fl_ok && dhw_ok {
                     ch_on = true;
                 }
-                last_ch = Some((ch_rows[ch_idx].0, v));
+                last_ch = Some((ts_c, v));
             }
             ch_idx += 1;
+        }
+        while fl_idx < fl_rows.len() && fl_rows[fl_idx].0 < t_next {
+            if let Some(v) = fl_rows[fl_idx].1
+                && v.is_finite()
+            {
+                last_fl = Some((fl_rows[fl_idx].0, v));
+            }
+            fl_idx += 1;
+        }
+        while dhw_idx < dhw_rows.len() && dhw_rows[dhw_idx].0 < t_next {
+            if let Some(v) = dhw_rows[dhw_idx].1
+                && v.is_finite()
+            {
+                last_dhw = Some((dhw_rows[dhw_idx].0, v));
+            }
+            dhw_idx += 1;
         }
         let boiler_on = if saw_ch {
             Some(ch_on)
         } else if let Some((ts, v)) = last_ch
             && t.saturating_sub(ts) <= 900
         {
-            Some(v > 0.5)
+            let fl_ok =
+                last_fl.is_none_or(|(ft, fv)| t.saturating_sub(ft) > 900 || fv > 0.5);
+            let dhw_ok =
+                !last_dhw.is_some_and(|(dt, dv)| t.saturating_sub(dt) <= 900 && dv > 0.5);
+            Some(v > 0.5 && fl_ok && dhw_ok)
         } else {
             None
         };
@@ -757,9 +853,12 @@ pub fn read_recent_execution_bins(
             }
             m_idx += 1;
         }
+        let has_live_telemetry =
+            boiler_on.is_some() || boiler_flow.is_some() || boiler_req.is_some();
         if !saw_mode
+            && has_live_telemetry
             && let Some((ts, mid)) = last_mode
-            && t.saturating_sub(ts) <= 660
+            && t.saturating_sub(ts) <= 7200
             && let Some(&preset) = mode_to_preset.get(&mid)
         {
             if preset > 0 {

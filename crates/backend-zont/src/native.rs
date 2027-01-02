@@ -93,6 +93,18 @@ where
     }))
 }
 
+/// Fail-closed schedule goal check allowing ±30s around `:00` transitions so
+/// minor clock skew between the host and ZONT does not cause false mismatches.
+#[inline]
+fn goal_matches_boundary(site: &SiteConfig, target_temp: Option<f64>, now: i64) -> bool {
+    let Some(t) = target_temp else {
+        return false;
+    };
+    t == site.goal_at(now)
+        || t == site.goal_at(now.saturating_sub(30))
+        || t == site.goal_at(now.saturating_add(30))
+}
+
 fn frame_goal_horizon(frame: &Value, site: &SiteConfig, zont: &ZontConfig, now: i64) -> (f64, f64) {
     if !zont.require_schedule_match
         && let Some(vals) = frame.get("schedule").and_then(|v| v.as_array())
@@ -959,7 +971,7 @@ pub fn read_boiler_sample<T: ZontTransport>(
         pts.push((*ts, v));
     }
     let at = pts[0].0;
-    if !(0..180).contains(&(end - at)) || pts.iter().any(|(t, _)| *t != at) {
+    if !(-10..180).contains(&(end - at)) || pts.iter().any(|(t, _)| *t != at) {
         return Err(ClimateError::TransientHttp(
             "Unaligned boiler sample".into(),
         ));
@@ -1469,7 +1481,7 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
 
     if !restored {
         let since = s.return_since.unwrap_or(now);
-        if s.ack.unwrap_or(false)
+        if (s.ack.unwrap_or(false) || s.auto_resume == Some(true))
             && !s.alarm.unwrap_or(false)
             && (0..safety.return_deadline_secs).contains(&(now - since))
         {
@@ -1838,6 +1850,7 @@ pub fn submit_request(
             return Ok(Some("unavailable"));
         }
         s.enabled = false;
+        s.auto_resume = None;
         s.pending = Some(PendingRequest {
             revision: rev,
             action: action.into(),
@@ -1878,6 +1891,7 @@ pub fn submit_request(
                 return Ok(Some("unavailable"));
             }
             s.armed = Some(true);
+            s.auto_resume = None;
             s.message = "ML и RL ждут непрерывную историю. Работает расписание".into();
             s.revision += 1;
             return Ok(None);
@@ -1885,6 +1899,7 @@ pub fn submit_request(
         if is_bands && air_v == s.air && boiler_v == s.boiler {
             return Ok(None);
         }
+        s.auto_resume = None;
         s.pending = Some(PendingRequest {
             revision: rev,
             action: action.into(),
@@ -2246,13 +2261,14 @@ pub fn sync_confirmed<T: ZontTransport>(
     since: i64,
     now: i64,
 ) -> Result<bool> {
+    let upper = now.saturating_add(10);
     let resp = device.call(
         &format!("{API_BASE}raw_events"),
         Some(&json!({
             "device_id": device.ident(),
             "only": ["Sync_z3k_config"],
             "mintime": since,
-            "maxtime": now,
+            "maxtime": upper,
         })),
     )?;
     let events = resp
@@ -2265,7 +2281,7 @@ pub fn sync_confirmed<T: ZontTransport>(
             let arr = e.as_array()?;
             let ts = arr.get(1)?.as_i64()?;
             let kind = arr.get(2)?.as_str()?;
-            if kind == "Sync_z3k_config" && (since..=now).contains(&ts) {
+            if kind == "Sync_z3k_config" && (since..=upper).contains(&ts) {
                 Some((ts, e))
             } else {
                 None
@@ -2350,7 +2366,7 @@ pub fn radio_timestamp<T: ZontTransport>(
         pts.push((*ts, v));
     }
     let at = pts[0].0;
-    if !(0..900).contains(&(now - at)) || pts.iter().any(|(t, _)| *t != at) {
+    if !(-10..900).contains(&(now - at)) || pts.iter().any(|(t, _)| *t != at) {
         return Err(ClimateError::Validation("Unaligned radio sample".into()));
     }
     let temp = pts[0].1.as_f64();
@@ -2505,9 +2521,9 @@ pub fn observe_schedule<T: ZontTransport>(
         }
     }
     let expected_goal = device.site.goal_at(now);
+    let air_tgt = air.get("target_temp").and_then(|v| v.as_f64());
     if air.get("mode_id").and_then(|v| v.as_i64()) != Some(z.normal_mode_id)
-        || (z.require_schedule_match
-            && air.get("target_temp").and_then(|v| v.as_f64()) != Some(expected_goal))
+        || (z.require_schedule_match && !goal_matches_boundary(device.site, air_tgt, now))
         || !is_zero_or_null(air.get("heating_mode_time_left"))
     {
         s.message = "Сверьте текущий режим с расписанием ZONT. Коррекция выключена".into();
@@ -3055,7 +3071,11 @@ pub fn timed_pair_with_prior<T: ZontTransport, P: FnMut() -> bool, B: FnMut(i64)
             .and_then(|v| v.as_bool())
             .unwrap_or(true)
         || (device.zont.require_schedule_match
-            && a.get("target_temp").and_then(|v| v.as_f64()) != Some(device.site.goal_at(now_ts)))
+            && !goal_matches_boundary(
+                device.site,
+                a.get("target_temp").and_then(|v| v.as_f64()),
+                now_ts,
+            ))
     {
         return Err(ClimateError::Validation(
             "Pre-send circuit check failed".into(),
@@ -3463,7 +3483,7 @@ pub fn configure<
     s.stage = Some(req.action.clone());
     s.expected = Some(expected_val);
     s.started = Some(now);
-    s.sync_since = Some(device.api.now_secs());
+    s.sync_since = Some(device.api.now_secs().saturating_sub(10));
     s.message = "Жду подтверждения от ZONT".into();
     persist(s)?;
 
@@ -3673,11 +3693,14 @@ where
     }
 
     if let Some(req) = s.pending.take() {
+        if !(0..150).contains(&(now - req.at)) {
+            s.message = "Заявка устарела и отменена".into();
+            s.revision += 1;
+            persist(s)?;
+            return Ok(true);
+        }
         s.message = "Проверяю конфигурацию".into();
         persist(s)?;
-        if !(0..150).contains(&(now - req.at)) {
-            return Err(ClimateError::Validation("Expired pending request".into()));
-        }
         if req.action == "check" {
             if s.layout.is_some() && link_status(s, device, now)? != "verified" {
                 s.alarm = Some(true);
@@ -3698,6 +3721,8 @@ where
             let (a, b, cs) = read_circuits(device)?;
             let any_timer = cs.iter().any(|z| !is_zero_or_null(z.get("time_left")));
             let a_temp = a.get("actual_temp").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+            let check_tgt = a.get("target_temp").and_then(|v| v.as_f64());
+            let check_goal_ok = goal_matches_boundary(device.site, check_tgt, now);
             if a.get("current_mode").and_then(|v| v.as_i64()) != Some(normal_id)
                 || a.get("status").and_then(|v| v.as_str()) != Some("ok")
                 || b.get("status").and_then(|v| v.as_str()) != Some("ok")
@@ -3706,9 +3731,7 @@ where
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true)
                 || any_timer
-                || (device.zont.require_schedule_match
-                    && a.get("target_temp").and_then(|v| v.as_f64())
-                        != Some(device.site.goal_at(now)))
+                || (device.zont.require_schedule_match && !check_goal_ok)
                 || !within_tol(room, a_temp, 0.2)
                 || !on_request(device, &b)
                 || one_by_id(&cs, device.zont.dhw_circuit_id)?
@@ -3736,8 +3759,8 @@ where
                 .and_then(|v| v.as_f64())
                 .filter(|v| v.is_finite());
             if found != s.layout
-                || a_hyst.is_none()
-                || b_hyst.is_none()
+                || !a_hyst.is_some_and(|v| AIR_BANDS.contains(&v))
+                || !b_hyst.is_some_and(|v| BOILER_BANDS.contains(&v))
                 || a_hyst
                     != one_by_id(cfg_c, device.zont.air_circuit_id)?
                         .get("hysteresis")
@@ -3762,7 +3785,7 @@ where
             sync_live_telemetry(s, device, now);
             if s.layout.is_some() {
                 s.watch_schedule = Some(true);
-                s.pin = s.pin.or(s.air);
+                s.pin = s.air.or(s.pin);
             }
             s.sync_since = None;
             s.alarm = Some(false);
@@ -3783,7 +3806,10 @@ where
             return Ok(true);
         }
         if !permitted || !s.prepared {
-            return Err(ClimateError::Validation("Start not permitted".into()));
+            s.message = "Запуск отменён: нет разрешения на прямое управление".into();
+            s.revision += 1;
+            persist(s)?;
+            return Ok(true);
         }
         s.enabled = true;
         s.message = "Ожидаю свежий расчёт".into();
@@ -3984,9 +4010,10 @@ where
     }
 
     let w = one_by_id(&cs, lay.wid)?;
+    let air_tgt = a.get("target_temp").and_then(|v| v.as_f64());
+    let goal_matches_normal = goal_matches_boundary(device.site, air_tgt, now);
     if a.get("current_mode").and_then(|v| v.as_i64()) != Some(normal_id)
-        || (device.zont.require_schedule_match
-            && a.get("target_temp").and_then(|v| v.as_f64()) != Some(device.site.goal_at(now)))
+        || (device.zont.require_schedule_match && !goal_matches_normal)
         || a.get("is_off").and_then(|v| v.as_bool()).unwrap_or(true)
         || !is_zero_or_null(a.get("time_left"))
         || w.get("is_off").and_then(|v| v.as_bool()) != Some(true)

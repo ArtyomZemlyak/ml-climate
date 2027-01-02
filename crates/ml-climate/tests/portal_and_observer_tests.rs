@@ -135,6 +135,7 @@ fn live_http_server_status_headers_csrf_read_only_and_flock() {
             controller_lock: ControllerLock::for_state_dir(&dir),
             state_write_lock: Mutex::new(()),
             api_cache: Mutex::default(),
+            regulator_wakeup: None,
         })
     };
 
@@ -351,6 +352,7 @@ fn live_http_server_status_headers_csrf_read_only_and_flock() {
         controller_lock: ControllerLock::for_state_dir(&dir),
         state_write_lock: Mutex::new(()),
         api_cache: Mutex::default(),
+        regulator_wakeup: None,
     });
     let relaxed_enable = send_raw_http(
         relaxed_ctx,
@@ -535,6 +537,59 @@ fn chart_decisions_merges_predictions_and_sqlite_execution_bins() {
     assert_eq!(out["summary"]["boiler_on_min"], 20);
     assert_eq!(out["summary"]["slots_with_rl"], 3);
 
+    // Also verify s/fl=0 anti-cycling standby & s/dhw=1 are excluded from boiler_on,
+    // and chained multi-slot RL leases carry forward > 11 min until a non-lease mode row arrives.
+    let fl_p = format!("z3k_boiler_adapter/{}/s/fl", zont.adapter_id);
+    let dhw_p = format!("z3k_boiler_adapter/{}/s/dhw", zont.adapter_id);
+    let s2_heat = now - 4800;
+    let slot_chain = s2_heat + 600;
+    let slot_standby = s2_heat + 1200;
+    let slot_fl_stale = s2_heat + 2400;
+    let slot_gap = s2_heat + 4200;
+    let dir2 = temp_dir("chart_decisions_fl_dhw_chain");
+    save_json_atomic(&dir2.join("native.json"), &native_json).expect("save native2");
+    let pts2: Vec<(&str, i64, Option<f64>)> = vec![
+        // Slot 0: RL heat 48°C, real CH flame ON (ch=1, fl=1, dhw=0)
+        (&ch_p, s2_heat + 60, Some(1.0)),
+        (&fl_p, s2_heat + 60, Some(1.0)),
+        (&dhw_p, s2_heat + 60, Some(0.0)),
+        (&bt_p, s2_heat + 60, Some(47.4)),
+        (&cs_p, s2_heat + 60, Some(48.0)),
+        (&air_m, s2_heat + 60, Some(8727.0)),
+        // Slot 1 (+10 min): chained lease (NO new mode_id row!) + anti-cycling standby (ch=1, fl=0, dhw=0)
+        (&ch_p, slot_chain + 120, Some(1.0)),
+        (&fl_p, slot_chain + 120, Some(0.0)),
+        (&dhw_p, slot_chain + 120, Some(0.0)),
+        (&bt_p, slot_chain + 120, Some(46.0)),
+        // Slot 2 (+20 min): still chained (+19m from mode_id) + DHW priority (ch=1, fl=1, dhw=1)
+        (&ch_p, slot_standby + 120, Some(1.0)),
+        (&fl_p, slot_standby + 120, Some(1.0)),
+        (&dhw_p, slot_standby + 120, Some(1.0)),
+        (&bt_p, slot_standby + 120, Some(58.0)),
+        // Slot 4 (+40 min): s/fl & s/dhw went >900s stale while s/ch=1 keeps arriving -> fall back to s/ch
+        (&ch_p, slot_fl_stale + 120, Some(1.0)),
+        (&bt_p, slot_fl_stale + 120, Some(47.0)),
+        // Slot 7 (+70 min, slot_gap): zero telemetry -> must NOT fabricate applied="heat"
+    ];
+    save_flat_points(&dir2, &pts2).expect("save pts2");
+    let out2 = chart_decisions(&dir2, now, Some(&zont), &dir2).expect("chart_decisions2");
+    let slots2 = out2["slots"].as_array().expect("slots2");
+    let find2 = |ts: i64| slots2.iter().find(|s| s["t"].as_i64() == Some(ts)).unwrap();
+    assert_eq!(find2(s2_heat)["boiler_on"], true);
+    assert_eq!(find2(slot_chain)["boiler_on"], false, "ch=1,fl=0 standby must NOT count as heating");
+    assert_eq!(find2(slot_chain)["applied"], "heat", "chained multi-slot lease must carry forward >11m");
+    assert_eq!(find2(slot_standby)["boiler_on"], false, "dhw=1 priority must NOT count as CH heating");
+    assert_eq!(find2(slot_standby)["applied"], "heat");
+    assert_eq!(find2(slot_fl_stale)["boiler_on"], true, "stale >900s s/fl must fall back to s/ch");
+    assert_eq!(find2(slot_fl_stale)["applied"], "heat");
+    assert_eq!(find2(slot_gap)["boiler_on"], Value::Null);
+    assert_eq!(
+        find2(slot_gap)["applied"],
+        "none",
+        "empty telemetry gap must NOT fabricate applied mode"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -582,6 +637,7 @@ fn prune_predictions_journal_and_read_cache_invalidation() {
         controller_lock: ControllerLock::for_state_dir(&dir),
         state_write_lock: Mutex::new(()),
         api_cache: Mutex::default(),
+        regulator_wakeup: None,
     });
     let r1 = send_raw_http(
         Arc::clone(&ctx),

@@ -53,7 +53,8 @@ pub fn regulator_sleep_duration(state_root: &Path, elapsed: Duration, now: i64) 
     if let Ok(s) = NativeState::read(state_root) {
         let fast = s.returning == Some(true)
             || s.until.is_some_and(|u| now >= u.saturating_sub(15))
-            || (s.until.is_some() && s.ack != Some(true))
+            || (s.until.is_some() && (s.ack != Some(true) || !s.enabled))
+            || s.pending.is_some()
             || s.lease_read_errs.unwrap_or(0) > 0;
         if fast {
             return Duration::from_secs(15);
@@ -245,9 +246,14 @@ fn finish_supervisor(
     now: i64,
     reason: &str,
     fault: bool,
+    update_heartbeat: bool,
 ) -> Result<Value> {
     if let Some(obj) = x.as_object_mut() {
-        obj.insert("heartbeat".into(), json!(now));
+        if update_heartbeat {
+            obj.insert("heartbeat".into(), json!(now));
+        } else {
+            obj.insert("restore_heartbeat".into(), json!(now));
+        }
         obj.insert("reason".into(), json!(reason));
         obj.insert("fault".into(), json!(fault));
     }
@@ -329,9 +335,10 @@ where
             finish_supervisor(
                 &sup_path,
                 &mut x,
-                now,
+                api.now_secs().max(now),
                 "Ошибка связи или проверки. Проверьте режим в ZONT.",
                 true,
+                !restore_only_mode,
             )
         }
     }
@@ -391,16 +398,25 @@ where
         let sched_ok = !zont.require_schedule_match
             || read_schedule(root, site) == site.schedule.hourly_target_c;
         let permitted = master_on && pilot_ok && now >= late_watch && sched_ok;
+        let auto_watch_alive = water.auto_resume == Some(true)
+            && !water.returning.unwrap_or(false)
+            && main_alive
+            && water
+                .sent
+                .or(water.until)
+                .is_some_and(|s| now < s.saturating_add(780));
         let water_needs_restore_only = water.until.is_some_and(|u| {
-            let disabled_needs_restore =
-                !water.enabled && !(water.auto_resume == Some(true) && main_alive);
+            let disabled_needs_restore = !water.enabled && !auto_watch_alive;
             water.returning.unwrap_or(false)
                 || disabled_needs_restore
                 || !permitted
-                || (now >= u && (!main_alive || now >= u + 60))
+                || (now >= u && !auto_watch_alive && (!main_alive || now >= u + 60))
         });
         if !restore_only_mode || water_needs_restore_only {
-            let direct = water.enabled || water.armed.unwrap_or(false) || water.pending.is_some();
+            let direct = water.enabled
+                || water.armed.unwrap_or(false)
+                || water.pending.is_some()
+                || water.auto_resume == Some(true);
             let mut device = DeviceSession::new(api, site, zont, direct);
             let idle = water.pending.is_none()
                 && water.stage.is_none()
@@ -417,6 +433,7 @@ where
                 && direct
                 && (water.enabled
                     || water.armed.unwrap_or(false)
+                    || water.auto_resume == Some(true)
                     || water
                         .pending
                         .as_ref()
@@ -465,6 +482,7 @@ where
                 )
             });
 
+            let now_live = api.now_secs().max(now);
             let taken = match res {
                 Ok(t) => t,
                 Err(ClimateError::HotWaterDemand) => {
@@ -475,17 +493,23 @@ where
                         && device.bus.is_finite()
                         && device.water.is_finite()
                     {
-                        native::sync_live_telemetry(&mut water, &device, now);
+                        device.dhw = true;
+                        native::sync_live_telemetry(&mut water, &device, now_live);
                     }
+                    // Skip re-invoking restore() in the same tick if execute_timed_lease already
+                    // initiated returning=true (avoids double-restore & stale-timestamp alarm).
                     if water.until.is_some()
+                        && water.returning != Some(true)
                         && let Err(restore_err) =
-                            native::restore(&mut water, &device, now, &mut persist, false)
+                            native::restore(&mut water, &device, now_live, &mut persist, false)
                     {
+                        let live_after = api.now_secs().max(now_live);
                         water.returning = Some(true);
-                        let since = *water.return_since.get_or_insert(now);
+                        let since = *water.return_since.get_or_insert(live_after);
                         persist(&water)?;
                         if !water.ack.unwrap_or(false)
-                            || !(0..site.safety.return_deadline_secs).contains(&(now - since))
+                            || !(0..site.safety.return_deadline_secs)
+                                .contains(&(live_after - since))
                         {
                             native::fail_state(&mut water, &mut persist)?;
                         }
@@ -513,22 +537,24 @@ where
                         return finish_supervisor(
                             sup_path,
                             x,
-                            now,
+                            now_live,
                             if idle {
                                 "Нет свежих показаний ZONT"
                             } else {
                                 "Временный таймаут облака ZONT. Повторю проверку"
                             },
                             true,
+                            !restore_only_mode,
                         );
                     }
-                    if water.stage.is_some() && now - water.started.unwrap_or(0) < 240 {
+                    if water.stage.is_some() && now_live - water.started.unwrap_or(0) < 240 {
                         return finish_supervisor(
                             sup_path,
                             x,
-                            now,
+                            now_live,
                             "Ожидаю сверку записи ZONT",
                             true,
+                            !restore_only_mode,
                         );
                     }
                     if water.stage.is_some() {
@@ -544,65 +570,114 @@ where
                         if water.ack == Some(true) {
                             let sent = water.sent.unwrap_or(0);
                             let in_active_lease = !water.returning.unwrap_or(false)
-                                && now < until
+                                && now_live < until
                                 && permitted
                                 && water.enabled;
                             let bus_window_ok = water.confirmed.is_some()
                                 || water.standby.unwrap_or(false)
-                                || now.saturating_sub(sent) < 180;
+                                || now_live.saturating_sub(sent) < 180;
                             if in_active_lease && bus_window_ok {
                                 let errs = water.lease_read_errs.unwrap_or(0).saturating_add(1);
-                                let since = *water.lease_read_err_since.get_or_insert(now);
-                                if errs <= 2 && (0..90).contains(&(now - since)) {
+                                let since = *water.lease_read_err_since.get_or_insert(now_live);
+                                if errs <= 5 && (0..90).contains(&(now_live - since)) {
                                     water.lease_read_errs = Some(errs);
                                     water.link = Some("unverified".into());
                                     water.message =
                                         "Временный сбой связи ZONT. Повторяю проверку аренды"
                                             .into();
                                     persist(&water)?;
-                                    return finish_supervisor(sup_path, x, now, &water.message, true);
+                                    return finish_supervisor(
+                                        sup_path,
+                                        x,
+                                        now_live,
+                                        &water.message,
+                                        true,
+                                        !restore_only_mode,
+                                    );
                                 }
                             } else if water.returning.unwrap_or(false)
-                                || now >= until
+                                || now_live >= until
                                 || !permitted
                                 || !water.enabled
                             {
-                                let since = *water.return_since.get_or_insert(now);
-                                if (0..site.safety.return_deadline_secs).contains(&(now - since)) {
+                                let since = *water.return_since.get_or_insert(now_live);
+                                if (0..site.safety.return_deadline_secs)
+                                    .contains(&(now_live - since))
+                                {
                                     water.returning = Some(true);
                                     water.link = Some("unverified".into());
                                     water.message =
                                         "Временный сбой ZONT при возврате. Повторяю возврат".into();
                                     persist(&water)?;
-                                    return finish_supervisor(sup_path, x, now, &water.message, true);
+                                    return finish_supervisor(
+                                        sup_path,
+                                        x,
+                                        now_live,
+                                        &water.message,
+                                        true,
+                                        !restore_only_mode,
+                                    );
                                 }
                             }
                         } else {
                             // Unconfirmed send (ack != true): allow at most 1 cloud-timeout
                             // auto-resume per 2 hours after a clean 12-min restore watch; >=2 trips alarm.
                             if water.auto_resume == Some(true) {
-                                let errs = water.lease_read_errs.unwrap_or(0).saturating_add(1);
-                                let since = *water.lease_read_err_since.get_or_insert(now);
-                                if errs <= 2 && (0..90).contains(&(now - since)) {
-                                    water.lease_read_errs = Some(errs);
-                                    water.link = Some("unverified".into());
-                                    water.message =
-                                        "Временный сбой ZONT при контроле возврата. Повторю проверку"
-                                            .into();
-                                    persist(&water)?;
-                                    return finish_supervisor(sup_path, x, now, &water.message, true);
+                                if water.returning.unwrap_or(false) {
+                                    let since = *water.return_since.get_or_insert(now_live);
+                                    if (0..site.safety.return_deadline_secs)
+                                        .contains(&(now_live - since))
+                                    {
+                                        water.link = Some("unverified".into());
+                                        water.message =
+                                            "Временный сбой ZONT при возврате. Повторяю возврат"
+                                                .into();
+                                        persist(&water)?;
+                                        return finish_supervisor(
+                                            sup_path,
+                                            x,
+                                            now_live,
+                                            &water.message,
+                                            true,
+                                            !restore_only_mode,
+                                        );
+                                    }
+                                } else {
+                                    let errs =
+                                        water.lease_read_errs.unwrap_or(0).saturating_add(1);
+                                    let since = *water.lease_read_err_since.get_or_insert(now_live);
+                                    if errs <= 5 && (0..90).contains(&(now_live - since)) {
+                                        water.lease_read_errs = Some(errs);
+                                        water.link = Some("unverified".into());
+                                        water.message =
+                                            "Временный сбой ZONT при контроле возврата. Повторю проверку"
+                                                .into();
+                                        persist(&water)?;
+                                        return finish_supervisor(
+                                            sup_path,
+                                            x,
+                                            now_live,
+                                            &water.message,
+                                            true,
+                                            !restore_only_mode,
+                                        );
+                                    }
                                 }
-                            } else {
+                            } else if !restore_only_mode
+                                && permitted
+                                && water.enabled
+                                && !water.returning.unwrap_or(false)
+                            {
                                 water
                                     .cloud_timeouts
-                                    .retain(|&ts| ts <= now && now.saturating_sub(ts) <= 7200);
-                                water.cloud_timeouts.push(now);
+                                    .retain(|&ts| ts <= now_live && now_live.saturating_sub(ts) <= 7200);
+                                water.cloud_timeouts.push(now_live);
                                 if water.cloud_timeouts.len() == 1 {
                                     water.alarm = Some(false);
                                     water.enabled = false;
                                     water.auto_resume = Some(true);
                                     water.returning = Some(true);
-                                    water.return_since = Some(now);
+                                    water.return_since = Some(now_live);
                                     water.lease_read_errs = None;
                                     water.lease_read_err_since = None;
                                     water.message =
@@ -610,14 +685,43 @@ where
                                             .into();
                                     persist(&water)?;
                                     if let Err(restore_err) =
-                                        native::restore(&mut water, &device, now, &mut persist, false)
+                                        native::restore(&mut water, &device, now_live, &mut persist, false)
                                     {
                                         eprintln!("Native restore error: {:.120}", restore_err);
                                         if !restore_err.is_transient() {
                                             native::fail_state(&mut water, &mut persist)?;
                                         }
                                     }
-                                    return finish_supervisor(sup_path, x, now, &water.message, true);
+                                    return finish_supervisor(
+                                        sup_path,
+                                        x,
+                                        api.now_secs().max(now_live),
+                                        &water.message,
+                                        true,
+                                        !restore_only_mode,
+                                    );
+                                }
+                            } else {
+                                // Disabled, returning, unpermitted, or restore-only rescue on an
+                                // unconfirmed lease: never arm auto_resume or mutate cloud_timeouts;
+                                // retry bounded strictly by return_deadline_secs.
+                                let since = *water.return_since.get_or_insert(now_live);
+                                if (0..site.safety.return_deadline_secs)
+                                    .contains(&(now_live - since))
+                                {
+                                    water.returning = Some(true);
+                                    water.link = Some("unverified".into());
+                                    water.message =
+                                        "Временный сбой ZONT при возврате. Повторяю возврат".into();
+                                    persist(&water)?;
+                                    return finish_supervisor(
+                                        sup_path,
+                                        x,
+                                        now_live,
+                                        &water.message,
+                                        true,
+                                        !restore_only_mode,
+                                    );
                                 }
                             }
                         }
@@ -627,7 +731,7 @@ where
                     if water.until.is_some()
                         && !water.returning.unwrap_or(false)
                         && let Err(restore_err) =
-                            native::restore(&mut water, &device, now, &mut persist, false)
+                            native::restore(&mut water, &device, now_live, &mut persist, false)
                     {
                         eprintln!("Native restore error: {:.120}", restore_err);
                     }
@@ -653,16 +757,24 @@ where
                             return finish_supervisor(
                                 sup_path,
                                 x,
-                                now,
+                                api.now_secs().max(now_live),
                                 "Не удалось прочитать параметры RL",
                                 true,
+                                !restore_only_mode,
                             );
                         }
                     }
                 }
                 let fault = water.alarm.unwrap_or(false)
                     || matches!(water.link.as_deref(), Some("offline" | "unverified"));
-                return finish_supervisor(sup_path, x, now, &water.message, fault);
+                return finish_supervisor(
+                    sup_path,
+                    x,
+                    api.now_secs().max(now_live),
+                    &water.message,
+                    fault,
+                    !restore_only_mode,
+                );
             }
         }
     }
@@ -681,6 +793,7 @@ where
                         x,
                         now,
                         "Не удалось прочитать параметры RL",
+                        true,
                         true,
                     );
                 }
@@ -721,6 +834,7 @@ where
                     now,
                     "Запоздалая команда. Возвращаю расписание",
                     true,
+                    !restore_only_mode,
                 )?;
                 if !restore_only_mode {
                     return Ok(x.clone());
@@ -761,6 +875,7 @@ where
                     now,
                     "Штатное или ручное управление имеет приоритет",
                     false,
+                    !restore_only_mode,
                 );
             }
             if cm == Some(normal_id) {
@@ -773,27 +888,56 @@ where
                         now,
                         "Проверяю уставку расписания",
                         true,
+                        !restore_only_mode,
                     );
                 }
                 if let Some(obj) = x.as_object_mut() {
                     obj.remove("until");
                 }
-                return finish_supervisor(sup_path, x, now, "Расписание восстановлено", false);
+                return finish_supervisor(
+                    sup_path,
+                    x,
+                    now,
+                    "Расписание восстановлено",
+                    false,
+                    !restore_only_mode,
+                );
             }
 
             // Stranded in legacy trim mode -> verify schedule and immediately restore normal mode.
             if c.get("target_temp").and_then(|v| v.as_f64()) != Some(trim_temp) {
-                return finish_supervisor(sup_path, x, now, "Проверяю уставку режима ML", true);
+                return finish_supervisor(
+                    sup_path,
+                    x,
+                    now,
+                    "Проверяю уставку режима ML",
+                    true,
+                    !restore_only_mode,
+                );
             }
             if let Some(obj) = x.as_object_mut() {
                 obj.insert("returning".into(), json!(true));
             }
-            finish_supervisor(sup_path, x, now, "Проверяю возврат расписания", true)?;
+            finish_supervisor(
+                sup_path,
+                x,
+                now,
+                "Проверяю возврат расписания",
+                true,
+                !restore_only_mode,
+            )?;
             if x.get("restore_try")
                 .and_then(val_i64_lenient)
                 .is_some_and(|rt| now - rt < 120)
             {
-                return finish_supervisor(sup_path, x, now, "Проверяю возврат расписания", true);
+                return finish_supervisor(
+                    sup_path,
+                    x,
+                    now,
+                    "Проверяю возврат расписания",
+                    true,
+                    !restore_only_mode,
+                );
             }
             air_device.check(now, true, None)?;
             let c2 = air_device.read_air_circuit()?;
@@ -806,18 +950,39 @@ where
             if cm2 == Some(trim_id)
                 && c2.get("target_temp").and_then(|v| v.as_f64()) != Some(trim_temp)
             {
-                return finish_supervisor(sup_path, x, now, "Проверяю смену уставки", true);
+                return finish_supervisor(
+                    sup_path,
+                    x,
+                    now,
+                    "Проверяю смену уставки",
+                    true,
+                    !restore_only_mode,
+                );
             }
             if cm2 != Some(trim_id) || is_off2 || summer2 {
                 if let Some(obj) = x.as_object_mut() {
                     obj.remove("until");
                 }
-                return finish_supervisor(sup_path, x, now, "Режим изменён вручную", false);
+                return finish_supervisor(
+                    sup_path,
+                    x,
+                    now,
+                    "Режим изменён вручную",
+                    false,
+                    !restore_only_mode,
+                );
             }
             if let Some(obj) = x.as_object_mut() {
                 obj.insert("restore_try".into(), json!(now));
             }
-            finish_supervisor(sup_path, x, now, "Возврат расписания", false)?;
+            finish_supervisor(
+                sup_path,
+                x,
+                now,
+                "Возврат расписания",
+                false,
+                !restore_only_mode,
+            )?;
             air_device.activate_air_normal()?;
             let after = air_device.read_air_circuit()?;
             if after.get("current_mode").and_then(|v| v.as_i64()) != Some(normal_id)
@@ -830,12 +995,20 @@ where
                     now,
                     "Проверяю подтверждение возврата",
                     true,
+                    !restore_only_mode,
                 );
             }
             if let Some(obj) = x.as_object_mut() {
                 obj.remove("until");
             }
-            return finish_supervisor(sup_path, x, now, "Расписание восстановлено", false);
+            return finish_supervisor(
+                sup_path,
+                x,
+                now,
+                "Расписание восстановлено",
+                false,
+                !restore_only_mode,
+            );
         }
     }
 
@@ -845,7 +1018,14 @@ where
 
     let master_on = read_automation_enabled(root);
     if !master_on {
-        return finish_supervisor(sup_path, x, now, "Работает штатное расписание", false);
+        return finish_supervisor(
+            sup_path,
+            x,
+            now,
+            "Работает штатное расписание",
+            false,
+            true,
+        );
     }
     finish_supervisor(
         sup_path,
@@ -853,5 +1033,6 @@ where
         now,
         "Прямая подача выключена. Работает расписание",
         false,
+        true,
     )
 }
