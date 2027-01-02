@@ -10,7 +10,7 @@ WorkingDirectory=/opt/ml-climate
 Nice=15
 IOSchedulingClass=idle
 
-# Runs in safe dry-run mode by default (evaluates candidate against the 8-scenario
+# Runs in safe dry-run mode by default (evaluates candidate against the 12-scenario
 # validation gate and prints JSON metrics without modifying live models).
 # Append `--promote` only after reviewing dry-run reports on your own archive.
 # The live daemon hot-reloads validated supply-v3.json within 5 minutes automatically.

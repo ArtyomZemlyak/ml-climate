@@ -1267,6 +1267,8 @@ const RU_TO_EN={
  "Подача · режим не подтверждён":"Water circuit · mode unconfirmed",
  "Подача · нет подтверждения таймера":"Water circuit · timer unconfirmed",
  "Подача · состояние не подтверждено":"Water circuit · state unconfirmed",
+ "Нет запаса памяти для сохранения настроек":"Insufficient controller memory to save settings",
+ "Ожидание первого опроса ZONT.":"Waiting for the first ZONT poll.",
 };
 const HUMAN_RU={
  "RL выбрал паузу. Запрос уже снят":"Модель: греть не нужно, котёл уже выключен",
@@ -1285,7 +1287,16 @@ const HUMAN_RU={
  "Временный таймаут облака ZONT. Повторю проверку":"Краткий таймаут облака ZONT — скоро проверим снова",
 };
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const trBackend=msg=>typeof msg!=="string"?msg:(lang==="en"?(RU_TO_EN[msg]||msg):(HUMAN_RU[msg]||msg));
+const trBackend=msg=>{
+ if(typeof msg!=="string")return msg;
+ if(lang==="en"){
+  if(RU_TO_EN[msg])return RU_TO_EN[msg];
+  const mAge=msg.match(/^Использован предыдущий прогноз погоды, отставание (\d+) ч\.$/);
+  if(mAge)return `Using cached weather forecast (${mAge[1]} h old).`;
+  return msg;
+ }
+ return HUMAN_RU[msg]||msg;
+};
 
 // Interactive (i) info tooltip popover (hover + focus + mobile click)
 let tipAnchor=null, tipPinned=false, tipKey=null;

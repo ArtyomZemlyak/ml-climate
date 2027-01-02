@@ -3398,6 +3398,22 @@ pub fn configure<
         let exp_v = serde_json::to_value(&lay)?;
         (upd, exp_v, lay)
     } else {
+        let dev_resp =
+            device.call(&format!("{API_BASE}devices"), Some(&json!({ "load_io": true })))?;
+        let devs = dev_resp
+            .get("devices")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ClimateError::Validation("Missing devices".into()))?;
+        let raw = find_device_in_list(devs, device.ident())?;
+        let used = raw
+            .pointer("/io/memory-use-state/percents")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(100);
+        if !(1..=device.zont.memory_limit_pct).contains(&used) {
+            return Err(ClimateError::Validation(
+                "Нет запаса памяти для сохранения настроек".into(),
+            ));
+        }
         let mut upd = old.clone();
         let air_v = req
             .air
