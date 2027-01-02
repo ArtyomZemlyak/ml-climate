@@ -1018,6 +1018,7 @@ pub fn record_once(
     fp.seek(SeekFrom::Start(start))?;
     let mut tail = Vec::new();
     fp.read_to_end(&mut tail)?;
+    let mut truncated = false;
     if !tail.is_empty() && !tail.ends_with(b"\n") {
         let cut = tail
             .iter()
@@ -1035,6 +1036,7 @@ pub fn record_once(
         bad.write_all(b"\n")?;
         fp.set_len(start + cut as u64)?;
         tail.truncate(cut);
+        truncated = true;
     }
     // Scan backward over complete `\n`-terminated lines in `tail`, archiving and truncating any
     // corrupt `\n`-terminated tail line (e.g. NUL bytes from abrupt power loss) instead of
@@ -1045,7 +1047,6 @@ pub fn record_once(
         Some(0)
     };
     let origin_ts = parse_iso_timestamp(&origin_str).ok();
-    let mut truncated = false;
     while !tail.is_empty() {
         let Some(floor_idx) = min_complete_start else {
             break;

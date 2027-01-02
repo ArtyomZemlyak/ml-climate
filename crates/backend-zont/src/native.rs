@@ -1323,8 +1323,8 @@ pub fn restore<T: ZontTransport, F: FnMut(&NativeState) -> Result<()>>(
         let live_now = now.max(device.api.now_secs());
         let target_ok = a_tgt.is_some_and(f64::is_finite)
             && (!device.zont.require_schedule_match
-                || a_tgt == Some(device.site.goal_at(now))
-                || a_tgt == Some(device.site.goal_at(live_now)));
+                || goal_matches_boundary(device.site, a_tgt, now)
+                || goal_matches_boundary(device.site, a_tgt, live_now));
         let ok = am == Some(normal_id)
             && wm == Some(parked)
             && w.get("is_off").and_then(|v| v.as_bool()) == Some(true)
@@ -3551,6 +3551,7 @@ where
         let natural = !s.returning.unwrap_or(false) && permitted && s.enabled && now >= until;
         if !permitted {
             s.enabled = false;
+            s.auto_resume = None;
         }
         let restore_wall = Instant::now();
         let restore_clock_start = device.api.now_secs();
